@@ -1,0 +1,101 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// A hash chosen while the program runs (TLS picks SHA-256 or SHA-384 by the cipher suite).
+//
+//     import core.crypto.hash { Algorithm, Hasher }
+//     var h = Hasher.new(Algorithm.Sha384)
+//     h.update(data)
+//     let digest = h.finish()                  // List[u8], 48 bytes
+//     let d = hash.digest(Algorithm.Sha256, data)
+//
+// Sha1 is only for old protocols that need it (RSA-OAEP in database logins).
+
+import alloc.list { List }
+import core.crypto.sha256 { Sha256 }
+import core.crypto.sha512 { Sha512 }
+import core.crypto.sha1 { Sha1 }
+
+public enum Algorithm { Sha256, Sha384, Sha512, Sha1 }
+
+// The size of the digest, in bytes.
+public function size(algorithm: Algorithm): usize {
+    return match algorithm {
+        .Sha256 => 32,
+        .Sha384 => 48,
+        .Sha512 => 64,
+        .Sha1 => 20,
+    }
+}
+
+// The size of the hash's blocks (what HMAC pads its key to).
+public function blockSize(algorithm: Algorithm): usize {
+    return match algorithm {
+        .Sha256 => 64,
+        .Sha1 => 64,
+        _ => 128,
+    }
+}
+
+// The digest of `data`.
+public function digest(algorithm: Algorithm, data: &[]u8): List[u8] {
+    var h = Hasher.new(algorithm)
+    h.update(data)
+    return h.finish()
+}
+
+// A hash in pieces, of the algorithm chosen.
+public struct Hasher {
+    kind: Algorithm
+    small: Sha256
+    big: Sha512
+    old: Sha1
+
+    public function new(algorithm: Algorithm): Hasher {
+        return Hasher {
+            kind: algorithm, small: Sha256.new(), old: Sha1.new(),
+            big: if algorithm == Algorithm.Sha384 { Sha512.new384() } else { Sha512.new() },
+        }
+    }
+
+    public function algorithm(self): Algorithm { return self.kind }
+
+    public function update(mut self, data: &[]u8) {
+        match self.kind {
+            .Sha256 => { self.small.update(data) }
+            .Sha1 => { self.old.update(data) }
+            _ => { self.big.update(data) }
+        }
+    }
+
+    // The digest so far, leaving this hasher as it was (TLS needs the hash of the messages up
+    // to each point).
+    public function current(self): List[u8] {
+        var copy = Hasher { kind: self.kind, small: self.small, big: self.big, old: self.old }
+        return copy.finish()
+    }
+
+    // The digest (the hasher is used up).
+    public function finish(mut self): List[u8] {
+        var out: List[u8] = List.new()
+        match self.kind {
+            .Sha256 => {
+                let d = self.small.finish()
+                out.pushAll(&d)
+            }
+            .Sha384 => {
+                let d = self.big.finish384()
+                out.pushAll(&d)
+            }
+            .Sha512 => {
+                let d = self.big.finish()
+                out.pushAll(&d)
+            }
+            .Sha1 => {
+                let d = self.old.finish()
+                out.pushAll(&d)
+            }
+        }
+        return out
+    }
+}

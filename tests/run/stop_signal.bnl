@@ -1,0 +1,10 @@
+// exit: 0
+// std.signal: before any Ctrl+C or stop request, none is seen (catching starts with the first
+// call). Sending real signals is checked by hand: the test runner would get them too.
+
+import std.signal
+
+function main() {
+    println("stop requested: {signal.stopRequested()}")
+    println("still: {signal.stopRequested()}")
+}

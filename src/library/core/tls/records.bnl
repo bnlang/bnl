@@ -1,0 +1,90 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// TLS (core.tls): the functions of Connection for records.
+
+import alloc.list { List }
+import core.crypto.hash
+import core.crypto.gcm { AesGcm }
+import core.crypto.chacha { ChaCha20Poly1305 }
+import core.tls { Connection, ALERT, APPLICATION_DATA, MAX_PLAIN, expandLabel, makeNonce, pushRecord, who }
+
+implement Connection {
+    // ---- records ----
+
+    function setKeys(mut self, reading: bool): ! {
+        let keyLength: usize = if self.suite == 0x1301 { 16 } else { 32 }
+        let d = if reading { &mut self.reading } else { &mut self.writing }
+        let key = expandLabel(self.algorithm, d.secret.items(), "key", "".bytes(), keyLength)?
+        let iv = expandLabel(self.algorithm, d.secret.items(), "iv", "".bytes(), 12)?
+        d.key = key
+        for i in 0..12 { d.iv[i] = iv.items()[i] }
+        d.sequence = 0
+        d.active = true
+    }
+
+    function nextSecret(self, secret: &[]u8): List[u8]! {
+        return expandLabel(self.algorithm, secret, "traffic upd", "".bytes(), hash.size(self.algorithm))?
+    }
+
+    // Encrypts one record of `type` into the output.
+    function seal(mut self, contentType: u8, content: &[]u8) {
+        if self.tls12 {
+            self.seal12(contentType, content)
+            return
+        }
+        var inner: List[u8] = List.withCapacity(content.len() + 1)
+        inner.pushAll(content)
+        inner.push(contentType)
+        let length = inner.len() + 16
+        let head: [5]u8 = [APPLICATION_DATA, 3, 3, (length >> 8) as u8, length as u8]
+        let nonce = makeNonce(&self.writing.iv, self.writing.sequence)
+        self.writing.sequence += 1
+        self.output.pushAll(&head)
+        if self.suite == 0x1303 {
+            let c = ChaCha20Poly1305.new(self.writing.key.items()) or err { panic("TLS: a bad key length") }
+            c.seal(&nonce, &head, inner.items(), &mut self.output) or err { panic("TLS: seal") }
+        } else {
+            let c = AesGcm.new(self.writing.key.items()) or err { panic("TLS: a bad key length") }
+            c.seal(&nonce, &head, inner.items(), &mut self.output) or err { panic("TLS: seal") }
+        }
+    }
+
+    function open(mut self, head: &[5]u8, body: &[]u8): List[u8]! {
+        let nonce = makeNonce(&self.reading.iv, self.reading.sequence)
+        self.reading.sequence += 1
+        var out: List[u8] = List.new()
+        var ok = true
+        if self.suite == 0x1303 {
+            let c = ChaCha20Poly1305.new(self.reading.key.items())?
+            c.open(&nonce, head, body, &mut out) or err { ok = false }
+        } else {
+            let c = AesGcm.new(self.reading.key.items())?
+            c.open(&nonce, head, body, &mut out) or err { ok = false }
+        }
+        if !ok { return error(self.failWith(20, "a record from {who(self.isServer)} could not be decrypted (it was changed on the way)")) }
+        if out.len() > MAX_PLAIN + 1 { return error(self.failWith(22, "a record from {who(self.isServer)} is too long")) }
+        return out
+    }
+
+    function sendAlert(mut self, level: u8, code: u8) {
+        let a: [2]u8 = [level, code]
+        if self.writing.active {
+            self.seal(ALERT, &a)
+        } else {
+            pushRecord(&mut self.output, ALERT, 0x0303, &a)
+        }
+    }
+
+    // Marks the connection failed and puts a fatal alert in the output.
+    function fail(mut self, code: u8, message: &str) {
+        if self.failure.len() > 0 { return }
+        self.failure = string.from("TLS: {message}")
+        self.sendAlert(2, code)
+    }
+
+    function failWith(mut self, code: u8, message: &str): Error {
+        self.fail(code, message)
+        return Error.of(ErrorKind.InvalidData, self.failure.text())
+    }
+}

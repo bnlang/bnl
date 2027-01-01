@@ -1,0 +1,243 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Reading DER (ASN.1's distinguished encoding): the format of certificates and keys. Strict:
+// lengths must be definite and minimal, as DER requires.
+//
+//     import core.asn1 { Element }
+//     import core.asn1
+//     let seq = asn1.expect(der, 0, der.len(), asn1.SEQUENCE)?
+//     var at = seq.start                                   // walk inside it
+//     let version = asn1.read(der, at, seq.end)?
+//     at = version.next
+
+import alloc.list { List }
+
+public const BOOLEAN: u8 = 0x01
+public const INTEGER: u8 = 0x02
+public const BIT_STRING: u8 = 0x03
+public const OCTET_STRING: u8 = 0x04
+public const NULL: u8 = 0x05
+public const OID: u8 = 0x06
+public const UTF8_STRING: u8 = 0x0C
+public const PRINTABLE_STRING: u8 = 0x13
+public const TELETEX_STRING: u8 = 0x14
+public const IA5_STRING: u8 = 0x16
+public const UTC_TIME: u8 = 0x17
+public const GENERALIZED_TIME: u8 = 0x18
+public const UNIVERSAL_STRING: u8 = 0x1C
+public const BMP_STRING: u8 = 0x1E
+public const SEQUENCE: u8 = 0x30
+public const SET: u8 = 0x31
+
+// [n] in a constructed (EXPLICIT, or a constructed IMPLICIT) context tag.
+public function context(n: u8): u8 { return 0xA0 | n }
+
+// [n] as a primitive IMPLICIT context tag.
+public function contextPrimitive(n: u8): u8 { return 0x80 | n }
+
+// One element: its tag; its content is data[start..end]; the next element starts at `next`.
+public struct Element {
+    public tag: u8
+    public start: usize
+    public end: usize
+    public next: usize
+
+    public function len(self): usize { return self.end - self.start }
+}
+
+// The element at `at` (which must end by `limit`).
+public function read(data: &[]u8, at: usize, limit: usize): Element! {
+    if limit > data.len() || at + 2 > limit { return error(bad("an element goes past the end")) }
+    let tag = data[at]
+    if (tag & 0x1F) == 0x1F { return error(bad("a tag number above 30")) }
+    var i = at + 1
+    let first = data[i]
+    i += 1
+    var length: usize = 0
+    if first < 0x80 {
+        length = first as usize
+    } else {
+        let count = (first & 0x7F) as usize
+        if count == 0 || count > 4 { return error(bad("a length that is not definite or too big")) }
+        if i + count > limit { return error(bad("a length goes past the end")) }
+        if data[i] == 0 { return error(bad("a length that is not minimal")) }
+        for k in 0..count { length = (length << 8) | data[i + k] as usize }
+        i += count
+        if length < 0x80 { return error(bad("a length that is not minimal")) }
+    }
+    if length > limit - i { return error(bad("an element goes past the end")) }
+    return Element { tag: tag, start: i, end: i + length, next: i + length }
+}
+
+// The element at `at`, which must have `tag`.
+public function expect(data: &[]u8, at: usize, limit: usize, tag: u8): Element! {
+    let e = read(data, at, limit)?
+    if e.tag != tag { return error(bad("expected tag 0x{hexByte(tag)}, found 0x{hexByte(e.tag)}")) }
+    return e
+}
+
+// Whether the element at `at` (before `limit`) has `tag` (false at the end).
+public function peek(data: &[]u8, at: usize, limit: usize, tag: u8): bool {
+    return at < limit && data[at] == tag
+}
+
+// The bytes of a positive INTEGER without the leading zero byte DER adds for the sign.
+public function unsigned(data: &[]u8, e: &Element): &[]u8! {
+    if e.len() == 0 { return error(bad("an empty INTEGER")) }
+    let body = &data[e.start..e.end]
+    if (body[0] & 0x80) != 0 { return error(bad("a negative INTEGER where a positive one is needed")) }
+    if body.len() > 1 && body[0] == 0 {
+        if (body[1] & 0x80) == 0 { return error(bad("an INTEGER that is not minimal")) }
+        return &body[1..]
+    }
+    return body
+}
+
+// A small INTEGER (up to 8 bytes).
+public function small(data: &[]u8, e: &Element): i64! {
+    if e.len() == 0 || e.len() > 8 { return error(bad("an INTEGER too big here")) }
+    var v: i64 = if (data[e.start] & 0x80) != 0 { -1 } else { 0 }
+    for i in e.start..e.end { v = (v << 8) | data[i] as i64 }
+    return v
+}
+
+public function boolean(data: &[]u8, e: &Element): bool! {
+    if e.tag != BOOLEAN || e.len() != 1 { return error(bad("a BOOLEAN that is not one byte")) }
+    let b = data[e.start]
+    if b != 0 && b != 0xFF { return error(bad("a BOOLEAN that is not 0 or FF")) }
+    return b == 0xFF
+}
+
+// The content of a BIT STRING whose bits fill whole bytes (keys, signatures).
+public function bitBytes(data: &[]u8, e: &Element): &[]u8! {
+    if e.tag != BIT_STRING || e.len() == 0 { return error(bad("not a BIT STRING")) }
+    if data[e.start] != 0 { return error(bad("a BIT STRING that does not fill whole bytes")) }
+    return &data[e.start + 1..e.end]
+}
+
+// Bits of a BIT STRING (bit 0 the first, as in KeyUsage), up to 16.
+public function bits(data: &[]u8, e: &Element): u16! {
+    if e.tag != BIT_STRING || e.len() == 0 || data[e.start] > 7 { return error(bad("not a BIT STRING")) }
+    var v: u16 = 0
+    for k in 0..16 {
+        let at = e.start + 1 + k / 8
+        if at < e.end && (data[at] & (0x80u8 >> (k % 8) as u8)) != 0 { v = v | (1u16 << k as u16) }
+    }
+    return v
+}
+
+// An OBJECT IDENTIFIER as dotted text ("2.5.4.3").
+public function oid(data: &[]u8, e: &Element): string! {
+    if e.tag != OID || e.len() == 0 { return error(bad("not an OBJECT IDENTIFIER")) }
+    var out = string.new()
+    var value: u64 = 0
+    var first = true
+    for i in e.start..e.end {
+        let b = data[i]
+        if value == 0 && b == 0x80 { return error(bad("an OBJECT IDENTIFIER that is not minimal")) }
+        if value > (1 << 56) { return error(bad("an OBJECT IDENTIFIER part too big")) }
+        value = (value << 7) | (b & 0x7F) as u64
+        if (b & 0x80) == 0 {
+            if first {
+                let top: u64 = if value < 40 { 0 } else if value < 80 { 1 } else { 2 }
+                out.push("{top}.{value - 40 * top}")
+                first = false
+            } else {
+                out.push(".{value}")
+            }
+            value = 0
+        }
+    }
+    if (data[e.end - 1] & 0x80) != 0 { return error(bad("an OBJECT IDENTIFIER cut short")) }
+    return out
+}
+
+// A string of any of the kinds names use, as UTF-8.
+public function text(data: &[]u8, e: &Element): string! {
+    let body = &data[e.start..e.end]
+    var out = string.new()
+    if e.tag == UTF8_STRING || e.tag == PRINTABLE_STRING || e.tag == IA5_STRING {
+        var copy: List[u8] = List.new()
+        copy.pushAll(body)
+        if let s = string.fromBytes(copy) { return s }
+        return error(bad("a string that is not UTF-8"))
+    } else if e.tag == TELETEX_STRING {
+        for b in body { out.pushCodePoint(b as u32) } // as Latin-1, as most programs read it
+    } else if e.tag == BMP_STRING {
+        if body.len() % 2 != 0 { return error(bad("a BMPString of an odd length")) }
+        var i: usize = 0
+        while i < body.len() {
+            out.pushCodePoint(((body[i] as u32) << 8) | body[i + 1] as u32)
+            i += 2
+        }
+    } else if e.tag == UNIVERSAL_STRING {
+        if body.len() % 4 != 0 { return error(bad("a UniversalString of a wrong length")) }
+        var i: usize = 0
+        while i < body.len() {
+            out.pushCodePoint(((body[i] as u32) << 24) | ((body[i + 1] as u32) << 16) | ((body[i + 2] as u32) << 8) | body[i + 3] as u32)
+            i += 4
+        }
+    } else {
+        return error(bad("not a string"))
+    }
+    return out
+}
+
+// A UTCTime or GeneralizedTime (whole seconds, ending in Z) as seconds since 1970 (UTC).
+public function time(data: &[]u8, e: &Element): i64! {
+    let t = &data[e.start..e.end]
+    var at: usize = 0
+    var year: i64 = 0
+    if e.tag == UTC_TIME && t.len() == 13 {
+        year = digits(t, 0, 2)?
+        year += if year < 50 { 2000 } else { 1900 }
+        at = 2
+    } else if e.tag == GENERALIZED_TIME && t.len() == 15 {
+        year = digits(t, 0, 4)?
+        at = 4
+    } else {
+        return error(bad("a time that is not YYMMDDHHMMSSZ or YYYYMMDDHHMMSSZ"))
+    }
+    if t[t.len() - 1] != 'Z' as u8 { return error(bad("a time not in UTC")) }
+    let month = digits(t, at, 2)?
+    let day = digits(t, at + 2, 2)?
+    let hour = digits(t, at + 4, 2)?
+    let minute = digits(t, at + 6, 2)?
+    let second = digits(t, at + 8, 2)?
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return error(bad("a time that is not a real date"))
+    }
+    return unixSeconds(year, month, day) + hour * 3600 + minute * 60 + second
+}
+
+// Seconds since 1970 at the start of a day (days from civil, H. Hinnant).
+public function unixSeconds(year: i64, month: i64, day: i64): i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return (era * 146097 + doe - 719468) * 86400
+}
+
+function digits(t: &[]u8, at: usize, n: usize): i64! {
+    var v: i64 = 0
+    for i in at..at + n {
+        let c = t[i]
+        if c < '0' as u8 || c > '9' as u8 { return error(bad("a time with a character that is not a digit")) }
+        v = v * 10 + (c - '0' as u8) as i64
+    }
+    return v
+}
+
+function hexByte(b: u8): string {
+    let d = "0123456789abcdef".bytes()
+    var s = string.new()
+    s.pushByte(d[(b >> 4) as usize])
+    s.pushByte(d[(b & 15) as usize])
+    return s
+}
+
+function bad(what: &str): Error { return Error.of(ErrorKind.InvalidData, "DER: {what}") }

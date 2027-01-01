@@ -1,0 +1,430 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Before a build: finds every package the program uses, gets each into the cache and keeps
+// bnl.lock up to date. A git package keeps its locked version while it fits bnl.toml, else the
+// newest that fits; one version of each repository is used.
+
+import alloc.list { List }
+import std.fs
+import app.basic.path
+import app.package.packages { Packages, ToolInfo, NO_PACKAGE }
+import app.package.manifest { readManifest, DependencySpec }
+import app.package.lock { readLock, Lock, LockEntry, lockText }
+import app.package.version { Version, Requirement, parseVersion, parseRequirement }
+import app.package.store { Git, cacheRoot, cacheName, hashFolder, removeAll }
+import app.basic.package { packageOf }
+
+public struct Settings {
+    public offline: bool      // --offline: no downloads
+    public locked: bool       // --locked: bnl.lock must not change
+    public updateAll: bool    // `bnl update`: newest fitting versions, whatever bnl.lock says
+    public updateName: &str   // `bnl update NAME`: the same for one dependency
+    public quiet: bool        // no "downloading ..." lines
+}
+
+public struct Prepared {
+    public packages: Packages
+    public error: string
+}
+
+struct Choice {
+    git: string
+    version: string    // "0.3.1"
+    commit: string
+    sha256: string
+    dir: string
+    package: u32
+}
+
+// What a bnl.toml asks for a repository: kept across attempts when two disagree.
+struct Need {
+    git: string
+    version: string    // as written
+    file: string       // the bnl.toml
+}
+
+struct Resolver {
+    settings: &Settings
+    lock: Lock
+    git: Git
+    cache: string
+    fetched: List[string]     // repositories brought up to date in this run
+    needs: List[Need]         // from earlier attempts
+    packages: Packages
+    choices: List[Choice]
+    seen: List[Need]          // in this attempt
+    conflict: bool
+    error: string
+
+    function walk(mut self, root: &str) {
+        self.packages = Packages.program(root)
+        self.choices = List.new()
+        self.seen = List.new()
+        self.conflict = false
+        var i: usize = 0
+        while i < self.packages.list.len() {
+            var dir = string.from(self.packages.root(i as u32))
+            var m = readManifest(dir.text())
+            if !m.error.isEmpty() {
+                self.error.push(m.error.text())
+                return
+            }
+            for d in m.dependencies {
+                var target = NO_PACKAGE
+                if !d.path.isEmpty() {
+                    var folder = path.normalize(path.join(dir.text(), d.path.text()).text())
+                    if !fs.isDir(folder.text()) {
+                        self.error.push("{m.file.text()}:{d.line}: the folder `{d.path.text()}` of `{d.name.text()}` is not there ({folder.text()})")
+                        return
+                    }
+                    target = self.packages.find(folder.text())
+                    if target == NO_PACKAGE { target = self.packages.add(d.name.text(), folder.text()) }
+                } else {
+                    target = self.gitPackage(d, m.file.text())
+                    if !self.error.isEmpty() || self.conflict { return }
+                }
+                self.packages.addDependency(i as u32, d.name.text(), target)
+            }
+            for t in m.tools {
+                if self.packages.tool(t.name.text()) != NO_PACKAGE { continue }
+                var tool = ToolInfo { name: string.from(t.name.text()), root: string.new(), git: string.new(), version: string.new() }
+                if !t.path.isEmpty() {
+                    tool.root = path.normalize(path.join(dir.text(), t.path.text()).text())
+                    if !fs.isDir(tool.root.text()) {
+                        self.error.push("{m.file.text()}:{t.line}: the folder `{t.path.text()}` of the tool `{t.name.text()}` is not there ({tool.root.text()})")
+                        return
+                    }
+                } else {
+                    let c = self.gitChoice(t, m.file.text())
+                    if !self.error.isEmpty() || self.conflict { return }
+                    let chosen = &self.choices.items()[c as usize]
+                    tool.root.push(chosen.dir.text())
+                    tool.git.push(chosen.git.text())
+                    tool.version.push(chosen.version.text())
+                }
+                self.packages.tools.push(tool)
+            }
+            i += 1
+        }
+    }
+
+    // The package for the git dependency `d` of `file`.
+    function gitPackage(mut self, d: &DependencySpec, file: &str): u32 {
+        let c = self.gitChoice(d, file)
+        if c == NO_PACKAGE { return NO_PACKAGE }
+        if self.choices.items()[c as usize].package == NO_PACKAGE {
+            var dir = string.from(self.choices.items()[c as usize].dir.text())
+            let p = self.packages.add(d.name.text(), dir.text())
+            self.choices.itemsMut()[c as usize].package = p
+        }
+        return self.choices.items()[c as usize].package
+    }
+
+    // The version chosen for the git dependency (or tool) `d` of `file`: its number in
+    // `choices`, or NO_PACKAGE (`error` or `conflict` is set then).
+    function gitChoice(mut self, d: &DependencySpec, file: &str): u32 {
+        var wanted: Requirement = Requirement { exact: false, lowest: Version { major: 0, minor: 0, patch: 0 }, parts: 1 }
+        if let r = parseRequirement(d.version.text()) {
+            wanted = r
+        } else {
+            self.error.push("{file}:{d.line}: `version = \"{d.version.text()}\"` is not a version: write e.g. \"1.2\" (1.2 or later, before 2.0) or \"=1.2.3\" (only 1.2.3)")
+            return NO_PACKAGE
+        }
+        self.seen.push(Need { git: string.from(d.git.text()), version: string.from(d.version.text()), file: string.from(file) })
+        for k, c in self.choices {
+            if c.git.text() != d.git.text() { continue }
+            if let v = parseVersion(c.version.text()) {
+                if wanted.allows(&v) { return k as u32 }
+            }
+            // Two packages ask for different versions: try again, choosing for both.
+            for s in self.seen {
+                if s.git.text() == d.git.text() && !self.hasNeed(s) {
+                    self.needs.push(Need { git: string.from(s.git.text()), version: string.from(s.version.text()), file: string.from(s.file.text()) })
+                }
+            }
+            self.conflict = true
+            return NO_PACKAGE
+        }
+        let c = self.choose(d.git.text(), d.name.text())
+        if !self.error.isEmpty() { return NO_PACKAGE }
+        self.choices.push(c)
+        return self.choices.len() as u32 - 1
+    }
+
+    function hasNeed(self, n: &Need): bool {
+        for x in self.needs {
+            if x.git.text() == n.git.text() && x.version.text() == n.version.text() { return true }
+        }
+        return false
+    }
+
+    // Whether every bnl.toml (seen so far, or in an earlier attempt) allows version `v` of `git`.
+    function allowed(self, git: &str, v: &Version): bool {
+        for list in [self.needs.items(), self.seen.items()] {
+            for n in list {
+                if n.git.text() != git { continue }
+                if let r = parseRequirement(n.version.text()) {
+                    if !r.allows(v) { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    // What the bnl.toml files ask for `git`, for messages: "\"0.3\" (in a/bnl.toml), ...".
+    function asked(self, git: &str): string {
+        var out = string.new()
+        var shown: List[string] = List.new()
+        for list in [self.needs.items(), self.seen.items()] {
+            for n in list {
+                if n.git.text() != git { continue }
+                var one = "\"{n.version.text()}\" (in {n.file.text()})"
+                var again = false
+                for s in shown {
+                    if s.text() == one.text() { again = true }
+                }
+                if again { continue }
+                if !out.isEmpty() { out.push(", ") }
+                out.push(one.text())
+                shown.push(one)
+            }
+        }
+        return out
+    }
+
+    // Chooses the version of `git` (the dependency `name`) and makes sure it is in the cache.
+    function choose(mut self, git: &str, name: &str): Choice {
+        var c = Choice { git: string.from(git), version: string.new(), commit: string.new(), sha256: string.new(),
+                         dir: string.new(), package: NO_PACKAGE }
+        if self.cache.isEmpty() {
+            self.error.push("cannot find a folder for downloaded packages: set BNL_HOME")
+            return c
+        }
+        var key = cacheName(git)
+        var db = path.join(self.cache.text(), "git/{key.text()}.git")
+        let update = self.settings.updateAll || self.settings.updateName == name
+        let at = self.lock.find(git)
+        if !update && at != 0xffffffff {
+            let e = &self.lock.entries.items()[at as usize]
+            if let v = parseVersion(e.version.text()) {
+                if self.allowed(git, &v) {
+                    c.version.push(e.version.text())
+                    c.commit.push(e.commit.text())
+                    c.sha256.push(e.sha256.text())
+                    c.dir = path.join(self.cache.text(), "packages/{key.text()}/v{e.version.text()}")
+                    if !fs.isDir(c.dir.text()) { self.fetchLocked(&c, db.text(), name) }
+                    return c
+                }
+            }
+        }
+        if self.settings.locked {
+            self.error.push("bnl.lock has no version of {git} that fits {self.asked(git).text()}: run the build without --locked to update bnl.lock")
+            return c
+        }
+        self.bringUpToDate(git, db.text())
+        if !self.error.isEmpty() { return c }
+        var tags = self.git.tags(db.text(), &mut self.error)
+        var best = string.new()
+        var bestVersion = Version { major: 0, minor: 0, patch: 0 }
+        var all: List[Version] = List.new() // newest first, for messages
+        for t in tags {
+            if let v = parseVersion(t.text()) {
+                var at: usize = 0
+                while at < all.len() && all.items()[at].after(&v) { at += 1 }
+                all.insert(at, v)
+                if self.allowed(git, &v) && (best.isEmpty() || v.after(&bestVersion)) {
+                    best = string.from(t.text())
+                    bestVersion = v
+                }
+            }
+        }
+        if !self.error.isEmpty() { return c }
+        if best.isEmpty() {
+            if all.isEmpty() {
+                self.error.push("{git} has no versions: a version is a git tag like v1.0.0")
+            } else {
+                var versions = string.new()
+                for i, v in all {
+                    if i == 12 {
+                        versions.push(", ...")
+                        break
+                    }
+                    if i > 0 { versions.push(", ") }
+                    versions.push(v.show().text())
+                }
+                self.error.push("no version of {git} fits {self.asked(git).text()}; it has {versions.text()}")
+            }
+            return c
+        }
+        c.version = bestVersion.show()
+        c.commit = self.git.commit(db.text(), best.text())
+        if c.commit.isEmpty() {
+            self.error.push("cannot read the tag {best.text()} of {git}")
+            return c
+        }
+        c.dir = path.join(self.cache.text(), "packages/{key.text()}/v{c.version.text()}")
+        if !fs.isDir(c.dir.text()) {
+            self.say("downloading {git} {c.version.text()}")
+            self.git.checkout(db.text(), c.commit.text(), c.dir.text(), &mut self.error)
+            if !self.error.isEmpty() { return c }
+        }
+        c.sha256 = hashFolder(c.dir.text())
+        return c
+    }
+
+    // The version bnl.lock names is not in the cache: gets that commit and checks its files.
+    function fetchLocked(mut self, c: &Choice, db: &str, name: &str) {
+        if self.settings.offline {
+            self.error.push("{c.git.text()} {c.version.text()} is not downloaded yet: build without --offline once (or run `bnl fetch`)")
+            return
+        }
+        if !self.git.found() {
+            self.error.push("downloading {c.git.text()} needs git: install it (https://git-scm.com) and put it on the PATH")
+            return
+        }
+        if !fs.isDir(db) || self.git.commit(db, c.commit.text()).text() != c.commit.text() {
+            self.git.download(c.git.text(), db, &mut self.error)
+            if !self.error.isEmpty() { return }
+            self.fetched.push(string.from(c.git.text()))
+        }
+        if self.git.commit(db, c.commit.text()).text() != c.commit.text() {
+            self.error.push("{c.git.text()} no longer has the commit {c.commit.text()} of version {c.version.text()} (in bnl.lock): run `bnl update {name}`")
+            return
+        }
+        self.say("downloading {c.git.text()} {c.version.text()}")
+        self.git.checkout(db, c.commit.text(), c.dir.text(), &mut self.error)
+        if !self.error.isEmpty() { return }
+        var sha = hashFolder(c.dir.text())
+        if sha.text() != c.sha256.text() {
+            removeAll(c.dir.text())
+            self.error.push("the files of {c.git.text()} {c.version.text()} are not those bnl.lock names (SHA-256 {sha.text()}, not {c.sha256.text()}): the version was changed after it was published. Look at the change, then run `bnl update {name}` to use it")
+        }
+    }
+
+    // Gets the newest tags of `git` (once per run; not with --offline).
+    function bringUpToDate(mut self, git: &str, db: &str) {
+        for f in self.fetched {
+            if f.text() == git { return }
+        }
+        if self.settings.offline {
+            if !fs.isDir(db) {
+                self.error.push("{git} is not downloaded yet: build without --offline once (or run `bnl fetch`)")
+            }
+            return
+        }
+        if !self.git.found() {
+            self.error.push("downloading {git} needs git: install it (https://git-scm.com) and put it on the PATH")
+            return
+        }
+        self.say("updating {git}")
+        self.git.download(git, db, &mut self.error)
+        self.fetched.push(string.from(git))
+    }
+
+    function say(self, message: &str) {
+        if !self.settings.quiet { eprint("bnl: {message}\n") }
+    }
+}
+
+// Finds the packages of the program in the folder `root` (see above).
+public function preparePackages(root: &str, settings: &Settings): Prepared {
+    var r = Resolver { settings, lock: readLock(root), git: Git.new(), cache: cacheRoot(), fetched: List.new(),
+                       needs: List.new(), packages: Packages.program(root), choices: List.new(), seen: List.new(),
+                       conflict: false, error: string.new() }
+    if !r.lock.error.isEmpty() {
+        return Prepared { packages: r.packages, error: string.from(r.lock.error.text()) }
+    }
+    for attempt in 0..8 {
+        r.walk(root)
+        if !r.error.isEmpty() || !r.conflict { break }
+    }
+    if r.error.isEmpty() && r.conflict {
+        r.error.push("cannot choose versions that every bnl.toml allows")
+    }
+    if !r.error.isEmpty() {
+        return Prepared { packages: r.packages, error: string.from(r.error.text()) }
+    }
+    // bnl.lock: written when it would change (never just because it is missing and empty).
+    var entries: List[LockEntry] = List.new()
+    for c in r.choices {
+        entries.push(LockEntry { git: string.from(c.git.text()), version: string.from(c.version.text()),
+                                 commit: string.from(c.commit.text()), sha256: string.from(c.sha256.text()) })
+    }
+    var now = lockText(entries.items())
+    var before = lockText(r.lock.entries.items())
+    if now.text() != before.text() {
+        if settings.locked {
+            r.error.push("bnl.lock would change: run without --locked to update it")
+        } else {
+            fs.writeFile(r.lock.file.text(), now.text()) or err {
+                r.error.push("cannot write {r.lock.file.text()}")
+            }
+        }
+    }
+    return Prepared { packages: r.packages, error: r.error }
+}
+
+// The newest version of the repository `git` that `version` allows ("0.1", "=0.1.2"), in the
+// cache (for `bnl install`): the tool `name` there. Sets `error`.
+public function fetchTool(name: &str, git: &str, version: &str, offline: bool, error: &mut string): ToolInfo {
+    let settings = Settings { offline, locked: false, updateAll: true, updateName: "", quiet: false }
+    var r = Resolver { settings: &settings, lock: readLock(""), git: Git.new(), cache: cacheRoot(), fetched: List.new(),
+                       needs: List.new(), packages: Packages.program(""), choices: List.new(), seen: List.new(),
+                       conflict: false, error: string.new() }
+    r.seen.push(Need { git: string.from(git), version: string.from(version), file: string.from("bnl install") })
+    let c = r.choose(git, name)
+    if !r.error.isEmpty() { error.push(r.error.text()) }
+    return ToolInfo { name: string.from(name), root: c.dir, git: string.from(git), version: c.version }
+}
+
+// The newest version of `git`, as "1.2.3" (for `bnl add` without a version). Sets `error`.
+public function newestVersion(git: &str, offline: bool, error: &mut string): string {
+    var name = string.new()
+    return newestOf(git, offline, error, &mut name)
+}
+
+// The newest version of `git` and, in `name`, the name its bnl.toml gives it there (or "").
+public function newestOf(git: &str, offline: bool, error: &mut string, name: &mut string): string {
+    let settings = Settings { offline, locked: false, updateAll: true, updateName: "", quiet: false }
+    var r = Resolver { settings: &settings, lock: readLock(""), git: Git.new(), cache: cacheRoot(), fetched: List.new(),
+                       needs: List.new(), packages: Packages.program(""), choices: List.new(), seen: List.new(),
+                       conflict: false, error: string.new() }
+    var out = string.new()
+    if r.cache.isEmpty() {
+        error.push("cannot find a folder for downloaded packages: set BNL_HOME")
+        return out
+    }
+    var key = cacheName(git)
+    var db = path.join(r.cache.text(), "git/{key.text()}.git")
+    r.bringUpToDate(git, db.text())
+    var tags = r.git.tags(db.text(), &mut r.error)
+    var best = Version { major: 0, minor: 0, patch: 0 }
+    var any = false
+    for t in tags {
+        if let v = parseVersion(t.text()) {
+            if !any || v.after(&best) { best = v }
+            any = true
+        }
+    }
+    if !r.error.isEmpty() {
+        error.push(r.error.text())
+    } else if !any {
+        error.push("{git} has no versions: a version is a git tag like v1.0.0")
+    } else {
+        out = best.show()
+        for t in tags {
+            if let v = parseVersion(t.text()) {
+                if v.show() == out.text() {
+                    let toml = r.git.show(db.text(), t.text(), "bnl.toml")
+                    if toml.len() > 0 {
+                        let p = packageOf(toml.text(), "bnl.toml")
+                        if p.error.isEmpty() { name.push(p.name.text()) }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    return out
+}

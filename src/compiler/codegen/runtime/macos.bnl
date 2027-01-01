@@ -1,0 +1,14 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// macOS needs no assembly from bnl: libSystem, on every Mac, gives the start code (which calls
+// `main`), memory copy and fill, and the system functions. Apple supports programs only
+// through libSystem (its system call numbers change), so bnl uses it like a C program does:
+// codegen.bnl makes a `main` that calls the program (startProgram), link.bnl links
+// libSystem (linkMacos), and the library calls its functions (`@os("macos")`).
+
+// What libSystem gives that compiled code may call without a declaration (LLVM's memory
+// operations, floating point remainders, the stub binder of older programs).
+public const MACOS_ALWAYS: [9]&str = [
+    "memcpy", "memmove", "memset", "bzero", "__bzero", "fmod", "fmodf", "__stack_chk_fail", "__stack_chk_guard",
+]

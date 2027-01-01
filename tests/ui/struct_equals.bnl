@@ -1,0 +1,8 @@
+// A struct owning memory (a List) has no `==`; arrays have no `<`.
+struct H { items: List[i32] }
+function main() {
+    let a = H { items: List.new() }
+    println("{a == a}")
+    let p = [1, 2]
+    println("{p < p}")
+}

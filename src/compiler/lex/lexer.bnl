@@ -1,0 +1,790 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The lexer: source bytes -> tokens (`bnl tokens` prints them).
+//
+// Line breaks end statements: the lexer gives a Newline token where a line ends, except
+// inside ( ) and [ ], and after a token that cannot end a statement (`+`, `,`, `=`, ...).
+
+import alloc.list { List }
+import app.basic.diagnostics { Diagnostics }
+import app.basic.source { SourceMap }
+import app.basic.utf8 { decode, view, isIdentStart, isIdentContinue, banglaDigitValue, normalizeIdentifier,
+                        codePointName, pushUtf8 }
+import app.lex.token { Token, TokenKind, Keywords, BANGLA, INTERPOLATED, kindName }
+
+// The script of the digits in a number.
+const NO_SCRIPT = 0
+const ASCII = 1
+const BANGLA_DIGITS = 2
+
+const NUMBER_SUFFIXES: [14]&str = [
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+]
+
+function isAsciiDigit(c: u8): bool { return c >= '0' as u8 && c <= '9' as u8 }
+
+function hexValue(c: u8): i32 {
+    if c >= '0' as u8 && c <= '9' as u8 { return (c - '0' as u8) as i32 }
+    if c >= 'a' as u8 && c <= 'f' as u8 { return (c - 'a' as u8) as i32 + 10 }
+    if c >= 'A' as u8 && c <= 'F' as u8 { return (c - 'A' as u8) as i32 + 10 }
+    return -1
+}
+
+
+// Tokens after which a line break does NOT end the statement.
+function continuesLine(k: TokenKind): bool {
+    return match k {
+        TokenKind.LParen | TokenKind.LBracket | TokenKind.LBrace | TokenKind.Comma | TokenKind.Dot |
+        TokenKind.DotDot | TokenKind.DotDotEq | TokenKind.Colon | TokenKind.FatArrow | TokenKind.At |
+        TokenKind.Tilde | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash |
+        TokenKind.Percent | TokenKind.Caret | TokenKind.Amp | TokenKind.Pipe | TokenKind.Shl |
+        TokenKind.Shr | TokenKind.AmpAmp | TokenKind.PipePipe | TokenKind.EqEq | TokenKind.BangEq |
+        TokenKind.Lt | TokenKind.Gt | TokenKind.LtEq | TokenKind.GtEq | TokenKind.Eq |
+        TokenKind.PlusEq | TokenKind.MinusEq | TokenKind.StarEq | TokenKind.SlashEq |
+        TokenKind.PercentEq | TokenKind.CaretEq | TokenKind.AmpEq | TokenKind.PipeEq |
+        TokenKind.ShlEq | TokenKind.ShrEq => true,
+        _ => false,
+    }
+}
+
+// The text of a string or char literal with its escapes decoded (`\n`, `\u{0985}`, ...)
+// and `{{` / `}}` as one brace. Malformed escapes (reported by the lexer) stay as they are.
+public function unescape(raw: &str): string {
+    let r = raw.bytes()
+    var out = string.withCapacity(r.len())
+    var i: usize = 0
+    while i < r.len() {
+        let c = r[i]
+        if (c == '{' as u8 || c == '}' as u8) && i + 1 < r.len() && r[i + 1] == c {
+            out.pushByte(c)
+            i += 2
+            continue
+        }
+        if c != '\\' as u8 || i + 1 >= r.len() {
+            out.pushByte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        let e = r[i]
+        if e == 'n' as u8 {
+            out.pushByte('\n' as u8)
+        } else if e == 't' as u8 {
+            out.pushByte('\t' as u8)
+        } else if e == 'r' as u8 {
+            out.pushByte('\r' as u8)
+        } else if e == '0' as u8 {
+            out.pushByte(0)
+        } else if e == '\\' as u8 || e == '"' as u8 || e == '\'' as u8 || e == '{' as u8 || e == '}' as u8 {
+            out.pushByte(e)
+        } else if e == 'u' as u8 {
+            var j = i + 1
+            var cp: u32 = 0
+            var done = false
+            if j < r.len() && r[j] == '{' as u8 {
+                j += 1
+                while j < r.len() && hexValue(r[j]) >= 0 {
+                    cp = cp.wrappingMul(16).wrappingAdd(hexValue(r[j]) as u32)
+                    j += 1
+                }
+                if j < r.len() && r[j] == '}' as u8 {
+                    pushUtf8(&mut out, cp)
+                    i = j
+                    done = true
+                }
+            }
+            if !done { out.push("\\u") }
+        } else {
+            out.pushByte('\\' as u8)
+            out.pushByte(e)
+        }
+        i += 1
+    }
+    return out
+}
+
+function isNumberSuffix(s: &str): bool {
+    for x in NUMBER_SUFFIXES {
+        if s == x { return true }
+    }
+    return false
+}
+
+public function newToken(kind: TokenKind, lo: u32, hi: u32): Token {
+    return Token { kind, flags: 0, lo, hi, value: string.new(), suffix: string.new() }
+}
+
+struct Digit {
+    value: u8
+    len: usize
+    script: i32
+}
+
+public struct Lexer {
+    src: &[]u8
+    base: u32 // the position of src[0]
+    pos: usize
+    diag: &mut Diagnostics
+    keywords: &Keywords
+    newlineSeen: bool
+    newlinePos: usize
+
+    // A lexer for `src`, whose first byte is at position `base` (SourceFile.base for a whole
+    // file; more for a part of one, such as a `{value}` inside a string).
+    public function new(src: &[]u8, base: u32, diag: &mut Diagnostics, keywords: &Keywords): Lexer {
+        return Lexer { src, base, pos: 0, diag, keywords, newlineSeen: false, newlinePos: 0 }
+    }
+
+    function span(self, lo: usize): u32 { return self.base + lo as u32 }
+
+    function error(mut self, lo: usize, hi: usize, message: &str) {
+        self.diag.error(self.span(lo), self.span(hi), message)
+    }
+
+    function at(self, i: usize): u8 {
+        if i < self.src.len() { return self.src[i] }
+        return 0
+    }
+
+    public function tokenize(mut self): List[Token] {
+        var out: List[Token] = List.new()
+        var brackets: List[TokenKind] = List.new() // open ( [ { not yet closed
+        for {
+            self.newlineSeen = false
+            self.skipTrivia()
+            if self.newlineSeen { self.maybeNewline(&mut out, &brackets, self.newlinePos) }
+            if self.pos >= self.src.len() { break }
+
+            if let t = self.scan() {
+                match t.kind {
+                    TokenKind.LParen | TokenKind.LBracket | TokenKind.LBrace => brackets.push(t.kind),
+                    TokenKind.RParen | TokenKind.RBracket | TokenKind.RBrace => {
+                        // Mismatched brackets are reported by the parser; only pop a matching opener.
+                        let open = match t.kind {
+                            TokenKind.RParen => TokenKind.LParen,
+                            TokenKind.RBracket => TokenKind.LBracket,
+                            _ => TokenKind.LBrace,
+                        }
+                        if let last = brackets.last() {
+                            if last == open { brackets.pop() }
+                        }
+                    }
+                    _ => {}
+                }
+                out.push(t)
+            }
+        }
+        self.maybeNewline(&mut out, &brackets, self.src.len())
+        let end = self.span(self.src.len())
+        out.push(newToken(TokenKind.Eof, end, end))
+        return out
+    }
+
+    function maybeNewline(self, out: &mut List[Token], brackets: &List[TokenKind], at: usize) {
+        if out.len() > 0 {
+            let lastKind = out.items()[out.len() - 1].kind
+            if lastKind == TokenKind.Newline { return }
+            if let b = brackets.last() {
+                if b != TokenKind.LBrace { return }
+            }
+            if continuesLine(lastKind) { return }
+            let hi = if at < self.src.len() { at + 1 } else { at }
+            out.push(newToken(TokenKind.Newline, self.span(at), self.span(hi)))
+        }
+    }
+
+    function sawNewline(mut self) {
+        if !self.newlineSeen {
+            self.newlineSeen = true
+            self.newlinePos = self.pos
+        }
+    }
+
+    function skipTrivia(mut self) {
+        let s = self.src
+        while self.pos < s.len() {
+            let c = s[self.pos]
+            if c == '\n' as u8 {
+                self.sawNewline()
+                self.pos += 1
+            } else if c == ' ' as u8 || c == '\t' as u8 || c == '\r' as u8 || c == 0x0B || c == 0x0C {
+                self.pos += 1
+            } else if c == '/' as u8 && self.at(self.pos + 1) == '/' as u8 {
+                while self.pos < s.len() && s[self.pos] != '\n' as u8 { self.pos += 1 }
+            } else if c == '/' as u8 && self.at(self.pos + 1) == '*' as u8 {
+                let start = self.pos
+                self.pos += 2
+                var depth = 1
+                while self.pos < s.len() && depth > 0 {
+                    if s[self.pos] == '/' as u8 && self.at(self.pos + 1) == '*' as u8 {
+                        depth += 1
+                        self.pos += 2
+                    } else if s[self.pos] == '*' as u8 && self.at(self.pos + 1) == '/' as u8 {
+                        depth -= 1
+                        self.pos += 2
+                    } else {
+                        if s[self.pos] == '\n' as u8 { self.sawNewline() }
+                        self.pos += 1
+                    }
+                }
+                if depth > 0 {
+                    self.error(start, start + 2, "unterminated block comment")
+                    self.diag.label("comment starts here")
+                    self.diag.help("add `*/` to close the comment")
+                }
+            } else {
+                return
+            }
+        }
+    }
+
+    // One token at pos, or null after an error (pos has moved on).
+    function scan(mut self): Token? {
+        let s = self.src
+        let c = s[self.pos]
+        let d = decode(s, self.pos)
+        if !d.ok {
+            self.error(self.pos, self.pos + 1, "invalid UTF-8 in source file")
+            self.diag.note("Bnlang source files must be encoded as UTF-8")
+            self.pos += 1
+            return null
+        }
+        if c == 'r' as u8 && (self.at(self.pos + 1) == '"' as u8 || self.at(self.pos + 1) == '#' as u8) {
+            var q = self.pos + 1
+            while q < s.len() && s[q] == '#' as u8 { q += 1 }
+            if q < s.len() && s[q] == '"' as u8 { return self.lexRawString() }
+        }
+        if isAsciiDigit(c) || banglaDigitValue(d.cp) >= 0 { return self.lexNumber() }
+        if isIdentStart(d.cp) { return self.lexIdent() }
+        if c == '"' as u8 { return self.lexString() }
+        if c == '\'' as u8 { return self.lexChar() }
+        if let t = self.lexPunct() { return t }
+
+        var shown = string.new()
+        shown.pushCodePoint(d.cp)
+        var name = codePointName(d.cp)
+        self.error(self.pos, self.pos + d.len, "unexpected character `{shown.text()}` ({name.text()})")
+        match d.cp {
+            0x00A0 => self.diag.help("this is a no-break space; use a normal space"),
+            0x201C | 0x201D => self.diag.help("this is a curly quote; use a straight quote `\"`"),
+            0x2018 | 0x2019 => self.diag.help("this is a curly quote; use a straight quote `'`"),
+            0x0964 => self.diag.help("statements end at a line break; `।` is not needed"),
+            0xFF1B => self.diag.help("this is a full-width semicolon; use `;` or a line break"),
+            _ => {}
+        }
+        self.pos += d.len
+        return null
+    }
+
+    function lexIdent(mut self): Token {
+        let s = self.src
+        let start = self.pos
+        self.pos += decode(s, self.pos).len
+        while self.pos < s.len() {
+            let d = decode(s, self.pos)
+            if !d.ok || !isIdentContinue(d.cp) { break }
+            self.pos += d.len
+        }
+        let name = normalizeIdentifier(&s[start..self.pos])
+        var t = newToken(TokenKind.Ident, self.span(start), self.span(self.pos))
+        if let kw = self.keywords.find(name.text()) {
+            t.kind = kw.kind
+            if kw.bangla { t.flags |= BANGLA }
+            return t
+        }
+        t.value = name
+        return t
+    }
+
+    function digitAt(self, at: usize): Digit? {
+        let s = self.src
+        if at >= s.len() { return null }
+        if isAsciiDigit(s[at]) { return Digit { value: s[at] - '0' as u8, len: 1, script: ASCII } }
+        let d = decode(s, at)
+        let v = banglaDigitValue(d.cp)
+        if v < 0 { return null }
+        return Digit { value: v as u8, len: d.len, script: BANGLA_DIGITS }
+    }
+
+    // Decimal digits (ASCII or Bangla, `_` between them) into `value`.
+    function scanDecimalDigits(mut self, value: &mut string, script: &mut i32, mixed: &mut bool) {
+        for {
+            if self.at(self.pos) == '_' as u8 && self.pos < self.src.len() {
+                self.pos += 1
+                continue
+            }
+            if let d = self.digitAt(self.pos) {
+                if *script == NO_SCRIPT {
+                    *script = d.script
+                } else if *script != d.script {
+                    *mixed = true
+                }
+                value.pushByte('0' as u8 + d.value)
+                self.pos += d.len
+            } else {
+                return
+            }
+        }
+    }
+
+    function lexNumber(mut self): Token {
+        let s = self.src
+        let start = self.pos
+        var value = string.new()
+        var script = NO_SCRIPT
+        var mixed = false
+        var isFloat = false
+        var radix = 10
+
+        let r = self.at(self.pos + 1)
+        if s[self.pos] == '0' as u8 && (r == 'x' as u8 || r == 'o' as u8 || r == 'b' as u8) {
+            radix = if r == 'x' as u8 { 16 } else if r == 'o' as u8 { 8 } else { 2 }
+            value.pushByte('0' as u8)
+            value.pushByte(r)
+            self.pos += 2
+            var digits = 0
+            while self.pos < s.len() {
+                let c = s[self.pos]
+                if c == '_' as u8 {
+                    self.pos += 1
+                    continue
+                }
+                let v = hexValue(c)
+                if v < 0 || v >= radix { break }
+                value.pushByte(if c >= 'A' as u8 && c <= 'F' as u8 { c - 'A' as u8 + 'a' as u8 } else { c })
+                digits += 1
+                self.pos += 1
+            }
+            if digits == 0 {
+                var rs = string.new()
+                rs.pushByte(r)
+                self.error(start, self.pos, "expected digits after `0{rs.text()}`")
+            } else if self.pos < s.len() && isAsciiDigit(s[self.pos]) {
+                let bad = self.pos
+                while self.pos < s.len() && isAsciiDigit(s[self.pos]) { self.pos += 1 }
+                self.error(bad, self.pos, "invalid digit for a base {radix} number")
+            }
+        } else {
+            self.scanDecimalDigits(&mut value, &mut script, &mut mixed)
+
+            // Fraction: only if a digit follows the dot, so `0..10` and `1.max()` still work.
+            if self.at(self.pos) == '.' as u8 && self.pos < s.len() && self.digitAt(self.pos + 1) != null {
+                isFloat = true
+                value.push(".")
+                self.pos += 1
+                self.scanDecimalDigits(&mut value, &mut script, &mut mixed)
+            }
+            // Exponent: e10, e+10, e-10
+            if self.pos < s.len() && (s[self.pos] == 'e' as u8 || s[self.pos] == 'E' as u8) {
+                var q = self.pos + 1
+                var sign: u8 = 0
+                if q < s.len() && (s[q] == '+' as u8 || s[q] == '-' as u8) {
+                    sign = s[q]
+                    q += 1
+                }
+                if self.digitAt(q) != null {
+                    isFloat = true
+                    value.push("e")
+                    if sign != 0 { value.pushByte(sign) }
+                    self.pos = q
+                    self.scanDecimalDigits(&mut value, &mut script, &mut mixed)
+                }
+            }
+        }
+
+        // Suffix: 42u8, 1.5f32
+        let suffixStart = self.pos
+        if self.pos < s.len() {
+            let d = decode(s, self.pos)
+            if d.ok && isIdentStart(d.cp) {
+                self.pos += d.len
+                while self.pos < s.len() {
+                    let e = decode(s, self.pos)
+                    if !e.ok || !isIdentContinue(e.cp) { break }
+                    self.pos += e.len
+                }
+            }
+        }
+        let suffix = view(&s[suffixStart..self.pos])
+        if suffix.len() > 0 {
+            if !isNumberSuffix(suffix) {
+                self.error(suffixStart, self.pos, "invalid suffix `{suffix}` on a number")
+                self.diag.help("valid suffixes are i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64")
+            } else if suffix.bytes()[0] == 'f' as u8 {
+                if radix != 10 {
+                    self.error(suffixStart, self.pos, "a float suffix cannot be used on a base {radix} number")
+                }
+                isFloat = true
+            } else if isFloat {
+                self.error(suffixStart, self.pos, "integer suffix `{suffix}` on a float number")
+            }
+        }
+
+        if mixed {
+            self.error(start, suffixStart, "number mixes ASCII and Bangla digits")
+            self.diag.help("write all digits in one script, e.g. `42` or `৪২`")
+        }
+
+        var t = newToken(if isFloat { TokenKind.FloatLit } else { TokenKind.IntLit },
+                         self.span(start), self.span(self.pos))
+        t.value = value
+        t.suffix.push(suffix)
+        return t
+    }
+
+    function scanEscape(mut self) {
+        let s = self.src
+        let start = self.pos
+        self.pos += 1 // backslash
+        if self.pos >= s.len() { return }
+        let c = s[self.pos]
+        if c == 'n' as u8 || c == 't' as u8 || c == 'r' as u8 || c == '0' as u8 || c == '\\' as u8 ||
+           c == '"' as u8 || c == '\'' as u8 || c == '{' as u8 || c == '}' as u8 {
+            self.pos += 1
+            return
+        }
+        if c == 'u' as u8 {
+            self.pos += 1
+            if self.pos >= s.len() || s[self.pos] != '{' as u8 {
+                self.error(start, self.pos, "expected `{{` after `\\u`")
+                self.diag.help("write a Unicode escape as `\\u{{0985}}`")
+                return
+            }
+            self.pos += 1
+            var cp: u32 = 0
+            var digits = 0
+            while self.pos < s.len() && hexValue(s[self.pos]) >= 0 {
+                cp = cp.wrappingMul(16).wrappingAdd(hexValue(s[self.pos]) as u32)
+                digits += 1
+                self.pos += 1
+            }
+            let closed = self.pos < s.len() && s[self.pos] == '}' as u8
+            if closed { self.pos += 1 }
+            if !closed || digits == 0 || digits > 6 {
+                self.error(start, self.pos, "malformed Unicode escape")
+                self.diag.help("write 1 to 6 hex digits, e.g. `\\u{{0985}}`")
+            } else if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                self.error(start, self.pos, "invalid Unicode code point in escape")
+            }
+            return
+        }
+        let d = decode(s, self.pos)
+        var shown = string.new()
+        shown.pushCodePoint(d.cp)
+        self.pos += d.len
+        self.error(start, self.pos, "unknown escape `\\{shown.text()}`")
+        self.diag.help("valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\' \\{{ \\}} \\u{{...}}")
+    }
+
+    // Where the `{ ... }` value in a string that starts at `p` (just after the `{`) ends, or
+    // null if it does not end on the same line. Only looks; reports nothing.
+    function holeEnd(self, from: usize): usize? {
+        let s = self.src
+        var p = from
+        var depth = 1
+        var inString = false
+        while p < s.len() {
+            let c = s[p]
+            if c == '\n' as u8 { return null }
+            if inString {
+                if c == '\\' as u8 {
+                    p += 2
+                    continue
+                }
+                if c == '"' as u8 { inString = false }
+            } else if c == '"' as u8 {
+                inString = true
+            } else if c == '{' as u8 {
+                depth += 1
+            } else if c == '}' as u8 {
+                depth -= 1
+                if depth == 0 { return p + 1 }
+            }
+            p += 1
+        }
+        return null
+    }
+
+    // Scans `{ expr }` inside a string. pos is just after the `{`.
+    function scanInterpolation(mut self, openBrace: usize): bool {
+        let s = self.src
+        if self.at(self.pos) == '}' as u8 && self.pos < s.len() {
+            self.pos += 1
+            self.error(openBrace, self.pos, "empty `{{}}` in string")
+            self.diag.help("write `{{{{}}}}` for literal braces, or put a value inside: `{{name}}`")
+            return true
+        }
+        var depth = 1
+        while self.pos < s.len() {
+            let c = s[self.pos]
+            if c == '"' as u8 {
+                self.pos += 1
+                var nested = false
+                if !self.scanStringBody(&mut nested) { return false }
+            } else if c == '{' as u8 {
+                depth += 1
+                self.pos += 1
+            } else if c == '}' as u8 {
+                self.pos += 1
+                depth -= 1
+                if depth == 0 { return true }
+            } else {
+                self.pos += 1 // UTF-8 continuation bytes never equal ASCII delimiters
+            }
+        }
+        return false
+    }
+
+    // Scans a string body. pos is just after the opening quote. False if unterminated.
+    function scanStringBody(mut self, interpolated: &mut bool): bool {
+        let s = self.src
+        while self.pos < s.len() {
+            let c = s[self.pos]
+            if c == '"' as u8 {
+                self.pos += 1
+                return true
+            }
+            if c == '\\' as u8 {
+                self.scanEscape()
+                continue
+            }
+            if c == '{' as u8 {
+                if self.at(self.pos + 1) == '{' as u8 {
+                    self.pos += 2
+                    continue
+                }
+                let open = self.pos
+                self.pos += 1
+                if self.holeEnd(self.pos) == null {
+                    // Most likely a literal `{`: one error, then go on with the text.
+                    self.error(open, open + 1, "`{{` in a string starts a value, like `{{name}}`, but this one is not closed on this line")
+                    self.diag.help("write `{{{{` for a literal `{{`")
+                    continue
+                }
+                *interpolated = true
+                if !self.scanInterpolation(open) { return false }
+                continue
+            }
+            if c == '}' as u8 {
+                if self.at(self.pos + 1) == '}' as u8 {
+                    self.pos += 2
+                    continue
+                }
+                self.error(self.pos, self.pos + 1, "unmatched `}}` in string")
+                self.diag.help("write `}}}}` for a literal `}}`")
+                self.pos += 1
+                continue
+            }
+            let d = decode(s, self.pos)
+            if !d.ok { self.error(self.pos, self.pos + 1, "invalid UTF-8 in string") }
+            self.pos += d.len
+        }
+        return false
+    }
+
+    function lexString(mut self): Token {
+        let start = self.pos
+        self.pos += 1
+        var interpolated = false
+        let closed = self.scanStringBody(&mut interpolated)
+        if !closed {
+            self.error(start, start + 1, "unterminated string")
+            self.diag.label("string starts here")
+            self.diag.help("add a closing `\"`")
+        }
+        let bodyEnd = if closed { self.pos - 1 } else { self.pos }
+        var t = newToken(TokenKind.StringLit, self.span(start), self.span(self.pos))
+        t.value.push(view(&self.src[start + 1..bodyEnd]))
+        if interpolated { t.flags |= INTERPOLATED }
+        return t
+    }
+
+    function lexRawString(mut self): Token {
+        let s = self.src
+        let start = self.pos
+        self.pos += 1 // 'r'
+        var hashes: usize = 0
+        while s[self.pos] == '#' as u8 {
+            hashes += 1
+            self.pos += 1
+        }
+        self.pos += 1 // opening quote
+        let bodyStart = self.pos
+        for {
+            if self.pos >= s.len() {
+                var close = string.from("\"")
+                for i in 0..hashes { close.push("#") }
+                self.error(start, bodyStart, "unterminated raw string")
+                self.diag.label("raw string starts here")
+                self.diag.help("add a closing `{close.text()}`")
+                var t = newToken(TokenKind.RawStringLit, self.span(start), self.span(self.pos))
+                t.value.push(view(&s[bodyStart..]))
+                return t
+            }
+            if s[self.pos] == '"' as u8 {
+                var k: usize = 0
+                while k < hashes && self.pos + 1 + k < s.len() && s[self.pos + 1 + k] == '#' as u8 { k += 1 }
+                if k == hashes {
+                    let bodyEnd = self.pos
+                    self.pos += 1 + hashes
+                    var t = newToken(TokenKind.RawStringLit, self.span(start), self.span(self.pos))
+                    t.value.push(view(&s[bodyStart..bodyEnd]))
+                    return t
+                }
+            }
+            self.pos += 1
+        }
+    }
+
+    function lexChar(mut self): Token {
+        let s = self.src
+        let start = self.pos
+        self.pos += 1
+        if self.pos < s.len() && s[self.pos] == '\'' as u8 {
+            self.pos += 1
+            self.error(start, self.pos, "empty character literal")
+            return newToken(TokenKind.CharLit, self.span(start), self.span(self.pos))
+        }
+        let bodyStart = self.pos
+        if self.pos < s.len() && s[self.pos] == '\\' as u8 {
+            self.scanEscape()
+        } else if self.pos < s.len() && s[self.pos] != '\n' as u8 {
+            self.pos += decode(s, self.pos).len
+        }
+
+        if self.pos < s.len() && s[self.pos] == '\'' as u8 {
+            var t = newToken(TokenKind.CharLit, self.span(start), self.span(self.pos + 1))
+            t.value.push(view(&s[bodyStart..self.pos]))
+            self.pos += 1
+            return t
+        }
+
+        // More than one character, e.g. 'কি' (two code points): find the closing quote.
+        var q = self.pos
+        while q < s.len() && s[q] != '\'' as u8 && s[q] != '\n' as u8 { q += 1 }
+        if q < s.len() && s[q] == '\'' as u8 {
+            self.pos = q + 1
+            self.error(start, self.pos, "character literal must contain exactly one character")
+            self.diag.help("use double quotes for text: \"{view(&s[start + 1..q])}\"")
+        } else {
+            self.error(start, start + 1, "unterminated character literal")
+            self.diag.label("starts here")
+            self.diag.help("add a closing `'`")
+        }
+        var t = newToken(TokenKind.CharLit, self.span(start), self.span(self.pos))
+        t.value.push(view(&s[bodyStart..self.pos]))
+        return t
+    }
+
+    function lexPunct(mut self): Token? {
+        if let p = punct(self.at(self.pos) as char, self.at(self.pos + 1) as char, self.at(self.pos + 2) as char) {
+            let t = newToken(p.kind, self.span(self.pos), self.span(self.pos + p.len))
+            self.pos += p.len
+            return t
+        }
+        return null
+    }
+}
+
+struct Punct {
+    kind: TokenKind
+    len: usize
+}
+
+function one(kind: TokenKind): Punct? { return Punct { kind, len: 1 } }
+function two(kind: TokenKind): Punct? { return Punct { kind, len: 2 } }
+function three(kind: TokenKind): Punct? { return Punct { kind, len: 3 } }
+
+// The punctuation token that starts with c0 (c1, c2 follow it), or null.
+function punct(c0: char, c1: char, c2: char): Punct? {
+    return match c0 {
+        '(' => one(TokenKind.LParen),
+        ')' => one(TokenKind.RParen),
+        '[' => one(TokenKind.LBracket),
+        ']' => one(TokenKind.RBracket),
+        '{' => one(TokenKind.LBrace),
+        '}' => one(TokenKind.RBrace),
+        ',' => one(TokenKind.Comma),
+        ':' => one(TokenKind.Colon),
+        ';' => one(TokenKind.Semi),
+        '?' => one(TokenKind.Question),
+        '@' => one(TokenKind.At),
+        '~' => one(TokenKind.Tilde),
+        '.' => if c1 != '.' { one(TokenKind.Dot) } else if c2 == '=' { three(TokenKind.DotDotEq) } else { two(TokenKind.DotDot) },
+        '=' => if c1 == '=' { two(TokenKind.EqEq) } else if c1 == '>' { two(TokenKind.FatArrow) } else { one(TokenKind.Eq) },
+        '!' => if c1 == '=' { two(TokenKind.BangEq) } else { one(TokenKind.Bang) },
+        '<' => if c1 == '<' {
+            if c2 == '=' { three(TokenKind.ShlEq) } else { two(TokenKind.Shl) }
+        } else if c1 == '=' { two(TokenKind.LtEq) } else { one(TokenKind.Lt) },
+        '>' => if c1 == '>' {
+            if c2 == '=' { three(TokenKind.ShrEq) } else { two(TokenKind.Shr) }
+        } else if c1 == '=' { two(TokenKind.GtEq) } else { one(TokenKind.Gt) },
+        '&' => if c1 == '&' { two(TokenKind.AmpAmp) } else if c1 == '=' { two(TokenKind.AmpEq) } else { one(TokenKind.Amp) },
+        '|' => if c1 == '|' { two(TokenKind.PipePipe) } else if c1 == '=' { two(TokenKind.PipeEq) } else { one(TokenKind.Pipe) },
+        '+' => if c1 == '=' { two(TokenKind.PlusEq) } else if c1 == '+' { two(TokenKind.PlusPlus) } else { one(TokenKind.Plus) },
+        '-' => if c1 == '=' { two(TokenKind.MinusEq) } else if c1 == '-' { two(TokenKind.MinusMinus) } else { one(TokenKind.Minus) },
+        '*' => if c1 == '=' { two(TokenKind.StarEq) } else { one(TokenKind.Star) },
+        '/' => if c1 == '=' { two(TokenKind.SlashEq) } else { one(TokenKind.Slash) },
+        '%' => if c1 == '=' { two(TokenKind.PercentEq) } else { one(TokenKind.Percent) },
+        '^' => if c1 == '=' { two(TokenKind.CaretEq) } else { one(TokenKind.Caret) },
+        _ => null,
+    }
+}
+
+// The tokens as `bnl tokens` prints them: "line:col  Kind  text", one per line.
+public function dumpTokens(tokens: &[]Token, sources: &SourceMap): string {
+    var out = string.new()
+    for t in tokens {
+        var line = string.new()
+        var text = string.new()
+        var lineNo: u32 = 0
+        var col: u32 = 0
+        if let lc = sources.lookup(t.lo) {
+            lineNo = lc.line
+            col = lc.col
+            if t.kind == TokenKind.Newline {
+                text.push("\\n")
+            } else {
+                let f = &sources.files.items()[lc.file]
+                let b = f.text.items()
+                for c in &b[(t.lo - f.base) as usize..(t.hi - f.base) as usize] {
+                    if c == '\n' as u8 {
+                        text.push("\\n")
+                    } else if c == '\t' as u8 {
+                        text.push("\\t")
+                    } else if c == '\r' as u8 {
+                        text.push("\\r")
+                    } else {
+                        text.pushByte(c)
+                    }
+                }
+            }
+        } else if t.kind == TokenKind.Newline {
+            text.push("\\n")
+        }
+        line.push("{lineNo}:{col}")
+        padTo(&mut line, 8)
+        let before = line.len()
+        line.push(kindName(t.kind))
+        padTo(&mut line, before + 16)
+        line.push(text.text())
+        if (t.flags & BANGLA) != 0 { line.push("  (bn)") }
+        if (t.flags & INTERPOLATED) != 0 { line.push("  (interpolated)") }
+        if t.kind == TokenKind.IntLit || t.kind == TokenKind.FloatLit {
+            var value = t.value.copy()
+            value.push(t.suffix.text())
+            if value.text() != text.text() {
+                line.push("  = ")
+                line.push(value.text())
+            }
+        }
+        out.push(line.text())
+        out.push("\n")
+    }
+    return out
+}
+
+function padTo(s: &mut string, width: usize) {
+    while s.len() < width { s.push(" ") }
+}

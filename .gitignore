@@ -1,0 +1,6 @@
+# The build: stage0, bnl-backend and every stage (scripts/bootstrap, scripts/build).
+/build/
+# Made by the build from src/library/ (tools/embed_library.bnl).
+/src/compiler/resolve/library_files.bnl
+# Written by bnl when it finds invalid LLVM IR (a compiler bug).
+bnl-invalid.ll

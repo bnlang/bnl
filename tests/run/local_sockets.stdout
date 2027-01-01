@@ -1,0 +1,9 @@
+file there: true
+server got: hello, বাংলা
+client got: answer
+second bind refused: true
+after close, file there: false
+connect after close fails
+echo: এক
+echo: two
+file there at the end: false

@@ -1,0 +1,660 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Time zones: the IANA database (the system's), Windows' ICU, and /etc/localtime. A part of
+// std.time (time.bnl and time/: one module).
+
+import alloc.list { List }
+import std.linux
+import std.fs
+import core.text { isAt }
+import std.env
+import std.utf16 { toUtf16, pushUtf16 }
+import std.time { DateTime, daysFromCivil, daysInMonth, isLeapYear, utcNow }
+import std.time.format { fieldsOf, formatFields, parseAs, pushOffset }
+import std.time.clock { bnl_syscall6 }
+
+// ---- Time zones --------------------------------------------------------------------------
+
+// A time zone: its rules for the offset from UTC (with summer time). From the system's
+// zone database (Linux, macOS: /usr/share/zoneinfo; Windows: its ICU), or fixed.
+//
+//     let dhaka = time.zone("Asia/Dhaka")?
+//     let here = time.localZone()
+//     let t = time.utcNow().inZone(&dhaka)          // a ZonedTime
+//     println("{t}")                                // 2026-12-17T14:30:00+06:00
+//     println(t.formatAs("D MMMM YYYY, h:mm A z").text())
+//     let meeting = time.zoned(&dhaka, 2026, 12, 25, 10, 0, 0)?  // 10:00 in Dhaka
+public struct Zone {
+    zoneName: string
+    fixed: i32               // seconds east of UTC, for a fixed zone
+    kind: u8                 // 0 fixed, 1 TZif rules, 2 the system's (Windows ICU)
+    transitions: List[i64]   // TZif: when the offset changes (Unix seconds)
+    indices: List[u8]        // the type in force from each transition
+    types: List[ZoneType]
+    abbreviations: List[u8]
+    rule: List[ZoneType]     // after the last transition: [standard] or [standard, summer]
+    ruleStart: RuleDate
+    ruleEnd: RuleDate
+    wide: List[u16]          // Windows: the zone's name in UTF-16
+
+    // The zone's name ("Asia/Dhaka", "UTC", "+06:00", "Local").
+    public function name(self): &str { return self.zoneName.text() }
+
+    // The offset from UTC, in seconds east, at the moment `unix` (seconds since 1970).
+    public function offsetAt(self, unix: i64): i32 {
+        let t = self.typeAt(unix)
+        return t.offset
+    }
+
+    // Whether summer time is in force at `unix`.
+    public function isSummerTime(self, unix: i64): bool { return self.typeAt(unix).dst }
+
+    // The abbreviation in force at `unix` ("BST", "EST"; "+06" where the zone has none).
+    public function abbreviationAt(self, unix: i64): string {
+        let t = self.typeAt(unix)
+        return string.from(t.abbreviation.text())
+    }
+
+    function typeAt(self, unix: i64): ZoneType {
+        if self.kind == 2 { return systemZoneType(self, unix) }
+        if self.kind == 0 { return ZoneType { offset: self.fixed, dst: false, abbreviation: string.from(self.zoneName.text()) } }
+        let n = self.transitions.len()
+        if n == 0 || unix < self.transitions.items()[0] {
+            if n == 0 && self.rule.len() > 0 { return self.ruleType(unix) }
+            // before the first change: the first standard type
+            for t in self.types.iter() {
+                if !t.dst { return t.copy() }
+            }
+            return self.types.items()[0].copy()
+        }
+        if unix >= self.transitions.items()[n - 1] && self.rule.len() > 0 { return self.ruleType(unix) }
+        // the last transition at or before `unix`
+        var lo: usize = 0
+        var hi = n
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if self.transitions.items()[mid] <= unix { lo = mid } else { hi = mid }
+        }
+        return self.types.items()[self.indices.items()[lo] as usize].copy()
+    }
+
+    // The POSIX TZ rule (the end of a TZif file): summer time between two dates each year.
+    function ruleType(self, unix: i64): ZoneType {
+        let standard = &self.rule.items()[0]
+        if self.rule.len() == 1 { return standard.copy() }
+        let summer = &self.rule.items()[1]
+        let year = DateTime.fromUnix(unix + standard.offset as i64).year
+        let start = ruleMoment(&self.ruleStart, year) - standard.offset as i64
+        let end = ruleMoment(&self.ruleEnd, year) - summer.offset as i64
+        let inSummer = if start < end { unix >= start && unix < end } else { !(unix >= end && unix < start) }
+        return if inSummer { summer.copy() } else { standard.copy() }
+    }
+
+    // A copy (zones are cheap to share by reference; this is for keeping one).
+    public function copy(self): Zone {
+        var z = blankZone(self.zoneName.text(), self.fixed, self.kind)
+        z.transitions.pushAll(self.transitions.items())
+        z.indices.pushAll(self.indices.items())
+        for t in self.types.iter() { z.types.push(t.copy()) }
+        z.abbreviations.pushAll(self.abbreviations.items())
+        for t in self.rule.iter() { z.rule.push(t.copy()) }
+        z.ruleStart = self.ruleStart
+        z.ruleEnd = self.ruleEnd
+        z.wide.pushAll(self.wide.items())
+        return z
+    }
+}
+
+struct ZoneType {
+    offset: i32
+    dst: bool
+    abbreviation: string
+
+    function copy(self): ZoneType { return ZoneType { offset: self.offset, dst: self.dst, abbreviation: string.from(self.abbreviation.text()) } }
+}
+
+// A day of a POSIX TZ rule: Mm.w.d (kind 0), Jn (1, no 29 Feb), n (2, from 0), and the time
+// of day (seconds, may be negative or past 24 hours).
+struct RuleDate {
+    kind: u8
+    month: u32
+    week: u32
+    weekday: u32
+    day: u32
+    time: i64
+}
+
+function noRuleDate(): RuleDate { return RuleDate { kind: 0, month: 1, week: 1, weekday: 0, day: 0, time: 7200 } }
+
+function blankZone(name: &str, fixed: i32, kind: u8): Zone {
+    return Zone {
+        zoneName: string.from(name), fixed: fixed, kind: kind, transitions: List.new(), indices: List.new(), types: List.new(),
+        abbreviations: List.new(), rule: List.new(), ruleStart: noRuleDate(), ruleEnd: noRuleDate(), wide: List.new(),
+    }
+}
+
+// The local wall-clock moment (as Unix seconds of that wall time) a rule date gives in `year`.
+function ruleMoment(r: &RuleDate, year: i32): i64 {
+    var days: i64 = 0
+    if r.kind == 0 {
+        // the w-th weekday d of month m (w 5: the last)
+        let first = daysFromCivil(year, r.month, 1)
+        let firstWeekday = ((first + 4) % 7 + 7) % 7
+        var day = 1 + ((r.weekday as i64 - firstWeekday + 7) % 7)
+        day += 7 * (r.week as i64 - 1)
+        let last = daysInMonth(year, r.month) as i64
+        while day > last { day -= 7 }
+        days = first + day - 1
+    } else if r.kind == 1 {
+        // Jn: 1 to 365, 29 February not counted
+        var n = r.day as i64
+        if isLeapYear(year) && n >= 60 { n += 1 }
+        days = daysFromCivil(year, 1, 1) + n - 1
+    } else {
+        days = daysFromCivil(year, 1, 1) + r.day as i64
+    }
+    return days * 86400 + r.time
+}
+
+// UTC.
+public function utcZone(): Zone { return blankZone("UTC", 0, 0) }
+
+// A zone always `seconds` east of UTC (negative: west), named `name` ("" for "+06:00").
+public function fixedZone(seconds: i32, name: &str): Zone {
+    if name.len() > 0 { return blankZone(name, seconds, 0) }
+    var n = string.new()
+    pushOffset(&mut n, seconds, true, false)
+    return blankZone(n.text(), seconds, 0)
+}
+
+// The zone named `name`: "Asia/Dhaka", "Europe/London", "America/New_York", "UTC", or an
+// offset "+06:00". Fails with NotFound if the system does not know it.
+public function zone(name: &str): Zone! {
+    if name == "UTC" || name == "Z" || name == "Etc/UTC" || name == "GMT" { return utcZone() }
+    let b = name.bytes()
+    if b.len() >= 3 && (b[0] == '+' as u8 || b[0] == '-' as u8) && b[1] >= '0' as u8 && b[1] <= '9' as u8 {
+        let d = parseAs("2000-01-01T00:00:00{name}", "YYYY-MM-DDTHH:mm:ssZ") or err {
+            return error(Error.of(ErrorKind.InvalidInput, "not a time zone offset: {name} (write +06:00)"))
+        }
+        let seconds = (946684800 - d.toUnix()) as i32 // 2000-01-01 UTC
+        return fixedZone(seconds, "")
+    }
+    for c in b {
+        if c == '.' as u8 && name.len() > 0 && text_has(name, "..") {
+            return error(Error.of(ErrorKind.InvalidInput, "not a time zone name: {name}"))
+        }
+    }
+    if let dir = env.get("TZDIR") {
+        if let z = zoneFromFile(name, "{dir}/{name}") { return z }
+    }
+    for dir in ZONE_FOLDERS {
+        if let z = zoneFromFile(name, "{dir}/{name}") { return z }
+    }
+    if let z = systemZone(name) { return z }
+    return error(Error.of(ErrorKind.NotFound, "no time zone named {name} on this computer"))
+}
+
+const ZONE_FOLDERS: [4]&str = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/var/db/timezone/zoneinfo"]
+
+function text_has(t: &str, part: &str): bool {
+    if part.len() > t.len() { return false }
+    for i in 0..t.len() - part.len() + 1 {
+        if isAt(t, i, part) { return true }
+    }
+    return false
+}
+
+// The computer's own time zone (UTC if it cannot be found).
+public function localZone(): Zone {
+    if let tz = env.get("TZ") {
+        var spec = tz.text()
+        if spec.len() > 0 && spec.bytes()[0] == ':' as u8 { spec = &spec[1..] }
+        if spec.len() > 0 {
+            if spec.bytes()[0] == '/' as u8 {
+                if let z = zoneFromFile("Local", spec) { return z }
+            } else {
+                let z = zone(spec) or err { utcZone() }
+                return z
+            }
+        }
+    }
+    if let z = systemLocalZone() { return z }
+    return utcZone()
+}
+
+function zoneFromFile(name: &str, path: &str): Zone? {
+    if !fs.isFile(path) { return null }
+    let data = fs.readBytes(path) or err { return null }
+    let z = readTzif(name, data.items()) or err { return null }
+    return z
+}
+
+// A TZif file (RFC 8536), version 1, 2, 3 or 4.
+function readTzif(name: &str, d: &[]u8): Zone! {
+    let bad = Error.of(ErrorKind.InvalidData, "a broken time zone file for {name}")
+    if d.len() < 44 || d[0] != 'T' as u8 || d[1] != 'Z' as u8 || d[2] != 'i' as u8 || d[3] != 'f' as u8 { return error(bad) }
+    let version = d[4]
+    var at: usize = 0
+    var wide = false
+    if version >= '2' as u8 {
+        // skip the 32-bit data to the second header
+        let size = tzifSize(d, 0, 4) or err { return error(bad) }
+        at = 44 + size
+        if at + 44 > d.len() { return error(bad) }
+        wide = true
+    }
+    let isut = bytesU32(d, at + 20) as usize
+    let isstd = bytesU32(d, at + 24) as usize
+    let leap = bytesU32(d, at + 28) as usize
+    let timecnt = bytesU32(d, at + 32) as usize
+    let typecnt = bytesU32(d, at + 36) as usize
+    let charcnt = bytesU32(d, at + 40) as usize
+    let timeSize: usize = if wide { 8 } else { 4 }
+    var p = at + 44
+    let end = p + timecnt * timeSize + timecnt + typecnt * 6 + charcnt + leap * (timeSize + 4) + isstd + isut
+    if end > d.len() || typecnt == 0 { return error(bad) }
+    var z = blankZone(name, 0, 1)
+    for i in 0..timecnt {
+        let t = if wide { (bytesU32(d, p) as u64 << 32 | bytesU32(d, p + 4) as u64) as i64 } else { bytesU32(d, p) as i32 as i64 }
+        z.transitions.push(t)
+        p += timeSize
+    }
+    for i in 0..timecnt {
+        if d[p] as usize >= typecnt { return error(bad) }
+        z.indices.push(d[p])
+        p += 1
+    }
+    let typesAt = p
+    p += typecnt * 6
+    z.abbreviations.pushAll(&d[p..p + charcnt])
+    for i in 0..typecnt {
+        let q = typesAt + 6 * i
+        let offset = bytesU32(d, q) as i32
+        let dst = d[q + 4] != 0
+        let index = d[q + 5] as usize
+        var abbreviation = string.new()
+        var k = index
+        while k < charcnt && z.abbreviations.items()[k] != 0 { abbreviation.pushByte(z.abbreviations.items()[k]); k += 1 }
+        z.types.push(ZoneType { offset: offset, dst: dst, abbreviation: abbreviation })
+    }
+    // the footer: "\n" POSIX TZ "\n"
+    if wide && end < d.len() && d[end] == '\n' as u8 {
+        var close = end + 1
+        while close < d.len() && d[close] != '\n' as u8 { close += 1 }
+        if close < d.len() && close > end + 1 {
+            var spec: List[u8] = List.new()
+            spec.pushAll(&d[end + 1..close])
+            if let s = string.fromBytes(spec) {
+                readPosixRule(s.text(), &mut z) or err { z.rule.clear() }
+            }
+        }
+    }
+    return z
+}
+
+function bytesU32(d: &[]u8, at: usize): u32 {
+    return (d[at] as u32) << 24 | (d[at + 1] as u32) << 16 | (d[at + 2] as u32) << 8 | d[at + 3] as u32
+}
+
+// The size of a TZif data block (after its 44-byte header) with times of `timeSize` bytes.
+function tzifSize(d: &[]u8, at: usize, timeSize: usize): usize! {
+    let isut = bytesU32(d, at + 20) as usize
+    let isstd = bytesU32(d, at + 24) as usize
+    let leap = bytesU32(d, at + 28) as usize
+    let timecnt = bytesU32(d, at + 32) as usize
+    let typecnt = bytesU32(d, at + 36) as usize
+    let charcnt = bytesU32(d, at + 40) as usize
+    return timecnt * timeSize + timecnt + typecnt * 6 + charcnt + leap * (timeSize + 4) + isstd + isut
+}
+
+// "EST5EDT,M3.2.0,M11.1.0", "<+06>-6", "IST-5:30", "CET-1CEST,M3.5.0,M10.5.0/3".
+function readPosixRule(spec: &str, z: &mut Zone): ! {
+    var r = RuleReader { t: spec.bytes(), at: 0 }
+    let bad = Error.of(ErrorKind.InvalidData, "a POSIX TZ rule that cannot be read: {spec}")
+    let stdName = r.name()?
+    let stdOffset = 0 - r.offset()? // POSIX counts west as positive
+    z.rule.push(ZoneType { offset: stdOffset as i32, dst: false, abbreviation: stdName })
+    if r.done() { return }
+    let dstName = r.name()?
+    var dstOffset = stdOffset + 3600
+    if !r.done() && r.peek() != ',' as u8 { dstOffset = 0 - r.offset()? }
+    z.rule.push(ZoneType { offset: dstOffset as i32, dst: true, abbreviation: dstName })
+    if r.done() {
+        // no dates: the US rules, as POSIX says
+        z.ruleStart = RuleDate { kind: 0, month: 3, week: 2, weekday: 0, day: 0, time: 7200 }
+        z.ruleEnd = RuleDate { kind: 0, month: 11, week: 1, weekday: 0, day: 0, time: 7200 }
+        return
+    }
+    if r.peek() != ',' as u8 { return error(bad) }
+    r.at += 1
+    z.ruleStart = r.date()?
+    if r.done() || r.peek() != ',' as u8 { return error(bad) }
+    r.at += 1
+    z.ruleEnd = r.date()?
+    if !r.done() { return error(bad) }
+}
+
+struct RuleReader {
+    t: &[]u8
+    at: usize
+
+    function done(self): bool { return self.at >= self.t.len() }
+    function peek(self): u8 { return self.t[self.at] }
+
+    function fail(self): Error { return Error.of(ErrorKind.InvalidData, "a POSIX TZ rule that cannot be read") }
+
+    function name(mut self): string! {
+        var out = string.new()
+        if !self.done() && self.peek() == '<' as u8 {
+            self.at += 1
+            while !self.done() && self.peek() != '>' as u8 { out.pushByte(self.peek()); self.at += 1 }
+            if self.done() { return error(self.fail()) }
+            self.at += 1
+        } else {
+            while !self.done() && ((self.peek() >= 'A' as u8 && self.peek() <= 'Z' as u8) || (self.peek() >= 'a' as u8 && self.peek() <= 'z' as u8)) {
+                out.pushByte(self.peek())
+                self.at += 1
+            }
+        }
+        if out.len() < 3 { return error(self.fail()) }
+        return out
+    }
+
+    // [+-]hh[:mm[:ss]] as seconds
+    function offset(mut self): i64! {
+        var sign: i64 = 1
+        if !self.done() && (self.peek() == '+' as u8 || self.peek() == '-' as u8) {
+            if self.peek() == '-' as u8 { sign = -1 }
+            self.at += 1
+        }
+        var parts: [3]i64 = [0, 0, 0]
+        for k in 0..3 {
+            if k > 0 {
+                if self.done() || self.peek() != ':' as u8 { break }
+                self.at += 1
+            }
+            var digits = 0
+            while !self.done() && self.peek() >= '0' as u8 && self.peek() <= '9' as u8 {
+                parts[k] = parts[k] * 10 + (self.peek() - '0' as u8) as i64
+                self.at += 1
+                digits += 1
+            }
+            if digits == 0 { return error(self.fail()) }
+        }
+        return sign * (parts[0] * 3600 + parts[1] * 60 + parts[2])
+    }
+
+    function number(mut self): u32! {
+        var v: u32 = 0
+        var digits = 0
+        while !self.done() && self.peek() >= '0' as u8 && self.peek() <= '9' as u8 {
+            v = v * 10 + (self.peek() - '0' as u8) as u32
+            self.at += 1
+            digits += 1
+        }
+        if digits == 0 { return error(self.fail()) }
+        return v
+    }
+
+    function date(mut self): RuleDate! {
+        var d = noRuleDate()
+        if self.done() { return error(self.fail()) }
+        if self.peek() == 'M' as u8 {
+            self.at += 1
+            d.month = self.number()?
+            if self.done() || self.peek() != '.' as u8 { return error(self.fail()) }
+            self.at += 1
+            d.week = self.number()?
+            if self.done() || self.peek() != '.' as u8 { return error(self.fail()) }
+            self.at += 1
+            d.weekday = self.number()?
+            if d.month < 1 || d.month > 12 || d.week < 1 || d.week > 5 || d.weekday > 6 { return error(self.fail()) }
+        } else if self.peek() == 'J' as u8 {
+            self.at += 1
+            d.kind = 1
+            d.day = self.number()?
+        } else {
+            d.kind = 2
+            d.day = self.number()?
+        }
+        if !self.done() && self.peek() == '/' as u8 {
+            self.at += 1
+            d.time = self.offset()?
+        }
+        return d
+    }
+}
+
+// A date and time of day as a clock in some zone shows it, with its offset from UTC.
+public struct ZonedTime {
+    public local: DateTime   // the wall-clock date and time in the zone
+    public offset: i32       // seconds east of UTC
+    abbrev: string
+
+    // The moment, in UTC.
+    public function utc(self): DateTime {
+        var d = DateTime.fromUnix(self.local.toUnix() - self.offset as i64)
+        d.nanos = self.local.nanos
+        return d
+    }
+
+    // Seconds since 1970-01-01 UTC.
+    public function toUnix(self): i64 { return self.local.toUnix() - self.offset as i64 }
+
+    // The zone's abbreviation then ("BST", "+06").
+    public function abbreviation(self): &str { return self.abbrev.text() }
+
+    // As the pattern says (see DateTime.formatAs): Z is this offset, z the abbreviation.
+    public function formatAs(self, pattern: &str): string {
+        return formatFields(&fieldsOf(&self.local, self.offset, self.abbrev.text()), pattern, false)
+    }
+
+    // The same with Bangla names and digits.
+    public function formatBn(self, pattern: &str): string {
+        return formatFields(&fieldsOf(&self.local, self.offset, self.abbrev.text()), pattern, true)
+    }
+}
+
+// ISO 8601 with the offset: "2026-12-17T14:30:00+06:00".
+implement Display for ZonedTime {
+    function format(self, out: &mut string) {
+        let s = formatFields(&fieldsOf(&self.local, self.offset, ""), if self.local.nanos == 0 { "YYYY-MM-DD[T]HH:mm:ssZ" } else { "YYYY-MM-DD[T]HH:mm:ss.SSSZ" }, false)
+        out.push(s.text())
+    }
+}
+
+function zonedFromUnix(zone: &Zone, unix: i64, nanos: u32): ZonedTime {
+    let t = zone.typeAt(unix)
+    var local = DateTime.fromUnix(unix + t.offset as i64)
+    local.nanos = nanos
+    var abbreviation = string.from(t.abbreviation.text())
+    if abbreviation.len() == 0 { pushOffset(&mut abbreviation, t.offset, true, false) }
+    return ZonedTime { local: local, offset: t.offset, abbrev: abbreviation }
+}
+
+// The time now in `zone`.
+public function nowIn(zone: &Zone): ZonedTime { return utcNow().inZone(zone) }
+
+// The time now in the computer's zone.
+@alias("স্থানীয়_সময়")
+public function localNow(): ZonedTime {
+    let z = localZone()
+    return utcNow().inZone(&z)
+}
+
+// The wall-clock time given, in `zone`. A time the clocks skip (spring forward) is moved on
+// by the gap; a time they pass twice (fall back) is the first of the two.
+public function zoned(zone: &Zone, year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32): ZonedTime! {
+    let wall = (DateTime.new(year, month, day, hour, minute, second)?).toUnix()
+    // try the offsets in force a day before and after
+    let before = zone.offsetAt(wall - 86400) as i64
+    let after = zone.offsetAt(wall + 86400) as i64
+    var unix = wall - before
+    if zone.offsetAt(unix) as i64 != before {
+        unix = wall - after
+        if zone.offsetAt(unix) as i64 != after { unix = wall - before } // in the gap: on by the gap
+    }
+    return zonedFromUnix(zone, unix, 0)
+}
+
+// ---- Windows: the system's ICU (Windows 10 1903 and later) ---------------------------------
+
+@os("windows")
+@link("icu")
+extern "C" function ucal_open(zone: *const u16, length: i32, locale: *const u8, kind: i32, status: *mut i32): *mut u8
+
+@os("windows")
+@link("icu")
+extern "C" function ucal_close(calendar: *mut u8)
+
+@os("windows")
+@link("icu")
+extern "C" function ucal_setMillis(calendar: *mut u8, millis: f64, status: *mut i32)
+
+@os("windows")
+@link("icu")
+extern "C" function ucal_get(calendar: *mut u8, field: i32, status: *mut i32): i32
+
+@os("windows")
+@link("icu")
+extern "C" function ucal_getCanonicalTimeZoneID(id: *const u16, length: i32, result: *mut u16, capacity: i32,
+                                                 isSystem: *mut u8, status: *mut i32): i32
+
+@os("windows")
+@link("icu")
+extern "C" function ucal_getDefaultTimeZone(result: *mut u16, capacity: i32, status: *mut i32): i32
+
+@os("windows")
+function systemZone(name: &str): Zone? {
+    var wide = toUtf16(name)
+    let n = wide.len() - 1
+    var result: [128]u16 = [0; 128]
+    var isSystem: u8 = 0
+    var status: i32 = 0
+    unsafe {
+        let got = ucal_getCanonicalTimeZoneID(wide.items().ptr(), n as i32, result.ptr() as *mut u16, 128, &mut isSystem as *mut u8, &mut status as *mut i32)
+        if status > 0 || got <= 0 || isSystem == 0 { return null }
+    }
+    var z = blankZone(name, 0, 2)
+    z.wide.pushAll(&wide.items()[0..n])
+    return z
+}
+
+@os("windows")
+function systemLocalZone(): Zone? {
+    var result: [128]u16 = [0; 128]
+    var status: i32 = 0
+    var n: i32 = 0
+    unsafe { n = ucal_getDefaultTimeZone(result.ptr() as *mut u16, 128, &mut status as *mut i32) }
+    if status > 0 || n <= 0 { return null }
+    var name = string.new()
+    pushUtf16(&mut name, &result[0..n as usize])
+    var z = blankZone(name.text(), 0, 2)
+    z.wide.pushAll(&result[0..n as usize])
+    return z
+}
+
+@os("windows")
+function systemZoneType(zone: &Zone, unix: i64): ZoneType {
+    var status: i32 = 0
+    var offset: i32 = 0
+    var summer: i32 = 0
+    unsafe {
+        let cal = ucal_open(zone.wide.items().ptr(), zone.wide.len() as i32, "en_US\0".bytes().ptr(), 1, &mut status as *mut i32) // UCAL_GREGORIAN
+        if status > 0 || cal == 0 as *mut u8 { return ZoneType { offset: 0, dst: false, abbreviation: string.from("UTC") } }
+        ucal_setMillis(cal, unix as f64 * 1000.0, &mut status as *mut i32)
+        offset = ucal_get(cal, 15, &mut status as *mut i32) // UCAL_ZONE_OFFSET
+        summer = ucal_get(cal, 16, &mut status as *mut i32) // UCAL_DST_OFFSET
+        ucal_close(cal)
+    }
+    let total = (offset + summer) / 1000
+    var abbreviation = string.new()
+    pushOffset(&mut abbreviation, total, false, false)
+    // "+06" when whole hours, as the zone database writes zones without letters
+    if total % 3600 == 0 { abbreviation.truncate(3) }
+    return ZoneType { offset: total, dst: summer != 0, abbreviation: abbreviation }
+}
+
+// ---- Linux, macOS: /etc/localtime -----------------------------------------------------------
+
+@os("linux")
+function systemZone(name: &str): Zone? { return null }
+
+@os("macos")
+function systemZone(name: &str): Zone? { return null }
+
+@os("linux")
+function systemZoneType(zone: &Zone, unix: i64): ZoneType { return ZoneType { offset: 0, dst: false, abbreviation: string.from("UTC") } }
+
+@os("macos")
+function systemZoneType(zone: &Zone, unix: i64): ZoneType { return ZoneType { offset: 0, dst: false, abbreviation: string.from("UTC") } }
+
+@os("linux")
+function systemLocalZone(): Zone? { return unixLocalZone() }
+
+@os("macos")
+function systemLocalZone(): Zone? { return unixLocalZone() }
+
+// /etc/localtime, named from where its link points ("…/zoneinfo/Asia/Dhaka") or from
+// /etc/timezone.
+function unixLocalZone(): Zone? {
+    var name = string.from("Local")
+    let target = linkTarget("/etc/localtime")
+    if let at = findText(target.text(), "zoneinfo/") {
+        name = string.from(&target.text()[at + 9..])
+    } else if fs.isFile("/etc/timezone") {
+        let t = fs.readFile("/etc/timezone") or err { string.new() }
+        var line = string.new()
+        for c in t.bytes() {
+            if c == '\n' as u8 || c == ' ' as u8 { break }
+            line.pushByte(c)
+        }
+        if line.len() > 0 { name = line }
+    }
+    return zoneFromFile(name.text(), "/etc/localtime")
+}
+
+function findText(t: &str, part: &str): usize? {
+    if part.len() > t.len() { return null }
+    for i in 0..t.len() - part.len() + 1 {
+        if isAt(t, i, part) { return i }
+    }
+    return null
+}
+
+@os("windows")
+function linkTarget(path: &str): string { return string.new() }
+
+@os("linux")
+function linkTarget(path: &str): string {
+    var c: List[u8] = List.new()
+    c.pushAll(path.bytes())
+    c.push(0)
+    var buffer: [512]u8 = [0; 512]
+    var n: isize = 0
+    unsafe { n = bnl_syscall6(linux.READLINKAT, -100, c.items().ptr() as isize, buffer.ptr() as isize, 512, 0, 0) } // AT_FDCWD
+    if n <= 0 { return string.new() }
+    var out: List[u8] = List.new()
+    out.pushAll(&buffer[0..n as usize])
+    if let s = string.fromBytes(out) { return s }
+    return string.new()
+}
+
+@os("macos")
+extern "C" function readlink(path: *const u8, buffer: *mut u8, size: usize): isize
+
+@os("macos")
+function linkTarget(path: &str): string {
+    var c: List[u8] = List.new()
+    c.pushAll(path.bytes())
+    c.push(0)
+    var buffer: [512]u8 = [0; 512]
+    var n: isize = 0
+    unsafe { n = readlink(c.items().ptr(), buffer.ptr() as *mut u8, 512) }
+    if n <= 0 { return string.new() }
+    var out: List[u8] = List.new()
+    out.pushAll(&buffer[0..n as usize])
+    if let s = string.fromBytes(out) { return s }
+    return string.new()
+}

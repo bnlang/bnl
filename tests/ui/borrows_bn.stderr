@@ -1,0 +1,61 @@
+error: `s` does not live long enough
+  --> tests/ui/borrows_bn.bnl:15:10
+   |
+15 |     ফেরত s.text()
+   |          ^ borrowed here
+   = note: a reference to it is returned, but `s` belongs to this function and goes away when it returns
+   = help: return an owned value instead (for text: a `string`)
+
+error: cannot change `x`, because it is borrowed
+  --> tests/ui/borrows_bn.bnl:21:5
+   |
+20 |     ধরি r = &x
+   |              - `x` is borrowed here
+21 |     x = 6
+   |     ^ changed here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot borrow `list` as mutable, because it is already borrowed
+  --> tests/ui/borrows_bn.bnl:27:5
+   |
+26 |     ধরি first = &list.items()[0]
+   |                  ---- `list` is borrowed here
+27 |     list.push(2)
+   |     ^^^^ borrowed as mutable here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot change `u.name`, because it is borrowed
+  --> tests/ui/borrows_bn.bnl:32:5
+   |
+31 |     ধরি n = u.nameText()
+   |             - `u` is borrowed here
+32 |     u.name = string.from("Karim")
+   |     ^^^^^^ changed here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot borrow `m`, because it is borrowed as mutable
+  --> tests/ui/borrows_bn.bnl:37:14
+   |
+36 |     ধরি a = &পরিবর্তনশীল m
+   |                         - `m` is borrowed as mutable here
+37 |     ধরি b = &m
+   |              ^ borrowed here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: `inner` does not live long enough
+  --> tests/ui/borrows_bn.bnl:44:16
+   |
+44 |         keep = inner.text()
+   |                ^^^^^ borrowed here
+   = note: `inner` goes away at the end of its block, but a reference to it is still used after that
+
+error: cannot move `s1`, because it is borrowed
+  --> tests/ui/borrows_bn.bnl:50:17
+   |
+49 |     ধরি l = longest(s1.text(), "x")
+   |                     -- `s1` is borrowed here
+50 |     ধরি moved = s1
+   |                 ^^ moved here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+bnl0: 7 errors

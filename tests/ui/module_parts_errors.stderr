@@ -1,0 +1,16 @@
+error: field `hidden` of `Box` is private to module `inner`
+ --> tests/ui/module_parts_errors.bnl:8:15
+  |
+8 |     let h = b.hidden
+  |               ^^^^^^
+  = help: mark the field `public` to use it from other files, or use a public function
+
+error: `secret` is private to module `box`
+ --> tests/ui/module_parts_errors.bnl:9:17
+  |
+9 |     let s = box.secret()
+  |                 ^^^^^^
+  = note: only `public` items can be used from other files
+  = help: mark it `public` in tests/ui/modules/box.bnl to share it
+
+bnl0: 2 errors

@@ -1,0 +1,135 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Stopping a program cleanly: Ctrl+C in its terminal, or a stop request from the system
+// (`kill PID` on Linux and macOS: SIGTERM; closing the console window or shutting down on
+// Windows). Without this module those end the program at once; with it, the program is told
+// and ends itself, after saving its work or closing its connections.
+//
+//     import std.signal
+//
+//     while !signal.stopRequested() {    // a loop doing work
+//         ...
+//     }
+//     println("stopping")
+//
+//     signal.waitForStop()               // a program that only serves: waits for the stop
+//     await signal.stopped()             // the same, in an async function
+//
+// Catching starts with the first call of any of these. A second Ctrl+C (or stop request)
+// ends the program at once: for a program that does not stop by itself.
+// On Windows, closing the console window or shutting down leaves the program about 5
+// seconds to end.
+
+import core.atomic { atomicAdd, atomicLoad, atomicSwap }
+import core.mem
+import std.time
+import std.time { Duration }
+import std.task
+import std.linux
+
+// How many stop requests came; whether catching is on.
+static STOPS: u32 = 0
+static CATCHING: u32 = 0
+
+// Whether Ctrl+C or a stop request came (since the first call: before it, they end the
+// program as usual).
+@alias("থামার_অনুরোধ")
+public function stopRequested(): bool {
+    startCatching()
+    unsafe { return atomicLoad(&STOPS as *const u32) > 0 }
+}
+
+// Waits until Ctrl+C or a stop request comes.
+@alias("থামার_অপেক্ষা")
+public function waitForStop() {
+    startCatching()
+    while unsafe { atomicLoad(&STOPS as *const u32) } == 0 { time.sleep(20) }
+}
+
+// The same for async functions: other tasks run meanwhile.
+public async function stopped() {
+    startCatching()
+    while unsafe { atomicLoad(&STOPS as *const u32) } == 0 { await task.sleep(Duration.millis(50)) }
+}
+
+function startCatching() {
+    unsafe {
+        if atomicSwap(&mut CATCHING as *mut u32, 1) == 0 { systemCatch() }
+    }
+}
+
+// A stop came: noted; a second one ends the program at once (exit code 130, as shells give
+// for Ctrl+C).
+function noteStop(): bool {
+    unsafe { return atomicAdd(&mut STOPS as *mut u32, 1) == 0 }
+}
+
+// ---- Windows ------------------------------------------------------------------------------
+
+@os("windows") @link("kernel32")
+extern "C" function SetConsoleCtrlHandler(handler: *mut u8, add: i32): i32
+
+@os("windows") @link("kernel32")
+extern "C" function Sleep(millis: u32)
+
+@os("windows") @link("kernel32")
+extern "C" function ExitProcess(code: u32): never
+
+// Called on a thread of its own: 0 Ctrl+C, 1 Ctrl+Break, 2 the window closed, 5 log off,
+// 6 shut down. For 2, 5 and 6 the system ends the program once this returns: it waits here
+// for the program to end itself (the system allows about 5 seconds).
+@os("windows")
+extern "C" function consoleEvent(kind: u32): i32 {
+    if !noteStop() { unsafe { ExitProcess(130) } }
+    if kind == 2 || kind == 5 || kind == 6 { unsafe { Sleep(4500) } }
+    return 1
+}
+
+@os("windows")
+function systemCatch() {
+    unsafe { SetConsoleCtrlHandler(mem.functionAddress(consoleEvent), 1) }
+}
+
+// ---- Linux ----------------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+extern "C" function onStopSignal(number: i32) {
+    if !noteStop() { unsafe { bnl_syscall3(linux.EXIT_GROUP, 130, 0, 0) } }
+}
+
+@os("linux")
+function systemCatch() {
+    let handler = unsafe { mem.functionAddress(onStopSignal) }
+    linux.onSignal(2, handler)  // SIGINT: Ctrl+C
+    linux.onSignal(15, handler) // SIGTERM: kill
+}
+
+// ---- macOS ----------------------------------------------------------------------------
+
+@os("macos")
+extern "C" function signal(number: i32, handler: usize): usize
+
+@os("macos")
+extern "C" function _exit(code: i32): never
+
+@os("macos")
+extern "C" function onStopSignal(number: i32) {
+    if !noteStop() { unsafe { _exit(130) } }
+}
+
+@os("macos")
+function systemCatch() {
+    unsafe {
+        signal(2, mem.functionAddress(onStopSignal) as usize)  // SIGINT: Ctrl+C
+        signal(15, mem.functionAddress(onStopSignal) as usize) // SIGTERM: kill
+    }
+}
+
+// ---- WebAssembly: nothing sends a stop ------------------------------------------------
+
+@os("wasi")
+function systemCatch() {}

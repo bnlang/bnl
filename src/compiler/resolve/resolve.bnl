@@ -1,0 +1,262 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Name resolution (AST -> HIR): what every name refers to. Each file has its items, its imports
+// and the prelude; what needs types is left for the checker. The Resolver's functions are in
+// resolve/: items, types, bodies.
+
+import alloc.list { List }
+import alloc.map { Map }
+import core.text
+import app.ast.ast { emptyRange, Ast, NONE, Span, Range, ExprNode, StmtNode, TypeKind, PatternKind, SelfKind, UnaryOp }
+import app.ast.dump { typeText }
+import app.basic.diagnostics { Diagnostics }
+import app.basic.similar { closest }
+import app.hir.hir { Hir, Res, Item, ItemKind, itemKindText, builtinType, builtinTypeName, key }
+import app.resolve.load { Program, LIBRARY_PREFIX }
+import app.resolve.resolve.items
+import app.resolve.resolve.types
+import app.resolve.resolve.bodies
+
+// A variable or a constant declared in a block (or a parameter).
+struct Binding {
+    name: u32
+    res: Res   // Local or Const
+    isVar: bool
+}
+
+// A closure being resolved: the variables declared before `start` (in `bindings`) are
+// outside it, and those it uses are its captures.
+struct OpenClosure {
+    start: usize
+    caps: List[u32]
+}
+
+function isError(r: Res): bool {
+    return match r {
+        .Error => true,
+        _ => false,
+    }
+}
+
+// Resolves every name of `program`; reports names that are not found, private or misused.
+public function resolveProgram(ast: &Ast, program: &Program, diag: &mut Diagnostics): Hir {
+    var r = Resolver {
+        ast, diag, program, hir: Hir.new(ast, program.modules.len()),
+        current: NONE, currentStruct: NONE, hasSelf: false,
+        bindings: List.new(), scopeStarts: List.new(), tparams: List.new(), tparamFloor: 0, inConst: false, inStatic: false,
+        aliasState: List.new(), aliasRes: List.new(),
+        currentFn: NONE, closures: List.new(),
+    }
+    r.run()
+    return r.hir
+}
+
+struct Resolver {
+    ast: &Ast
+    diag: &mut Diagnostics
+    program: &Program
+    hir: Hir
+    current: u32             // the module being resolved
+    currentStruct: u32       // `Self` in a struct (or the struct of an `implement` block)
+    hasSelf: bool            // `Self` is known: in an interface or an `implement` block
+    bindings: List[Binding]  // variables and constants in scope, innermost last
+    scopeStarts: List[usize] // where each scope starts in `bindings`
+    tparams: List[u32]       // type parameters in scope (Ast.genericParams)
+    tparamFloor: usize       // those below are hidden (while a type alias is resolved)
+    aliasState: List[u8]     // per type alias: 0 not resolved, 1 being resolved, 2 resolved
+    aliasRes: List[Res]      // ... and what it names
+    inConst: bool            // in a constant's value: no variables
+    inStatic: bool           // ... a static's first value
+    currentFn: u32           // the function (or closure) being resolved
+    closures: List[OpenClosure] // the closures being resolved, innermost last
+
+    // ---- messages ----------------------------------------------------------------------------
+
+    function error(mut self, span: Span, message: &str) { self.diag.error(span.lo, span.hi, message) }
+    function help(mut self, text: &str) { self.diag.help(text) }
+    function note(mut self, text: &str) { self.diag.note(text) }
+
+    function moduleText(self, m: u32): string {
+        return "module `{self.ast.str(self.program.modules.items()[m as usize].name)}`"
+    }
+
+    // The help for a private item of `m`: `normal`, or (in the library) that it is internal.
+    function privacyHelp(self, m: u32, normal: &str): string {
+        if m != NONE && text.startsWith(self.program.modules.items()[m as usize].path.text(), LIBRARY_PREFIX) {
+            return string.from("it is internal to the library; use its public functions")
+        }
+        return string.from(normal)
+    }
+
+    // ---- the whole program -------------------------------------------------------------------
+
+    function run(mut self) {
+        self.stamp()
+        // Pass 1: names and signatures, so uses may come before definitions.
+        self.declareStructs()
+        self.declareInterfaces()
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for f in self.ast.idsOf(items.functions) {
+                let d = self.ast.functions.at(f as usize)
+                let item = Item { kind: ItemKind.Function, id: f, home: mi as u32, isPublic: d.isPublic, span: d.nameSpan }
+                self.defineItem(mi as u32, d.name, item)
+                self.defineAlias(mi as u32, d.attrs, item)
+            }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for c in self.ast.idsOf(items.consts) {
+                let d = self.ast.consts.at(c as usize)
+                let item = Item { kind: ItemKind.Const, id: c, home: mi as u32, isPublic: d.isPublic, span: d.nameSpan }
+                self.defineItem(mi as u32, d.name, item)
+                self.defineAlias(mi as u32, d.attrs, item)
+            }
+            for a in self.ast.idsOf(items.typeAliases) {
+                let d = self.ast.typeAliases.at(a as usize)
+                let item = Item { kind: ItemKind.TypeAlias, id: a, home: mi as u32, isPublic: d.isPublic, span: d.nameSpan }
+                if builtinType(self.ast.str(d.name)) != NONE {
+                    self.error(d.nameSpan, "`{self.ast.str(d.name)}` is a built-in type name")
+                } else {
+                    self.defineItem(mi as u32, d.name, item)
+                    self.defineAlias(mi as u32, d.attrs, item)
+                }
+            }
+        }
+        for a in 0..self.ast.typeAliases.len() {
+            self.aliasState.push(0)
+            self.aliasRes.push(Res.Error)
+        }
+        self.resolveImports()
+        for mi in 0..self.program.modules.len() { // every alias, used or not, so its errors show
+            for a in self.ast.idsOf(self.program.modules.items()[mi].items.typeAliases) {
+                self.resolveAlias(a, mi as u32)
+            }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for s in self.ast.idsOf(items.structs) {
+                self.current = mi as u32
+                let sd = self.ast.structs.at(s as usize)
+                self.declareGenericParams(sd.typeParams)
+                let n = self.pushGenericParams(sd.typeParams)
+                for f in self.ast.idsOf(sd.methods) {
+                    self.current = self.hir.fnModule.at(f as usize)
+                    self.declareGenericParams(self.ast.functions.at(f as usize).typeParams)
+                }
+                self.popGenericParams(n)
+            }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for f in self.ast.idsOf(items.functions) {
+                self.current = mi as u32
+                self.declareGenericParams(self.ast.functions.at(f as usize).typeParams)
+            }
+        }
+        self.resolveStructFields()
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for f in self.ast.idsOf(items.functions) {
+                self.current = mi as u32
+                let d = self.ast.functions.at(f as usize)
+                if d.selfKind != SelfKind.None {
+                    self.error(d.selfSpan, "`self` can only be used in methods, inside a `struct`")
+                }
+                let n = self.pushGenericsOf(f)
+                self.resolveSignature(f)
+                self.popGenericParams(n)
+                if d.isExtern && d.typeParams.count > 0 {
+                    self.error(d.nameSpan, "an `extern` function cannot have type parameters")
+                }
+            }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for s in self.ast.idsOf(items.structs) {
+                self.currentStruct = s
+                self.current = mi as u32
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) {
+                    // its own file (`implement Type`)
+                    self.current = self.hir.fnModule.at(f as usize)
+                    let n = self.pushGenericsOf(f)
+                    self.resolveSignature(f)
+                    self.popGenericParams(n)
+                }
+            }
+        }
+        self.currentStruct = NONE
+        self.checkInterfaces()
+        self.resolveImpls()
+
+        // Pass 2: bodies and constant values.
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for s in self.ast.idsOf(items.structs) {
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) { self.checkFunction(f) }
+            }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for im in self.ast.idsOf(items.impls) {
+                if !self.hir.implOk.at(im as usize) { continue }
+                for f in self.ast.idsOf(self.ast.impls.at(im as usize).methods) { self.checkFunction(f) }
+            }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for f in self.ast.idsOf(items.functions) { self.checkFunction(f) }
+        }
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for c in self.ast.idsOf(items.consts) { self.checkGlobalConst(c) }
+        }
+        self.current = self.hir.root
+        if !self.program.library && !self.program.testing { self.checkMain() }
+    }
+
+    // Records the module of every item (and the owner of every method).
+    function stamp(mut self) {
+        for mi, m in self.program.modules {
+            let me = mi as u32
+            if m.isPrelude { self.hir.prelude = me }
+            if m.isRoot { self.hir.root = me }
+            for f in self.ast.idsOf(m.items.functions) { self.hir.fnModule.set(f as usize, me) }
+            for c in self.ast.idsOf(m.items.consts) { self.hir.constModule.set(c as usize, me) }
+            for s in self.ast.idsOf(m.items.structs) {
+                self.hir.structModule.set(s as usize, me)
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) {
+                    self.hir.fnModule.set(f as usize, me)
+                    self.hir.fnOwner.set(f as usize, s)
+                }
+            }
+            for d in self.ast.idsOf(m.items.interfaces) {
+                self.hir.ifaceModule.set(d as usize, me)
+                for f in self.ast.idsOf(self.ast.interfaces.at(d as usize).methods) { self.hir.fnModule.set(f as usize, me) }
+            }
+            for im in self.ast.idsOf(m.items.impls) {
+                self.hir.implModule.set(im as usize, me)
+                for f in self.ast.idsOf(self.ast.impls.at(im as usize).methods) {
+                    self.hir.fnModule.set(f as usize, me)
+                    self.hir.fnImpl.set(f as usize, im)
+                }
+            }
+        }
+        for mf in self.program.methodFiles { self.hir.fnModule.set(mf.method as usize, mf.module) }
+    }
+
+    function checkMain(mut self) {
+        if let main = self.ast.names.find("main") {
+            if let item = self.hir.own.get(key(self.hir.root, main)) {
+                if item.kind == ItemKind.Function {
+                    let d = self.ast.functions.at(item.id as usize)
+                    if d.typeParams.count > 0 { self.error(d.nameSpan, "`main` cannot have type parameters") }
+                    return
+                }
+            }
+        }
+        self.diag.errorHere("no `main` function found")
+        self.help("every program starts at `function main() {{ ... }}`")
+    }
+}

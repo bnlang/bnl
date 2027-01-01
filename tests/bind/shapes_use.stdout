@@ -1,0 +1,9 @@
+constants 131077 13 4294967295 5 16 2 0.5
+version 131077 rect
+poly 3 bounds -2.0 -1.0 4.0 5.0
+visit 1 of 3
+freed L
+area 1121337.75
+matrix 3.0 3.0 0.0 3.0
+count 1
+layout same

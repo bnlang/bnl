@@ -1,0 +1,37 @@
+// exit: 0
+// `for` over anything with `next()`; Iter with map, filter, fold, ...
+import alloc.list { List }
+import alloc.iter { Iter, range }
+
+struct Countdown {
+    n: i32
+    function next(mut self): i32? {
+        if self.n == 0 { return null }
+        self.n -= 1
+        return self.n + 1
+    }
+}
+
+function main() {
+    for x in (Countdown { n: 3 }) { print("{x} ") }
+    println("")
+    var list: List[i32] = List.new()
+    for i in 1..=6 { list.push(i) }
+    let squares = list.iter().map((x) => *x * *x).collect()
+    for s in squares { print("{s} ") }
+    println("")
+    let evens = list.iter().filter((x) => **x % 2 == 0).count()
+    println("evens {evens}")
+    let sum = list.iter().fold(0, (s, x) => s + *x)
+    println("sum {sum}")
+    for i, x in list.iter().skip(1).take(3) { print("{i}:{*x} ") }
+    println("")
+    println("{range(0, 5).map((x) => x * 10).fold(0, (a, b) => a + b)}")
+    var names: List[string] = List.new()
+    names.push(string.from("Ada"))
+    names.push(string.from("Grace"))
+    names.push(string.from("Linus"))
+    for n in names.iter().filter((n) => n.len() > 3) { println(n.text()) }
+    if let f = names.iter().find((n) => n.text() == "Ada") { println("found {f.text()}") }
+    println("{names.iter().any((n) => n.len() == 5)} {names.iter().all((n) => n.len() == 5)}")
+}

@@ -1,0 +1,600 @@
+// Tests packages (bnl add / update / fetch, bnl.lock, the cache) with git repositories made
+// on this computer: no network. Run from the repository root (git must be installed):
+//
+//     bnl run tools/test_packages.bnl                      with build/stage2/<this system>/bnl
+//     bnl run tools/test_packages.bnl -- --bin PATH        with another bnl
+//     bnl run tools/test_packages.bnl -- --native          only the native files' tests
+//
+// Everything is made in build/packages-test, with its own cache (BNL_HOME).
+
+import std.process
+import std.fs
+import std.env
+import std.http
+import std.http { Server, Handler }
+import std.thread
+import std.zip { ZipWriter }
+import alloc.list { List }
+import core.text
+import core.tar { TarWriter }
+import core.compress
+import core.encoding
+import core.crypto.sha256
+
+struct Tester {
+    bnlPath: string
+    gitPath: string
+    work: string
+    passed: u32
+    failed: u32
+    dropped: u32
+
+    // Runs bnl in the folder `dir`.
+    function bnl(mut self, dir: &str, args: &[]&str): process.Output {
+        return self.runIn(dir, self.bnlPath.text(), args)
+    }
+
+    function git(mut self, dir: &str, args: &[]&str) {
+        var r = self.runIn(dir, self.gitPath.text(), args)
+        if r.code != 0 { panic("git {args[0]} failed in {dir}: {r.err.text()}") }
+    }
+
+    function runIn(mut self, dir: &str, program: &str, args: &[]&str): process.Output {
+        env.setCurrentDir(dir) or err { panic("cannot go to {dir}") }
+        let r = process.run(program, args) or err { panic("cannot start {program}") }
+        env.setCurrentDir(self.work.text()) or err {}
+        return r
+    }
+
+    // One check: `ok`, or a failure showing what bnl printed.
+    function check(mut self, name: &str, ok: bool, r: &process.Output) {
+        if ok {
+            self.passed += 1
+            println("ok    {name}")
+        } else {
+            self.failed += 1
+            println("FAIL  {name}\n      exit {r.code}\n      stdout: {r.out.text()}\n      stderr: {r.err.text()}")
+        }
+    }
+
+    function path(self, rel: &str): string {
+        return "{self.work.text()}/{rel}"
+    }
+
+    function write(self, rel: &str, content: &str) {
+        var p = self.path(rel)
+        let slash = text.findLast(p.text(), "/").or(0)
+        fs.createDirAll(&p.text()[0..slash]) or err {}
+        fs.writeFile(p.text(), content) or err { panic("cannot write {p.text()}") }
+    }
+
+    function read(self, rel: &str): string {
+        var p = self.path(rel)
+        return fs.readFile(p.text()) or err { string.new() }
+    }
+
+    // Moves the cache away: bnl finds it empty. (Deleting it does not work everywhere: git
+    // makes some of its files read-only on Windows.)
+    function dropCache(mut self) {
+        self.dropped += 1
+        var cache = self.path("cache")
+        var old = self.path("old-cache-{self.dropped}")
+        fs.rename(cache.text(), old.text()) or err { panic("cannot move the cache") }
+    }
+
+    // A new version of the repository `greet`: hello.bnl says `words`, tagged `tag`.
+    function release(mut self, words: &str, tag: &str) {
+        self.write("repos/greet/hello.bnl", "public function greeting(): &str {{ return \"{words}\" }}\n")
+        var repo = self.path("repos/greet")
+        self.git(repo.text(), &["add", "-A"])
+        self.git(repo.text(), &["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                                "commit", "--quiet", "-m", tag])
+        self.git(repo.text(), &["tag", tag])
+    }
+}
+
+function removeAll(dir: &str) {
+    if fs.isFile(dir) {
+        fs.remove(dir) or err {}
+        return
+    }
+    if !fs.isDir(dir) { return }
+    var names = fs.listDir(dir) or err { return }
+    for n in names {
+        var full = "{dir}/{n.text()}"
+        removeAll(full.text())
+    }
+    fs.removeDir(dir) or err {}
+}
+
+function findGit(): string {
+    let windows = fs.isDir("C:/Windows")
+    let file = if windows { "git.exe" } else { "git" }
+    let paths = env.get("PATH") or { string.new() }
+    for dir in text.split(paths.text(), if windows { ";" } else { ":" }) {
+        if dir.len() == 0 { continue }
+        var candidate = "{dir}/{file}"
+        if fs.isFile(candidate.text()) { return candidate }
+    }
+    return string.new()
+}
+
+function main(): i32 {
+    let args = process.args()
+    let root = env.currentDir() or { panic("cannot read the current folder") }
+    var bin = "{root.text()}/{defaultBin()}"
+    var onlyNative = false
+    for i, a in args {
+        if a == "--native" { onlyNative = true }
+        if a == "--bin" && i + 1 < args.len() {
+            let b = args.at(i + 1)
+            bin = if b.len() > 1 && (text.startsWith(b, "/") || b.bytes()[1] == ':' as u8) { string.from(b) } else { "{root.text()}/{b}" }
+        }
+    }
+    var git = findGit()
+    if git.isEmpty() {
+        eprintln("test_packages: git is not installed")
+        return 1
+    }
+    var work = "{root.text()}/build/packages-test"
+    removeAll(work.text())
+    fs.createDirAll(work.text()) or err { panic("cannot make {work.text()}") }
+    var t = Tester { bnlPath: bin, gitPath: git, work, passed: 0, failed: 0, dropped: 0 }
+    var cache = t.path("cache")
+    env.set("BNL_HOME", cache.text()) or err {}
+    if onlyNative {
+        nativeTests(&mut t)
+        return finish(&t)
+    }
+
+    // The git package `greet`, with versions 0.1.0, 0.1.1 and 0.2.0.
+    var repo = t.path("repos/greet")
+    fs.createDirAll(repo.text()) or err {}
+    t.git(repo.text(), &["init", "--quiet"])
+    t.write("repos/greet/bnl.toml", "[package]\nname = \"greet\"\n")
+    t.release("hello 0.1.0", "v0.1.0")
+    t.release("hello 0.1.1", "v0.1.1")
+    t.release("hello 0.2.0", "v0.2.0")
+
+    // The folder package `shapes`, which uses greet too.
+    t.write("shapes/area.bnl", "import greet.hello\n\npublic function square(side: i32): i32 {{ return side * side }}\npublic function note(): &str {{ return hello.greeting() }}\n")
+    t.write("shapes/bnl.toml", "[package]\nname = \"shapes\"\n\n[dependencies]\ngreet = {{ git = \"{repo.text()}\", version = \"0.1\" }}\n")
+
+    // The program.
+    t.write("app/main.bnl", "import greet.hello\nimport shapes.area\n\nfunction main() {{\n    println(hello.greeting())\n    println(\"area {{area.square(4)}}, {{area.note()}}\")\n}}\n")
+    t.write("app/bnl.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\n")
+    var app = t.path("app")
+
+    // bnl add: a git package (the newest fitting version) and a folder.
+    var r = t.bnl(app.text(), &["add", "greet@0.1", "--git", repo.text()])
+    var toml = t.read("app/bnl.toml")
+    var lock = t.read("app/bnl.lock")
+    t.check("add a git package: bnl.toml and bnl.lock", r.code == 0 && text.contains(toml.text(), "greet = {{ git = ") &&
+            text.contains(toml.text(), "version = \"0.1\" }}") && text.contains(lock.text(), "version = \"0.1.1\"") &&
+            text.contains(lock.text(), "sha256 = "), &r)
+    t.check("the [package] table is kept", text.startsWith(toml.text(), "[package]\nname = \"app\"\nversion = \"1.0.0\"\n"), &r)
+    r = t.bnl(app.text(), &["add", "shapes", "--path", "../shapes"])
+    toml = t.read("app/bnl.toml")
+    t.check("add a folder package", r.code == 0 && text.contains(toml.text(), "shapes = {{ path = \"../shapes\" }}"), &r)
+
+    // Build and run: both import greet, and get the same version.
+    r = t.bnl(app.text(), &["run", "--color=never", "main.bnl"])
+    t.check("run a program with packages", r.code == 0 && r.out.text() == "hello 0.1.1\narea 16, hello 0.1.1\n", &r)
+    r = t.bnl(app.text(), &["run", "--color=never", "--offline", "--locked", "main.bnl"])
+    t.check("--offline --locked", r.code == 0 && r.out.text() == "hello 0.1.1\narea 16, hello 0.1.1\n" && !text.contains(r.err.text(), "downloading"), &r)
+    // From another folder too (the packages are those of the main file's folder).
+    r = t.bnl(t.work.text(), &["run", "--color=never", "app/main.bnl"])
+    t.check("run from another folder", r.code == 0 && r.out.text() == "hello 0.1.1\narea 16, hello 0.1.1\n", &r)
+
+    // A new version within "0.1": the build stays on bnl.lock's; `bnl update` moves.
+    t.release("hello 0.1.2", "v0.1.2")
+    r = t.bnl(app.text(), &["run", "--color=never", "main.bnl"])
+    t.check("bnl.lock keeps the version", r.code == 0 && text.startsWith(r.out.text(), "hello 0.1.1\n"), &r)
+    r = t.bnl(app.text(), &["update", "nothing"])
+    t.check("update an unknown name", r.code == 1 && text.contains(r.err.text(), "no package or tool is called `nothing`"), &r)
+    r = t.bnl(app.text(), &["update", "greet"])
+    lock = t.read("app/bnl.lock")
+    t.check("bnl update NAME", r.code == 0 && text.contains(r.err.text(), "bnl.lock updated") && text.contains(lock.text(), "version = \"0.1.2\""), &r)
+    r = t.bnl(app.text(), &["update"])
+    t.check("bnl update: nothing newer", r.code == 0 && text.contains(r.err.text(), "already the newest"), &r)
+    r = t.bnl(app.text(), &["run", "--color=never", "main.bnl"])
+    t.check("run after the update", r.code == 0 && r.out.text() == "hello 0.1.2\narea 16, hello 0.1.2\n", &r)
+
+    // The cache's copy is gone: it is downloaded again, and checked against bnl.lock.
+    t.dropCache()
+    r = t.bnl(app.text(), &["run", "--color=never", "--offline", "main.bnl"])
+    t.check("--offline with an empty cache", r.code == 1 && text.contains(r.err.text(), "is not downloaded yet"), &r)
+    r = t.bnl(app.text(), &["fetch"])
+    t.check("bnl fetch", r.code == 0 && text.contains(r.err.text(), "downloading") && text.contains(r.err.text(), "2 packages ready"), &r)
+    r = t.bnl(app.text(), &["run", "--color=never", "--offline", "main.bnl"])
+    t.check("--offline after bnl fetch", r.code == 0 && r.out.text() == "hello 0.1.2\narea 16, hello 0.1.2\n", &r)
+
+    // Someone moves the tag v0.1.2 to other files: the SHA-256 in bnl.lock catches it.
+    var goodLock = t.read("app/bnl.lock")
+    t.git(repo.text(), &["tag", "-d", "v0.1.2"])
+    t.release("hello 0.1.2 changed", "v0.1.2")
+    var changedCommit = t.runIn(repo.text(), t.gitPath.text(), &["rev-parse", "HEAD"])
+    var oldCommit = string.new()
+    for line in text.lines(goodLock.text()) {
+        if text.startsWith(line, "commit = ") && text.contains(goodLock.text(), "0.1.2") { oldCommit = string.from(line) }
+    }
+    // (bnl.lock names the old commit; point it at the new one, as an attacker could not.)
+    var bad = string.new()
+    for line in text.lines(goodLock.text()) {
+        if text.startsWith(line, "commit = ") {
+            bad.push("commit = \"{text.trim(changedCommit.out.text())}\"\n")
+        } else {
+            bad.push(line)
+            bad.push("\n")
+        }
+    }
+    t.write("app/bnl.lock", bad.text())
+    t.dropCache()
+    r = t.bnl(app.text(), &["run", "--color=never", "main.bnl"])
+    t.check("changed files are found (SHA-256)", r.code == 1 && text.contains(r.err.text(), "are not those bnl.lock names"), &r)
+    t.write("app/bnl.lock", goodLock.text())
+
+    // bnl.toml asks for "0.2": a new version is chosen, and the other package conflicts.
+    var toml2 = string.from(t.read("app/bnl.toml").text())
+    var asks02 = string.new()
+    for line in text.lines(toml2.text()) {
+        if text.startsWith(line, "greet = ") {
+            asks02.push("greet = {{ git = \"{repo.text()}\", version = \"0.2\" }}\n")
+        } else {
+            asks02.push(line)
+            asks02.push("\n")
+        }
+    }
+    t.write("app/bnl.toml", asks02.text())
+    r = t.bnl(app.text(), &["run", "--color=never", "main.bnl"])
+    t.check("two packages ask for versions that do not fit", r.code == 1 && text.contains(r.err.text(), "no version of") &&
+            text.contains(r.err.text(), "\"0.2\"") && text.contains(r.err.text(), "\"0.1\""), &r)
+    t.write("shapes/bnl.toml", "[dependencies]\ngreet = {{ git = \"{repo.text()}\", version = \"0.2\" }}\n")
+    r = t.bnl(app.text(), &["run", "--color=never", "--locked", "main.bnl"])
+    t.check("--locked: bnl.lock would change", r.code == 1 && text.contains(r.err.text(), "--locked"), &r)
+    r = t.bnl(app.text(), &["run", "--color=never", "main.bnl"])
+    lock = t.read("app/bnl.lock")
+    t.check("a newer version when bnl.toml asks", r.code == 0 && r.out.text() == "hello 0.2.0\narea 16, hello 0.2.0\n" &&
+            text.contains(lock.text(), "version = \"0.2.0\""), &r)
+
+    // Mistakes.
+    t.write("app/bnl.toml", "[dependencies]\ngreet = {{ git = \"{repo.text()}\" }}\n")
+    r = t.bnl(app.text(), &["check", "--color=never", "main.bnl"])
+    t.check("a git package without a version", r.code == 1 && text.contains(r.err.text(), "bnl.toml:2: the dependency `greet` needs a version"), &r)
+    t.write("app/bnl.toml", "[dependencies]\ngreet = {{ git = \"{repo.text()}\", version = \"9\" }}\n")
+    r = t.bnl(app.text(), &["check", "--color=never", "main.bnl"])
+    t.check("no fitting version", r.code == 1 && text.contains(r.err.text(), "it has 0.2.0, 0.1.2, 0.1.1, 0.1.0") , &r)
+    t.write("app/bnl.toml", "[dependencies]\nstd = {{ path = \"../shapes\" }}\n")
+    r = t.bnl(app.text(), &["check", "--color=never", "main.bnl"])
+    t.check("a name that cannot be a package", r.code == 1 && text.contains(r.err.text(), "`std` cannot be a package name"), &r)
+    t.write("app/bnl.toml", "[dependencies]\nshapes = {{ path = \"../nowhere\" }}\n")
+    r = t.bnl(app.text(), &["check", "--color=never", "main.bnl"])
+    t.check("a folder that is not there", r.code == 1 && text.contains(r.err.text(), "the folder `../nowhere` of `shapes` is not there"), &r)
+    t.write("app/bnl.toml", "")
+    r = t.bnl(app.text(), &["check", "--color=never", "main.bnl"])
+    t.check("an import of a package that is not a dependency", r.code == 1 &&
+            text.contains(r.err.text(), "a package `greet` must be a dependency in bnl.toml"), &r)
+    var nothing = "{t.work.text()}/repos/nothing"
+    r = t.bnl(app.text(), &["add", "greet", "--git", nothing.text()])
+    toml = t.read("app/bnl.toml")
+    t.check("bnl add: a repository that is not there; bnl.toml unchanged", r.code == 1 && text.contains(r.err.text(), "git clone failed") &&
+            toml.isEmpty(), &r)
+    r = t.bnl(app.text(), &["add", "greet@0.2", "--git", repo.text()])
+    toml = t.read("app/bnl.toml")
+    t.check("bnl add to an empty bnl.toml", r.code == 0 && toml.text() == "[dependencies]\ngreet = {{ git = \"{repo.text()}\", version = \"0.2\" }}\n".text(), &r)
+    r = t.bnl(app.text(), &["add", "greet@0.1", "--git", repo.text()])
+    toml = t.read("app/bnl.toml")
+    t.check("bnl add again: the line is replaced", r.code == 0 && toml.text() == "[dependencies]\ngreet = {{ git = \"{repo.text()}\", version = \"0.1\" }}\n".text(), &r)
+
+    // bnl add with only a URL or a folder: the name comes from the package's bnl.toml.
+    var url = if text.startsWith(repo.text(), "/") { "file://{repo.text()}" } else { "file:///{repo.text()}" }
+    t.write("app/bnl.toml", "")
+    r = t.bnl(app.text(), &["add", url.text()])
+    toml = t.read("app/bnl.toml")
+    t.check("bnl add URL: the name from its bnl.toml, the newest version", r.code == 0 &&
+            toml.text() == "[dependencies]\ngreet = {{ git = \"{url.text()}\", version = \"0.2.0\" }}\n".text(), &r)
+    var withVersion = "{url.text()}@0.1"
+    r = t.bnl(app.text(), &["add", withVersion.text()])
+    toml = t.read("app/bnl.toml")
+    t.check("bnl add URL@version", r.code == 0 &&
+            toml.text() == "[dependencies]\ngreet = {{ git = \"{url.text()}\", version = \"0.1\" }}\n".text(), &r)
+    r = t.bnl(app.text(), &["add", "../shapes"])
+    toml = t.read("app/bnl.toml")
+    t.check("bnl add FOLDER", r.code == 0 && text.contains(toml.text(), "shapes = {{ path = \"../shapes\" }}"), &r)
+    r = t.bnl(app.text(), &["add", "../nowhere"])
+    t.check("bnl add: a folder that is not there", r.code == 1 && text.contains(r.err.text(), "no folder ../nowhere"), &r)
+
+    // Tools: the git repository `tell` (versions 0.1.0 and 0.2.0), a program that prints its
+    // version and arguments; and the folder `count`, named by the package shapes.
+    var tell = t.path("repos/tell")
+    fs.createDirAll(tell.text()) or err {}
+    t.git(tell.text(), &["init", "--quiet"])
+    t.write("repos/tell/bnl.toml", "[package]\nname = \"tell\"\n")
+    for v in ["0.1.0", "0.2.0"] {
+        t.write("repos/tell/main.bnl", "import std.process\n\nfunction main() {{\n    let args = process.args()\n    print(\"tell {v}\")\n    for k in 1..args.len() {{ print(\" [{{args.at(k)}}]\") }}\n    println(\"\")\n}}\n")
+        t.git(tell.text(), &["add", "-A"])
+        t.git(tell.text(), &["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                             "commit", "--quiet", "-m", v])
+        var tag = "v{v}"
+        t.git(tell.text(), &["tag", tag.text()])
+    }
+    t.write("count/bnl.toml", "[package]\nname = \"count\"\n")
+    t.write("count/main.bnl", "import std.process\n\nfunction main(): i32 {{\n    println(\"count {{process.args().len() - 1}}\")\n    return 3\n}}\n")
+    t.write("shapes/bnl.toml", "[package]\nname = \"shapes\"\n\n[dependencies]\ngreet = {{ git = \"{repo.text()}\", version = \"0.1\" }}\n\n[tools]\ncount = {{ path = \"../count\" }}\n")
+    t.write("app/bnl.toml", "[package]\nname = \"app\"\n\n[dependencies]\nshapes = {{ path = \"../shapes\" }}\n\n[tools]\ntell = {{ git = \"{tell.text()}\", version = \"0.1\" }}\n")
+    r = t.bnl(app.text(), &["tool", "tell", "a b", "--x"])
+    lock = t.read("app/bnl.lock")
+    t.check("bnl tool: a git tool, built the first time", r.code == 0 && r.out.text() == "tell 0.1.0 [a b] [--x]\n" &&
+            text.contains(r.err.text(), "building the tool tell 0.1.0"), &r)
+    t.check("bnl.lock has the tool's version", text.contains(lock.text(), "version = \"0.1.0\"") && text.contains(lock.text(), "repos/tell"), &r)
+    r = t.bnl(app.text(), &["tool", "tell", "again"])
+    t.check("bnl tool: built only once", r.code == 0 && r.out.text() == "tell 0.1.0 [again]\n" && !text.contains(r.err.text(), "building"), &r)
+    r = t.bnl(app.text(), &["tool", "count", "1", "2"])
+    t.check("bnl tool: a package's tool, its exit code", r.code == 3 && r.out.text() == "count 2\n", &r)
+    r = t.bnl(app.text(), &["tool", "nothing"])
+    t.check("bnl tool: an unknown tool", r.code == 1 && text.contains(r.err.text(), "no tool is called `nothing`"), &r)
+
+    // A new version within "0.1": the tool stays on bnl.lock's; `bnl update NAME` moves it.
+    t.write("repos/tell/main.bnl", "import std.process\n\nfunction main() {{\n    println(\"tell 0.1.1\")\n}}\n")
+    t.git(tell.text(), &["add", "-A"])
+    t.git(tell.text(), &["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                         "commit", "--quiet", "-m", "0.1.1"])
+    t.git(tell.text(), &["tag", "v0.1.1"])
+    r = t.bnl(app.text(), &["tool", "tell"])
+    t.check("bnl tool: stays on bnl.lock's version", r.code == 0 && r.out.text() == "tell 0.1.0\n", &r)
+    r = t.bnl(app.text(), &["update", "tell"])
+    lock = t.read("app/bnl.lock")
+    t.check("bnl update NAME: a tool", r.code == 0 && text.contains(r.err.text(), "bnl.lock updated") && text.contains(lock.text(), "version = \"0.1.1\""), &r)
+    r = t.bnl(app.text(), &["tool", "tell"])
+    t.check("bnl tool: the updated version", r.code == 0 && r.out.text() == "tell 0.1.1\n" && text.contains(r.err.text(), "building the tool tell 0.1.1"), &r)
+
+    // bnl add --tool: a line in [tools], made if there is none.
+    t.write("tooled/bnl.toml", "[package]\nname = \"tooled\"\n")
+    var tooled = t.path("tooled")
+    r = t.bnl(tooled.text(), &["add", "--tool", "count", "--path", "../count"])
+    var toml2 = t.read("tooled/bnl.toml")
+    t.check("bnl add --tool FOLDER", r.code == 0 && text.contains(toml2.text(), "[tools]\ncount = {{ path = \"../count\" }}") &&
+            !text.contains(toml2.text(), "[dependencies]"), &r)
+    var tellUrl = text.replace(tell.text(), "\\", "/")
+    var tellGit = if text.startsWith(tellUrl.text(), "/") { "file://{tellUrl.text()}" } else { "file:///{tellUrl.text()}" }
+    var tellAt = "{tellGit.text()}@0.2"
+    r = t.bnl(tooled.text(), &["add", "--tool", tellAt.text()])
+    toml2 = t.read("tooled/bnl.toml")
+    t.check("bnl add --tool URL@version", r.code == 0 && text.contains(toml2.text(), "tell = {{ git = ") &&
+            text.contains(toml2.text(), "version = \"0.2\" }}") && text.contains(r.err.text(), "(in [tools])"), &r)
+    r = t.bnl(tooled.text(), &["tool", "tell"])
+    t.check("bnl tool after bnl add --tool", r.code == 0 && r.out.text() == "tell 0.2.0\n", &r)
+    r = t.bnl(tooled.text(), &["build", "--tool"])
+    t.check("--tool only with bnl add", r.code == 2 && text.contains(r.err.text(), "--tool is for `bnl add`"), &r)
+    t.write("app/bnl.toml", "[package]\nname = \"app\"\n\n[tools]\ntell = {{ git = \"{tell.text()}\" }}\n")
+    r = t.bnl(app.text(), &["tool", "tell"])
+    t.check("a git tool without a version", r.code == 1 && text.contains(r.err.text(), "the tool `tell` needs a version"), &r)
+
+    // bnl install / uninstall (into $BNL_HOME/bin).
+    let suffix = if text.endsWith(t.bnlPath.text(), ".exe") { ".exe" } else { "" }
+    var installed = t.path("cache/bin/tell{suffix}")
+    var slashes = text.replace(tell.text(), "\\", "/")
+    var url = if text.startsWith(slashes.text(), "/") { "file://{slashes.text()}" } else { "file:///{slashes.text()}" }
+    r = t.bnl(t.work.text(), &["install", url.text()])
+    var ran = t.runIn(t.work.text(), installed.text(), &["x"])
+    t.check("bnl install URL: the newest version", r.code == 0 && text.contains(r.err.text(), "installed tell 0.2.0") && ran.out.text() == "tell 0.2.0 [x]\n", &r)
+    var at = "{url.text()}@0.1"
+    r = t.bnl(t.work.text(), &["install", at.text()])
+    ran = t.runIn(t.work.text(), installed.text(), &[])
+    t.check("bnl install URL@version: replaces it", r.code == 0 && ran.out.text() == "tell 0.1.1\n", &r)
+    r = t.bnl(t.work.text(), &["uninstall", "tell"])
+    t.check("bnl uninstall", r.code == 0 && !fs.exists(installed.text()), &r)
+    r = t.bnl(t.work.text(), &["uninstall", "tell"])
+    t.check("bnl uninstall: not installed", r.code == 1 && text.contains(r.err.text(), "did not install a program called `tell`"), &r)
+    var counter = t.path("cache/bin/count{suffix}")
+    r = t.bnl(t.work.text(), &["install", "count"])
+    ran = t.runIn(t.work.text(), counter.text(), &["a"])
+    t.check("bnl install FOLDER", r.code == 0 && ran.out.text() == "count 1\n", &r)
+    t.write("cache/bin/tell{suffix}", "not bnl's")
+    r = t.bnl(t.work.text(), &["install", url.text()])
+    t.check("bnl install: a program bnl did not make is kept", r.code == 1 && text.contains(r.err.text(), "bnl did not install it"), &r)
+
+    nativeTests(&mut t)
+    return finish(&t)
+}
+
+function finish(t: &Tester): i32 {
+    println("\n{t.passed} passed, {t.failed} failed")
+    return if t.failed == 0 { 0 } else { 1 }
+}
+
+// Native files ([[native.TARGET]]): a library made with `bnl build --emit dll`, in a .zip and
+// a .tar.gz served by an HTTP server in this program.
+function nativeTests(t: &mut Tester) {
+    t.write("native/libsrc/geo.bnl", "@export(\"geo_add\")\nfunction geoAdd(a: i32, b: i32): i32 {{ return a + b * 10 }}\n")
+    var libsrc = t.path("native/libsrc")
+    var r = t.bnl(libsrc.text(), &["build", "--emit", "dll", "geo.bnl"])
+    t.check("native: a library to download", r.code == 0, &r)
+    if r.code != 0 { return }
+    var built = t.path("native/libsrc/{libraryFile()}")
+    let library = fs.readBytes(built.text()) or err { panic("cannot read {built.text()}") }
+    var inside = "geo-1.0/lib/{libraryFile()}"
+    var zip = ZipWriter.new()
+    zip.add(inside.text(), library.items()) or err { panic("zip") }
+    zip.addText("geo-1.0/LICENSE", "Geo license\n") or err { panic("zip") }
+    let zipBytes = zip.finish()
+    var tar = TarWriter.new()
+    tar.addFile(inside.text(), library.items(), 0o755) or err { panic("tar") }
+    tar.addFile("geo-1.0/LICENSE", "Geo license\n".bytes(), 0o644) or err { panic("tar") }
+    let tarBytes = tar.finish()
+    let gz = compress.gzip(tarBytes.items(), 6)
+    var serve = t.path("native/serve")
+    fs.createDirAll(serve.text()) or err {}
+    var zipFile = t.path("native/serve/geo.zip")
+    fs.writeBytes(zipFile.text(), zipBytes.items()) or err { panic("cannot write geo.zip") }
+    var gzFile = t.path("native/serve/geo.tar.gz")
+    fs.writeBytes(gzFile.text(), gz.items()) or err { panic("cannot write geo.tar.gz") }
+    let zipSha = encoding.toHex(&sha256.hash(zipBytes.items()))
+    let gzSha = encoding.toHex(&sha256.hash(gz.items()))
+
+    env.set("BNL_TEST_SERVE", serve.text()) or err {}
+    var server = Server.bind("127.0.0.1:0") or err { panic("cannot start the test server") }
+    let port = (server.localAddress() or err { panic("no port") }).port
+    let running = thread.spawn(move () => {
+        var files = Files { stopped: false }
+        for {
+            if files.stopped { break }
+            server.serveNext(&mut files) or err {}
+        }
+        return 0
+    })
+    let base = "http://127.0.0.1:{port}"
+    let target = hostTargetName()
+    var good = "[package]\nname = \"geo\"\n\n[[native.{target}]]\nurl = \"{base.text()}/geo.zip\"\nsha256 = \"{zipSha.text()}\"\nlibraries = [\"geo-1.0/lib/*\"]\nlicense = \"geo-1.0/LICENSE\"\n"
+    t.write("native/geo/bnl.toml", good.text())
+    t.write("native/geo/geo.bnl", "@link(\"geo\")\nextern \"C\" function geo_add(a: i32, b: i32): i32\n\npublic function add(a: i32, b: i32): i32 {{ return unsafe {{ geo_add(a, b) }} }}\n")
+    t.write("native/app/bnl.toml", "[package]\nname = \"napp\"\nversion = \"1.0.0\"\n\n[dependencies]\ngeo = {{ path = \"../geo\" }}\n")
+    t.write("native/app/main.bnl", "import geo.geo\n\nfunction main() {{ println(\"geo says {{geo.add(2, 3)}}\") }}\n")
+    t.write("native/app/t.bnl", "import geo.geo\n\n@test\nfunction adds() {{ assert(geo.add(1, 1) == 11) }}\n\nfunction main() {{}}\n")
+    var app = t.path("native/app")
+
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: bnl run downloads, checks and uses the library", r.code == 0 && r.out.text() == "geo says 32\n" &&
+            text.contains(r.err.text(), "downloading") && text.contains(r.err.text(), "SHA-256 checked"), &r)
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: from the cache the second time", r.code == 0 && r.out.text() == "geo says 32\n" && !text.contains(r.err.text(), "downloading"), &r)
+    r = t.bnl(app.text(), &["test", "t.bnl"])
+    t.check("native: bnl test", r.code == 0 && text.contains(r.out.text(), "1 passed"), &r)
+    r = t.bnl(app.text(), &["build"])
+    var beside = t.path("native/app/{libraryFile()}")
+    var license = t.path("native/app/licenses/geo/LICENSE")
+    t.check("native: bnl build puts the library and its license beside the program", r.code == 0 && fs.isFile(beside.text()) && fs.isFile(license.text()), &r)
+    var exe = t.path("native/app/napp{exeSuffix()}")
+    r = t.runIn(app.text(), exe.text(), &[])
+    t.check("native: the built program runs", r.code == 0 && r.out.text() == "geo says 32\n", &r)
+    r = t.bnl(app.text(), &["run", "--offline"])
+    t.check("native: --offline uses the cache", r.code == 0 && r.out.text() == "geo says 32\n", &r)
+
+    t.dropCache()
+    r = t.bnl(app.text(), &["run", "--offline"])
+    t.check("native: --offline with an empty cache", r.code == 1 && text.contains(r.err.text(), "is not downloaded yet"), &r)
+    r = t.bnl(app.text(), &["fetch"])
+    t.check("native: bnl fetch downloads them", r.code == 0 && text.contains(r.err.text(), "downloading"), &r)
+    r = t.bnl(app.text(), &["run", "--offline"])
+    t.check("native: --offline after bnl fetch", r.code == 0 && r.out.text() == "geo says 32\n", &r)
+
+    t.dropCache()
+    var wrong = good.replace(zipSha.text(), gzSha.text())
+    t.write("native/geo/bnl.toml", wrong.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: a file with another SHA-256 is refused", r.code == 1 && text.contains(r.err.text(), "is not the one") && text.contains(r.err.text(), "bnl.toml:4"), &r)
+    var mirror = "{base.text()}/missing.zip\"\nmirror = \"{base.text()}/geo.zip"
+    var mirrored = good.replace("{base.text()}/geo.zip".text(), mirror.text())
+    t.write("native/geo/bnl.toml", mirrored.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: the mirror when the url fails", r.code == 0 && r.out.text() == "geo says 32\n", &r)
+    var tgz = good.replace("geo.zip", "geo.tar.gz").replace(zipSha.text(), gzSha.text())
+    t.write("native/geo/bnl.toml", tgz.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: a .tar.gz", r.code == 0 && r.out.text() == "geo says 32\n", &r)
+    var nothing = good.replace("geo-1.0/lib/*", "geo-1.0/bin/*")
+    t.write("native/geo/bnl.toml", nothing.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: a pattern that matches no file", r.code == 1 && text.contains(r.err.text(), "matches `geo-1.0/bin/*`"), &r)
+    var other = good.replace("[[native.{target}]]".text(), "[[native.avr-none]]")
+    t.write("native/geo/bnl.toml", other.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: no files for this target", r.code == 1 && text.contains(r.err.text(), "has no native files for {target}".text()), &r)
+    var badKey = "{good.text()}colour = \"red\"\n"
+    t.write("native/geo/bnl.toml", badKey.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: an unknown key", r.code == 1 && text.contains(r.err.text(), "unknown key `colour`"), &r)
+    var noSha = good.replace("sha256 = \"{zipSha.text()}\"\n".text(), "")
+    t.write("native/geo/bnl.toml", noSha.text())
+    r = t.bnl(app.text(), &["run"])
+    t.check("native: sha256 is needed", r.code == 1 && text.contains(r.err.text(), "needs `sha256`"), &r)
+    t.write("native/geo/bnl.toml", good.text())
+    var stop = "{base.text()}/stop"
+    http.get(stop.text()) or err {}
+    running.join()
+}
+
+// The test server: GET /NAME gives the file NAME of $BNL_TEST_SERVE; GET /stop ends it.
+struct Files {
+    stopped: bool
+}
+
+implement Handler for Files {
+    function readsBody(mut self, request: &http.Request): bool { return false }
+    function handle(mut self, request: &mut http.Request): http.Response {
+        if request.path() == "/stop" {
+            self.stopped = true
+            return http.Response.plain(200, "stopped")
+        }
+        let dir = env.get("BNL_TEST_SERVE") or { string.new() }
+        var file = "{dir.text()}{request.path()}"
+        if !fs.isFile(file.text()) { return http.Response.notFound() }
+        return http.Response.file(file.text())
+    }
+}
+
+// This computer's target and its file names, for the native files' tests.
+@os("windows")
+function libraryFile(): &str { return "geo.dll" }
+@os("linux")
+function libraryFile(): &str { return "libgeo.so" }
+@os("macos")
+function libraryFile(): &str { return "libgeo.dylib" }
+
+@os("windows")
+function exeSuffix(): &str { return ".exe" }
+@os("linux")
+function exeSuffix(): &str { return "" }
+@os("macos")
+function exeSuffix(): &str { return "" }
+
+@os("windows")
+@arch("x86_64")
+function hostTargetName(): &str { return "x86_64-windows" }
+@os("windows")
+@arch("x86")
+function hostTargetName(): &str { return "x86-windows" }
+@os("linux")
+@arch("x86_64")
+function hostTargetName(): &str { return "x86_64-linux" }
+@os("linux")
+@arch("x86")
+function hostTargetName(): &str { return "x86-linux" }
+@os("linux")
+@arch("arm64")
+function hostTargetName(): &str { return "arm64-linux" }
+@os("macos")
+@arch("arm64")
+function hostTargetName(): &str { return "arm64-macos" }
+@os("macos")
+@arch("x86_64")
+function hostTargetName(): &str { return "x86_64-macos" }
+
+// bnl for this computer, as scripts/build.ps1 or build.sh builds it (see docs/compiler/building.md).
+@os("windows")
+@arch("x86_64")
+function defaultBin(): &str { return "build/stage2/windows-x64/bnl.exe" }
+
+@os("windows")
+@arch("x86")
+function defaultBin(): &str { return "build/stage2/windows-x86/bnl.exe" }
+
+@os("linux")
+@arch("x86_64")
+function defaultBin(): &str { return "build/stage2/linux-x64/bnl" }
+
+@os("linux")
+@arch("x86")
+function defaultBin(): &str { return "build/stage2/linux-x86/bnl" }
+
+@os("linux")
+@arch("arm64")
+function defaultBin(): &str { return "build/stage2/linux-arm64/bnl" }
+
+@os("macos")
+@arch("arm64")
+function defaultBin(): &str { return "build/stage2/macos-arm64/bnl" }
+
+@os("macos")
+@arch("x86_64")
+function defaultBin(): &str { return "build/stage2/macos-x64/bnl" }

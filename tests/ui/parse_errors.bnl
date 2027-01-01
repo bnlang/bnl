@@ -1,0 +1,17 @@
+function main(): i32 {
+    let a = 1 < 2 < 3
+    let b =
+    let s = "text"
+    if a {
+        return 1
+    } else return 2
+    async Point {}
+    let w = super
+    return (1 + 2
+}
+
+function )
+
+function catchThenPlus(): i32 {
+    return fallible() or { 0 } + 1
+}

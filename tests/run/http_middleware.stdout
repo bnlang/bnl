@@ -1,0 +1,19 @@
+log: GET / -> 200
+GET /: 200 home (logged yes)
+log: GET /notes/7 -> 401
+GET /notes/7: 401 who are you? (logged yes)
+log: GET /notes/7 -> 200
+GET /notes/7: 200 note 7 for mina (logged yes)
+log: GET /notes/boom -> 500
+GET /notes/boom: 500 Internal Server Error
+ (logged yes)
+log: POST /parse -> 200
+POST /parse: 200 ok {"a":1} (logged yes)
+log: POST /parse -> 500
+POST /parse: 500 Internal Server Error
+ (logged yes)
+log: GET /inline -> 200
+GET /inline: 200 inline /inline (logged yes)
+log: GET /missing -> 404
+GET /missing: 404 not found
+ (logged yes)

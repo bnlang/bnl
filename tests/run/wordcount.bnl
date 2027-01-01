@@ -1,0 +1,89 @@
+// exit: 0
+// args: tests/run/wordcount/input.txt build/wordcount_report.txt
+// Reads a file named on the command line, counts its words with a
+// Map, sorts them with a List, writes a report file, and prints it.
+//
+//     bnl run tests/run/wordcount.bnl -- INPUT REPORT
+
+import std.fs
+import std.process
+import alloc.list { List }
+import alloc.map { Map }
+import alloc.sort { sort }
+import core.text
+
+function main(): i32 {
+    let args = process.args()
+    if args.len() != 3 {
+        eprintln("usage: wordcount INPUT REPORT")
+        return 2
+    }
+    var input = fs.readFile(args.at(1)) or err {
+        eprintln("cannot read {args.at(1)}: {err.message}")
+        return 1
+    }
+
+    // Words: runs of letters and digits (any script); everything else separates them.
+    // ASCII letters are counted without case ("The" and "the" are one word).
+    var lowered = string.withCapacity(input.len())
+    for b in input.bytes() {
+        lowered.pushByte(if b >= 'A' as u8 && b <= 'Z' as u8 { b + 32 } else { b })
+    }
+    var counts: Map[&str, i32] = Map.new()
+    var total = 0
+    for line in text.lines(lowered.text()) {
+        for w in text.words(line) {
+            let word = trimPunctuation(w)
+            if word.len() == 0 { continue }
+            counts.set(word, counts.getOr(word, 0) + 1)
+            total += 1
+        }
+    }
+
+    var words = counts.keys()
+    sort(words.itemsMut())
+    var most = 0
+    for w in words { if counts.at(w) > most { most = counts.at(w) } }
+
+    var report = string.new()
+    report.push("{total} words, {words.len()} different\n")
+    report.push("most frequent ({most} times):")
+    for w in words { if counts.at(w) == most { report.push(" {w}") } }
+    report.push("\n")
+    for w in words { report.push("{w}: {counts.at(w)}\n") }
+
+    fs.writeFile(args.at(2), report.text()) or err {
+        eprintln("cannot write {args.at(2)}: {err.message}")
+        return 1
+    }
+    var written = fs.readFile(args.at(2)) or err { string.new() }
+    print(written.text())
+    println("same as written: {written.text() == report.text()}")
+    fs.remove(args.at(2)) or err { }
+
+    written.free()
+    report.free()
+    words.free()
+    counts.free()
+    lowered.free()
+    input.free()
+    return 0
+}
+
+// The word without ASCII punctuation at its ends ("dog." → "dog"); "—" and "।" are
+// separate words made only of punctuation, so they are dropped too.
+function trimPunctuation(word: &str): &str {
+    if word == "—" || word == "।" { return "" }
+    var w = word
+    for {
+        if text.endsWith(w, "।") { w = &w[0..w.len() - "।".len()]; continue }
+        let b = w.bytes()
+        if b.len() == 0 { return w }
+        let last = b[b.len() - 1]
+        if last == '.' as u8 || last == ',' as u8 || last == ';' as u8 || last == '!' as u8 || last == '?' as u8 {
+            w = &w[0..w.len() - 1]
+            continue
+        }
+        return w
+    }
+}

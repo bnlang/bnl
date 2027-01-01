@@ -1,0 +1,5 @@
+// A module in several files (used by ../module_parts_errors.bnl).
+
+public import app.modules.box.inner { Box }
+
+function secret(): i32 { return 7 }

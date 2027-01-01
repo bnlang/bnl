@@ -1,0 +1,46 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// maxConnections = 2: a third connection is taken only when one of the first two ends.
+import std.http
+import std.http { Request, Response, Server }
+import std.net { TcpStream }
+import std.thread
+import core.mem { forget }
+import core.io { writeAll }
+import std.time
+import std.time { Duration }
+
+function hello(req: &Request): Response { return Response.plain(200, "hi\n") }
+
+function answered(port: u16, wait: u64): bool! {
+    var c = TcpStream.connect("127.0.0.1:{port}")?
+    c.setReadTimeout(Duration.millis(wait as i64))
+    writeAll(&mut c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".bytes())?
+    var buf: [256]u8 = [0; 256]
+    let n = c.read(&mut buf) or err {
+        if err.is(ErrorKind.TimedOut) { return false }
+        return error(err)
+    }
+    return n > 0
+}
+
+function main(): ! {
+    var server = Server.bind("127.0.0.1:0")?
+    server.maxConnections = 2
+    server.idleTimeout = Duration.seconds(5)
+    let port = (server.localAddress()?).port
+    let t = thread.spawn(move () => {
+        server.serveThreads(() => http.handlerOf(hello)) or err {}
+        return 0
+    })
+    forget(t)
+    // two idle connections fill the server
+    var a = TcpStream.connect("127.0.0.1:{port}")?
+    var b = TcpStream.connect("127.0.0.1:{port}")?
+    time.sleep(100)
+    println("while full: {answered(port, 300)?}")
+    a.close()
+    time.sleep(100)
+    println("after one ended: {answered(port, 5000)?}")
+    b.close()
+}

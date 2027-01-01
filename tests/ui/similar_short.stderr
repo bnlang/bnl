@@ -1,0 +1,14 @@
+error: a value of type `List[i32]` has no method `pots`
+ --> tests/ui/similar_short.bnl:4:7
+  |
+4 |     l.pots()
+  |       ^^^^
+
+error: cannot find `cont` here
+ --> tests/ui/similar_short.bnl:6:15
+  |
+6 |     println("{cont}")
+  |               ^^^^
+  = help: did you mean `count`?
+
+bnl0: 2 errors

@@ -1,0 +1,24 @@
+// arch: arm
+// exit: 0
+// An interrupt handler and main share a counter in a static: SysTick adds 1 every 10 ms,
+// main sleeps until it has counted to 5. It reads the counter with volatileRead, so each
+// look reads memory again.
+import core.cortexm
+import core.mem { volatileRead }
+
+static TICKS: u32 = 0
+
+@interrupt("SysTick")
+function tick() {
+    unsafe { TICKS += 1 }
+}
+
+function main() {
+    cortexm.startSysTick(250_000) // 10 ms at 25 MHz
+    while unsafe { volatileRead(&TICKS as *const u32) } < 5 {
+        cortexm.waitForInterrupt()
+    }
+    cortexm.stopSysTick()
+    let n = unsafe { TICKS }
+    println("{n} ticks")
+}

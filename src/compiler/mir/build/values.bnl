@@ -1,0 +1,632 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Building MIR (app.mir.build): the functions of Builder for statements and blocks, values,
+// places, and expressions into places.
+
+import alloc.list { List }
+import app.ast.ast { NONE, Range, BinaryOp, UnaryOp, Span }
+import app.hir.hir { Item }
+import app.types.types { Kind, UNIT, CHAR, USIZE }
+import app.types.check {
+    WRAP_NONE, WRAP_SOME, WRAP_OK_SOME, WRAP_FN_OK, WRAP_FN_SOME, CAPTURE_MOVE,
+}
+import app.mir.mir { Proj, Operand, ConstKind, Rvalue, Callee, Terminator }
+import app.mir.build { Builder }
+
+implement Builder {
+    // ---- statements and blocks -----------------------------------------------------------------
+
+    // Evaluates `e` for what it does (its value is not used).
+    function effect(mut self, e: u32) { self.intoRaw(NONE, e) }
+
+    function lowerBlock(mut self, dest: u32, b: u32) {
+        match self.ast.expr(b).node {
+            .Block(stmts, close, isUnsafe) => {
+                self.openScope()
+                let wants = dest != NONE && self.hasValue(self.ty(b))
+                let ids = self.ast.idsOf(stmts)
+                for i, s in ids {
+                    match self.ast.stmts.at(s as usize).node {
+                        .Const(_) => {}, // used as values where named
+                        .Let(local, typeExpr, init) => {
+                            if init != NONE {
+                                let l = self.localOf(local)
+                                self.into(self.place(l), init)
+                            }
+                        }
+                        .Expr(x) => {
+                            if i + 1 == ids.len() && wants { self.into(dest, x) } else { self.effect(x) }
+                        }
+                    }
+                }
+                let old = self.enter(close) // the cleanup at the end: at the `}`
+                self.closeScope()
+                self.body.at = old
+            }
+            _ => self.intoRaw(dest, b),
+        }
+    }
+
+    // ---- values --------------------------------------------------------------------------------
+
+    // The value of `e` where it is used (converted as the checker said).
+    function operand(mut self, e: u32): u32 { return self.convert(e, self.rawOperand(e)) }
+
+    function convert(mut self, e: u32, op: u32): u32 {
+        let to = self.ck.coerceTo.at(e as usize)
+        if to == NONE { return op }
+        let t = self.ck.resolve(to)
+        let w = self.ck.wrap.at(e as usize)
+        if w == WRAP_FN_OK || w == WRAP_FN_SOME { // a named function whose result is wrapped
+            match self.hir.exprs.at(e as usize) {
+                .Function(f) => return self.value(t, Rvalue.FnRefWrapped(f, t, if w == WRAP_FN_SOME { 1 } else { 0 })),
+                _ => return op,
+            }
+        }
+        if w == WRAP_OK_SOME { // T for T?!E: Ok(Some(value))
+            let inner = self.ck.resolve(self.pointee(t))
+            return self.tagged(t, 0, self.tagged(inner, 1, op))
+        }
+        if w != WRAP_NONE { return self.tagged(t, if w == WRAP_SOME { 1 } else { 0 }, op) }
+        if self.ck.isString(t) && self.stringFrom != NONE { // text -> a new `string`
+            let s = self.temp(t)
+            self.call(self.stringFrom, &[], false, NONE, &[op], self.place(s), t)
+            return self.copy(self.place(s))
+        }
+        let from = self.ck.resolve(self.pointee(self.ty(e)))
+        if self.ck.isString(from) { // &string -> &str: its text
+            let text = self.temp(t)
+            self.call(self.stringText, &[], false, NONE, &[op], self.place(text), t)
+            return self.copy(self.place(text))
+        }
+        // &[N]T -> &[]T: the address and the array's length
+        let arr = from
+        let len = self.constInt(USIZE, self.ck.types.get(arr).length)
+        return self.value(t, Rvalue.Fat(t, op, len))
+    }
+
+    // Writes the value of `e` (converted) to place `dest` (NONE: only evaluate it).
+    function into(mut self, dest: u32, e: u32) {
+        if self.ck.coerceTo.at(e as usize) != NONE {
+            let op = self.operand(e)
+            if dest != NONE { self.assign(dest, Rvalue.Use(op)) }
+            return
+        }
+        self.intoRaw(dest, e)
+    }
+
+    // Is `e` a place: a variable, a field, an element, `*r`?
+    function isPlace(mut self, e: u32): bool {
+        match self.ast.expr(e).node {
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Local(_) => return true,
+                    _ => return false,
+                }
+            }
+            .Field(base, name, nameSpan) => {
+                if self.ck.exprVariant.at(e as usize) != NONE { return false }
+                match self.hir.exprs.at(e as usize) {
+                    .Const(_) => return false,
+                    _ => return base != NONE && self.ck.fieldIndex.at(e as usize) != NONE,
+                }
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => return !isRange && self.ck.mapGet.at(e as usize) == NONE,
+            .Unary(op, operand) => return op == UnaryOp.Deref,
+            _ => return false,
+        }
+    }
+
+    // Is `e` a literal or a named constant (its value is a MIR constant)?
+    function isConstant(self, e: u32): bool {
+        match self.ast.expr(e).node {
+            .IntLit(_, _, _, _) | .FloatLit(_, _, _) | .BoolLit(_) | .CharLit(_) | .StrLit(_) => return true,
+            .Name(_) | .Field(_, _, _) => {
+                return match self.hir.exprs.at(e as usize) {
+                    .Const(c) => !self.ast.consts.at(c as usize).isStatic,
+                    _ => false,
+                }
+            }
+            .Unary(op, operand) => {
+                if op != UnaryOp.Neg { return false }
+                return match self.ast.expr(operand).node {
+                    .IntLit(_, _, _, _) => true,
+                    _ => false,
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    // The places made while lowering `e` remember its source (ownership errors point at it).
+    function enter(mut self, sp: Span): Span {
+        let old = self.body.at
+        self.body.at = sp
+        return old
+    }
+
+    // The value of `e`, without its conversion.
+    function rawOperand(mut self, e: u32): u32 {
+        let old = self.enter(self.ast.expr(e).span)
+        let op = self.rawOperandIn(e)
+        self.body.at = old
+        return op
+    }
+
+    function rawOperandIn(mut self, e: u32): u32 {
+        let t = self.ty(e)
+        match self.ast.expr(e).node {
+            .IntLit(digits, suffix, value, tooLarge) => {
+                if self.ck.types.isFloat(t) { return self.constant(ConstKind.Float, t, 0, value as f64, NONE, false) }
+                return self.constInt(t, value)
+            }
+            .FloatLit(digits, suffix, value) => return self.constant(ConstKind.Float, t, 0, value, NONE, false),
+            .BoolLit(value) => return self.constBool(value),
+            .CharLit(value) => return self.constant(ConstKind.Char, CHAR, value as u64, 0.0, NONE, false),
+            .StrLit(value) => return self.constant(ConstKind.Str, t, 0, 0.0, value, false),
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Const(c) => return self.constUse(c, t),
+                    _ => {}
+                }
+            }
+            .Field(base, name, nameSpan) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Const(c) => return self.constUse(c, t), // `config.SIZE`
+                    _ => {}
+                }
+            }
+            .Unary(op, operand) => {
+                if op == UnaryOp.Neg { // -128i8 is a constant, not 0 - 128
+                    match self.ast.expr(operand).node {
+                        .IntLit(digits, suffix, value, tooLarge) => {
+                            if self.ck.types.isFloat(t) { return self.constant(ConstKind.Float, t, 0, -(value as f64), NONE, false) }
+                            return self.constant(ConstKind.Int, t, (0 as u64).wrappingSub(value), 0.0, NONE, true)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.isPlace(e) {
+            let p = self.rawPlace(e)
+            if !self.hasValue(t) { return self.zero(t) }
+            return self.value(t, Rvalue.Use(self.copy(p)))
+        }
+        if !self.hasValue(t) {
+            self.intoRaw(NONE, e)
+            return self.zero(t)
+        }
+        let l = self.temp(t)
+        self.intoRaw(self.place(l), e)
+        return self.copy(self.place(l))
+    }
+
+    // A constant used as a value (its type is the type where it is used).
+    function constUse(mut self, c: u32, t: u32): u32 {
+        if self.ast.consts.at(c as usize).isStatic { // its value now, read from its place
+            let p = self.body.addPlace(NONE, c, Range { start: 0, count: 0 })
+            return self.body.addOperand(Operand.Copy(p))
+        }
+        let ct = self.ck.resolve(self.ck.constTypes.at(c as usize))
+        let k = self.kind(ct)
+        if k == Kind.Array || k == Kind.Ref { return self.constant(ConstKind.Item, ct, 0, 0.0, c, false) }
+        let bits = self.ck.constBits.at(c as usize)
+        let tk = self.kind(t)
+        if tk == Kind.Float { return self.constant(ConstKind.Float, t, 0, self.ck.constFloat.at(c as usize), NONE, false) }
+        if tk == Kind.Bool { return self.constant(ConstKind.Bool, t, bits, 0.0, NONE, false) }
+        if tk == Kind.Char { return self.constant(ConstKind.Char, t, bits, 0.0, NONE, false) }
+        return self.constant(ConstKind.Int, t, bits, 0.0, NONE, self.ck.types.get(t).isSigned)
+    }
+
+    // ---- places --------------------------------------------------------------------------------
+
+    // The place `e` names; other expressions are computed into a temporary.
+    function asPlace(mut self, e: u32): u32 {
+        if self.ck.coerceTo.at(e as usize) != NONE { return self.place(self.toLocal(self.operand(e), self.usedType(e))) }
+        return self.rawPlace(e)
+    }
+
+    // The place `e` names, before its conversion.
+    function rawPlace(mut self, e: u32): u32 {
+        let old = self.enter(self.ast.expr(e).span)
+        let p = self.rawPlaceIn(e)
+        self.body.at = old
+        return p
+    }
+
+    function rawPlaceIn(mut self, e: u32): u32 {
+        if !self.isPlace(e) {
+            match self.ast.expr(e).node {
+                .Name(_) => {
+                    match self.hir.exprs.at(e as usize) {
+                        .Const(c) => { // an array constant is read in place; a static is its place
+                            if self.kind(self.ck.resolve(self.ck.constTypes.at(c as usize))) == Kind.Array ||
+                               self.ast.consts.at(c as usize).isStatic {
+                                return self.body.addPlace(NONE, c, Range { start: 0, count: 0 })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Field(base, name, nameSpan) => {
+                    match self.hir.exprs.at(e as usize) {
+                        .Const(c) => {
+                            if self.kind(self.ck.resolve(self.ck.constTypes.at(c as usize))) == Kind.Array ||
+                               self.ast.consts.at(c as usize).isStatic {
+                                return self.body.addPlace(NONE, c, Range { start: 0, count: 0 })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                    if isRange { // a[lo..hi]: an unsized place
+                        let b = self.indexBase(e, base)
+                        let l = if lo != NONE { self.toLocal(self.operand(lo), self.usedType(lo)) } else { NONE }
+                        let h = if hi != NONE { self.toLocal(self.operand(hi), self.usedType(hi)) } else { NONE }
+                        return self.project(b, Proj.Slice(l, h, inclusive))
+                    }
+                }
+                _ => {}
+            }
+            let op = self.rawOperand(e)
+            return self.place(self.toLocal(op, self.ty(e)))
+        }
+        match self.ast.expr(e).node {
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Local(v) => return self.varPlace(v),
+                    _ => {}
+                }
+            }
+            .Field(base, name, nameSpan) => {
+                let b = self.derefPlace(base)
+                return self.project(b, Proj.Field(self.ck.fieldIndex.at(e as usize)))
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                let b = self.indexBase(e, base)
+                let i = self.toLocal(self.operand(index), self.usedType(index))
+                return self.project(b, Proj.Index(i))
+            }
+            .Unary(op, operand) => {
+                let p = self.asPlace(operand)
+                return self.project(p, Proj.Deref)
+            }
+            _ => {}
+        }
+        return self.place(self.temp(UNIT)) // not reached
+    }
+
+    // The place of variable v: in a closure, a variable it uses from outside is reached
+    // through what it holds.
+    function varPlace(mut self, v: u32): u32 {
+        if self.env != NONE {
+            let i = self.hir.captureIndex(self.body.fn, v)
+            if i != NONE {
+                let p = self.project(self.place(self.env), Proj.Capture(i))
+                let k = (self.hir.captures.at(self.body.fn as usize).start + i) as usize
+                if self.ck.captureMode.at(k) == CAPTURE_MOVE { return p }
+                return self.project(p, Proj.Deref)
+            }
+        }
+        return self.place(self.localOf(v))
+    }
+
+    // The type arguments of function f's copy, as its own type parameters (the owner
+    // struct's, then f's): a closure in f is made with them.
+    function ownParams(mut self, f: u32): Range {
+        let start = self.body.ids.len() as u32
+        let tp0 = self.ck.ownerParams(f)
+        for k in 0..tp0.count { self.body.ids.push(self.ck.paramTypes.at((tp0.start + k) as usize)) }
+        let tp = self.ast.functions.at(f as usize).typeParams
+        for k in 0..tp.count { self.body.ids.push(self.ck.paramTypes.at((tp.start + k) as usize)) }
+        return Range { start, count: self.body.ids.len() as u32 - start }
+    }
+
+    // A closure value: what it holds is computed here (references to the variables it uses,
+    // or their values with `move`).
+    function lowerClosure(mut self, dest: u32, f: u32, t: u32) {
+        var ops: List[u32] = List.new()
+        let caps = self.hir.captures.at(f as usize)
+        for i in 0..caps.count {
+            let k = (caps.start + i) as usize
+            let v = self.hir.captureIds.at(k)
+            // ownership errors point at its use in the closure
+            let old = self.enter(self.useSpan(f, v))
+            let p = self.varPlace(v)
+            if self.ck.captureMode.at(k) == CAPTURE_MOVE {
+                ops.push(self.copy(p))
+            } else {
+                let rt = self.ck.captureType(f, i)
+                ops.push(self.value(rt, Rvalue.Ref(p)))
+            }
+            self.body.at = old
+        }
+        let args = self.keep(ops.items())
+        let inst = self.ownParams(f)
+        self.body.closures.push(f)
+        self.store(dest, t, Rvalue.Closure(f, inst, args))
+    }
+
+    // The first use of variable v in closure f.
+    function useSpan(self, f: u32, v: u32): Span {
+        let fs = self.ast.functions.at(f as usize).span
+        for i in 0..self.hir.exprs.len() {
+            match self.hir.exprs.at(i) {
+                .Local(x) => {
+                    if x == v {
+                        let sp = self.ast.expr(i as u32).span
+                        if sp.lo >= fs.lo && sp.hi <= fs.hi { return sp }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return fs
+    }
+
+    // A call of a function value: the value is borrowed for the call.
+    function lowerValueCall(mut self, dest: u32, e: u32, callee: u32, args: Range, t: u32) {
+        let p = self.derefPlace(callee)
+        let mark = self.frees.len()
+        var ops: List[u32] = List.new()
+        for a in self.ast.idsOf(args) { ops.push(self.operand(a)) }
+        if !self.open() {
+            while self.frees.len() > mark { self.frees.pop() }
+            return
+        }
+        self.body.callees.push(Callee { fn: NONE, inst: Range { start: 0, count: 0 }, viaIface: false, recvType: NONE, span: self.body.at, value: p })
+        let c = self.body.callees.len() as u32 - 1
+        let r = self.keep(ops.items())
+        if self.kind(t) == Kind.Never {
+            self.terminate(Terminator.Call(c, r, NONE, NONE))
+            self.dead()
+        } else {
+            let next = self.body.addBlock()
+            self.terminate(Terminator.Call(c, r, dest, next))
+            self.block = next
+        }
+        while self.frees.len() > mark {
+            if let s = self.frees.pop() {
+                let rf = self.value(self.ck.types.ref(self.stringType, true), Rvalue.Ref(self.place(s)))
+                self.call(self.stringFree, &[], false, NONE, &[rf], NONE, UNIT)
+            }
+        }
+    }
+
+    // The place of `e`'s value with every reference followed (fields and elements are reached
+    // through references). A reference held by a non-place is read once, first.
+    function derefPlace(mut self, e: u32): u32 {
+        var t = self.usedType(e)
+        var p = NONE
+        if self.kind(t) == Kind.Ref && !self.isPlace(e) {
+            p = self.place(self.toLocal(self.operand(e), t))
+        } else {
+            p = self.asPlace(e)
+        }
+        while self.kind(t) == Kind.Ref {
+            p = self.project(p, Proj.Deref)
+            t = self.ck.resolve(self.pointee(t))
+        }
+        return p
+    }
+
+    // ---- expressions into places ---------------------------------------------------------------
+
+    // Writes the value of `e` (before its conversion) to `dest` (NONE: only evaluate it).
+    function intoRaw(mut self, dest: u32, e: u32) {
+        let old = self.enter(self.ast.expr(e).span)
+        self.intoRawIn(dest, e)
+        self.body.at = old
+    }
+
+    function intoRawIn(mut self, dest: u32, e: u32) {
+        let t = self.ty(e)
+        if self.ck.litNew.at(e as usize) != NONE { // [a, b] as a list, ["k": v] as a map
+            self.lowerCollection(dest, e, t)
+            return
+        }
+        match self.ast.expr(e).node {
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                if self.ck.mapGet.at(e as usize) != NONE { // map[key]: its `get`
+                    let key = self.operand(index)
+                    self.mapCall(e, base, false, &[key], dest, t)
+                    return
+                }
+            }
+            .Block(_, _, _) => {
+                self.lowerBlock(dest, e)
+                return
+            }
+            .If(bind, cond, thenBlock, elseBranch) => {
+                self.lowerIf(dest, e, bind, cond, thenBlock, elseBranch)
+                return
+            }
+            .Match(value, arms) => {
+                self.lowerMatch(dest, e, value, arms)
+                return
+            }
+            .While(cond, body, bind) => {
+                self.lowerWhile(cond, body, bind)
+                return
+            }
+            .For(local, start, end, inclusive, body, indexVar) => {
+                self.lowerFor(local, start, end, inclusive, body, indexVar)
+                return
+            }
+            .Return(value) => {
+                self.lowerReturn(value)
+                return
+            }
+            .Break => {
+                if let l = self.loops.last() {
+                    if self.open() { self.dropDownTo(l.scoped) }
+                    self.goto(l.breakTo)
+                }
+                self.dead()
+                return
+            }
+            .Continue => {
+                if let l = self.loops.last() {
+                    if self.open() { self.dropDownTo(l.scoped) }
+                    self.goto(l.continueTo)
+                }
+                self.dead()
+                return
+            }
+            .Try(value) => {
+                let op = self.lowerTry(value)
+                if dest != NONE && self.hasValue(t) { self.assign(dest, Rvalue.Use(op)) }
+                return
+            }
+            .Await(value) => {
+                self.lowerAwait(dest, t, value)
+                return
+            }
+            .OrElse(value, errorVar, handler) => {
+                self.lowerOrElse(dest, e, value, errorVar, handler)
+                return
+            }
+            .Assign(op, target, value) => {
+                self.lowerAssign(op, target, value)
+                return
+            }
+            .Call(callee, args) => {
+                self.lowerCall(dest, e, callee, args)
+                return
+            }
+            .Closure(f, isMove) => {
+                self.lowerClosure(dest, f, t)
+                return
+            }
+            .Interp(parts) => {
+                let op = self.lowerInterp(e, parts)
+                if dest != NONE { self.assign(dest, Rvalue.Use(op)) }
+                return
+            }
+            .Binary(op, lhs, rhs) => {
+                if op == BinaryOp.And || op == BinaryOp.Or {
+                    self.lowerLogical(dest, op, lhs, rhs)
+                    return
+                }
+            }
+            _ => {}
+        }
+        if self.isPlace(e) || !self.hasValue(t) {
+            let op = self.rawOperand(e)
+            if dest != NONE && self.hasValue(t) { self.assign(dest, Rvalue.Use(op)) }
+            return
+        }
+        if self.isConstant(e) {
+            let op = self.rawOperand(e)
+            if dest != NONE { self.assign(dest, Rvalue.Use(op)) }
+            return
+        }
+        let rv = self.rvalue(e, t)
+        if dest != NONE {
+            self.assign(dest, rv)
+        } else {
+            self.assign(self.place(self.temp(t)), rv) // computed for its checks (bounds, overflow)
+        }
+    }
+
+    // The value of a simple expression as an Rvalue (its operands computed first).
+    function rvalue(mut self, e: u32, t: u32): Rvalue {
+        match self.ast.expr(e).node {
+            .Null => return Rvalue.Tagged(t, 0, NONE),
+            .Unary(op, operand) => {
+                match op {
+                    .Ref | .RefMut => return Rvalue.Ref(self.asPlace(operand)),
+                    .Not => return Rvalue.Not(self.operand(operand)),
+                    .Neg => {
+                        match self.ast.expr(operand).node {
+                            // a constant
+                            .IntLit(_, _, _, _) => return Rvalue.Use(self.rawOperand(e)),
+                            _ => {}
+                        }
+                        let x = self.operand(operand)
+                        if self.ck.types.isFloat(t) { return Rvalue.Neg(x) }
+                        return Rvalue.Binary(BinaryOp.Sub, self.constInt(t, 0), x)
+                    }
+                    .Deref => {}
+                }
+            }
+            .Binary(op, lhs, rhs) => {
+                if op == BinaryOp.Eq || op == BinaryOp.Ne || op == BinaryOp.Lt || op == BinaryOp.Le ||
+                   op == BinaryOp.Gt || op == BinaryOp.Ge { // comparing reads the values: no move
+                    let l = self.copy(self.asPlace(lhs))
+                    let r = self.copy(self.asPlace(rhs))
+                    return Rvalue.Binary(op, l, r)
+                }
+                let l = self.operand(lhs)
+                let r = self.operand(rhs)
+                return Rvalue.Binary(op, l, r)
+            }
+            .Cast(operand, target) => return Rvalue.Cast(self.operand(operand), t),
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                if repeatValue != NONE { return Rvalue.Repeat(t, self.operand(repeatValue)) }
+                var ops: List[u32] = List.new()
+                for x in self.ast.idsOf(elems) { ops.push(self.operand(x)) }
+                let r = self.keep(ops.items())
+                return Rvalue.Aggregate(t, r)
+            }
+            .StructLit(typeName, fields) => return self.structLit(t, fields),
+            .Field(base, name, nameSpan) => {
+                let v = self.ck.exprVariant.at(e as usize)
+                if v != NONE { return Rvalue.Variant(t, self.variantPos(v), Range { start: 0, count: 0 }) }
+                match self.hir.exprs.at(e as usize) {
+                    // `config.COUNT`: a static's value now
+                    .Const(_) => return Rvalue.Use(self.rawOperand(e)),
+                    _ => {}
+                }
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                return Rvalue.Ref(self.asPlace(e)) // a[lo..hi] as a value: address and length
+            }
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Function(f) => return Rvalue.FnRef(f), // a function as a value
+                    .Const(_) => return Rvalue.Use(self.rawOperand(e)), // a static: its value now
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return Rvalue.Use(self.zero(t))
+    }
+
+    // Operand ids as a list (in Body.ids).
+    function keep(mut self, ops: &[]u32): Range {
+        let start = self.body.ids.len() as u32
+        for o in ops { self.body.ids.push(o) }
+        return Range { start, count: ops.len() as u32 }
+    }
+
+    function variantPos(self, v: u32): u32 {
+        // The variant's position in its enum: variants of an enum are consecutive in Ast.variants.
+        for s in self.ast.structs {
+            if s.isEnum && v >= s.variants.start && v < s.variants.start + s.variants.count { return v - s.variants.start }
+        }
+        return 0
+    }
+
+    // Point { y: 2, x: 1 }: values computed in the order written, stored in declaration order.
+    function structLit(mut self, t: u32, fields: Range): Rvalue {
+        let decl = self.ck.types.get(t).decl
+        let fs = self.ast.structs.at(decl as usize).fields
+        var ops: List[u32] = List.new()
+        for i in 0..fs.count { ops.push(NONE) }
+        for fi in self.ast.fieldInits.items()[fields.start as usize..(fields.start + fields.count) as usize] {
+            let op = self.operand(fi.value)
+            for k in 0..fs.count {
+                let fd = self.ast.fieldDecls.at((fs.start + k) as usize)
+                if fd.name == fi.name || fd.alias == fi.name { ops.set(k as usize, op) }
+            }
+        }
+        let r = self.keep(ops.items())
+        return Rvalue.Aggregate(t, r)
+    }
+}

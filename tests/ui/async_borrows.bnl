@@ -1,0 +1,32 @@
+// A Future holds what its async function was given: it may not outlive it, and
+// a task (which runs on after its starter returns) may not borrow at all.
+import std.task
+
+async function count(t: &str): usize {
+    await task.yieldNow()
+    return t.len()
+}
+
+function escapes(): Future[usize] {
+    let s = string.from("text")
+    return count(s.text())
+}
+
+function moved() {
+    let s = string.from("text")
+    let f = count(s.text())
+    let t = s
+    let n = task.block(f)
+}
+
+async function spawnsBorrow() {
+    let s = string.from("text")
+    task.spawn(borrowing(s.text()))
+}
+
+async function borrowing(t: &str) {
+    await task.yieldNow()
+}
+
+
+function main() {}

@@ -1,0 +1,41 @@
+in memory:
+  localhost: client true, server true, TLS_CHACHA20_POLY1305_SHA256, alpn "http/1.1"/"http/1.1", SNI "localhost", certificate O=Bnlang tests, CN=localhost, client certificates 0
+  p384.test: client true, server true, TLS_CHACHA20_POLY1305_SHA256, alpn "http/1.1"/"http/1.1", SNI "p384.test", certificate O=Bnlang tests, CN=p384.test, client certificates 0
+  rsa.test: client true, server true, TLS_CHACHA20_POLY1305_SHA256, alpn ""/"", SNI "rsa.test", certificate O=Bnlang tests, CN=rsa.test, client certificates 0
+  www.rsa.test: client true, server true, TLS_CHACHA20_POLY1305_SHA256, alpn "http/1.1"/"http/1.1", SNI "www.rsa.test", certificate O=Bnlang tests, CN=rsa.test, client certificates 0
+  127.0.0.1: client true, server true, TLS_CHACHA20_POLY1305_SHA256, alpn "http/1.1"/"http/1.1", SNI "", certificate O=Bnlang tests, CN=localhost, client certificates 0
+  unknown.test: permission denied: TLS: the server's certificate: the certificate is for localhost, not unknown.test
+  localhost: client true, server true, TLS_CHACHA20_POLY1305_SHA256, alpn "http/1.1"/"http/1.1", SNI "localhost", certificate O=Bnlang tests, CN=localhost, client certificates 0
+  localhost: permission denied: TLS: the client sent no certificate, and one is required
+  localhost: invalid data: TLS: the client offers no application protocol this server speaks
+data: server got 4 bytes, client got 4 bytes
+KeyUpdate: client 2, server 2; then 16 and 20 bytes
+a changed record: TLS: a record from the client could not be decrypted (it was changed on the way)
+close_notify: server sees it true
+plain HTTP to a TLS server: TLS: the client did not speak TLS (plain HTTP to the TLS port?)
+keys:
+  true false false
+  false true false
+  false false true
+  another key: the private key is not the key of the certificate for O=Bnlang tests, CN=localhost
+  no key: no private key in the PEM text
+  unsupported: the private key is protected by a password, which Bnlang cannot read yet
+over TCP:
+  reload: not found
+  localhost: localhost said 5 bytes (TLS_CHACHA20_POLY1305_SHA256, echo, O=Bnlang tests, CN=localhost)
+  rsa.test: rsa.test said 5 bytes (TLS_CHACHA20_POLY1305_SHA256, echo, O=Bnlang tests, CN=rsa.test)
+  untrusted: TLS: the server's certificate: the certificate's issuer (O=Bnlang tests, CN=Bnlang Test CA) is not trusted
+  server: the client ended the TLS connection: unknown CA (alert 48)
+https:
+  /: 200 home over https
+  /users/42: 200 user 42
+  /files/a/b%20c: 200 rest "a/b c"
+  /files: 200 rest ""
+  /src/http.stdout: 200, 2409 bytes, the file's size 2409, application/octet-stream
+  /src/%2e%2e/tls.bnl: 404 not found
+  /src/.hidden: 404 not found
+  /nope: 404 not found
+  POST /users/42: 405, Allow: GET, HEAD
+  HEAD: 200, 0 bytes, Content-Length 2409
+  plain HTTP to the HTTPS port: unexpected end
+toHttps: 308 https://example.com/a/b?c=1

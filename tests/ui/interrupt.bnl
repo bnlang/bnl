@@ -1,0 +1,37 @@
+// `@interrupt`: a known interrupt name, on a plain function that takes nothing and returns
+// nothing (the hardware calls it).
+
+@interrupt("SysTick")
+function ok() {}
+
+@interrupt("IRQ239")
+function lastIrq() {}
+
+@interrupt("IRQ240")
+function tooHigh() {}
+
+@interrupt("Tick")
+function unknownName() {}
+
+@interrupt
+function noName() {}
+
+@interrupt("PendSV")
+function withParameter(x: i32) {}
+
+@interrupt("SVCall")
+function withResult(): i32 { return 1 }
+
+@interrupt("NMI")
+extern "C" function external()
+
+@os("none")
+function onlyOnMicrocontrollers() {}
+
+@os("rtos")
+function unknownSystem() {}
+
+@arch("arm")
+function onlyOnArm() {}
+
+function main() {}

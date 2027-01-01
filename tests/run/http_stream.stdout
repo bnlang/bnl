@@ -1,0 +1,24 @@
+get with a 1 MiB limit: invalid data
+open + saveTo: 200 10485760 bytes, file 10485760
+download: 10485760 bytes
+events: 200 text/event-stream, length known: false
+  event: tick
+  data: n 0
+  data: second line
+  event: tick
+  data: n 1
+  data: second line
+  event: tick
+  data: n 2
+  data: second line
+the first came before the last was sent: true
+hello: length 11, hello there
+HTTP/1.1 chunked: true, true
+HTTP/1.0 plain: true, true
+HEAD: true
+upload: 201 streamed true: 10485760 bytes, file 10485760
+a 2 MiB POST to a plain route: 413
+chunked upload: true
+peek, then the next request: true true
+async download: 10485760 bytes
+async lines: 21 bytes, 200

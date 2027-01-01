@@ -1,0 +1,12 @@
+// Types of closures and function values.
+function first[T](x: T): T { return x }
+
+function main() {
+    let f = (x) => x + 1
+    let n = 5
+    n(1)
+    let g = (x: i32) => x
+    g(1, 2)
+    let h = first
+    let k: function(i32): bool = (x) => x + 1
+}

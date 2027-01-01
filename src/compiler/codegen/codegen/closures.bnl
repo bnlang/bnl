@@ -1,0 +1,514 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for closures.
+
+import alloc.list { List }
+import app.llvm.llvm { c }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, Range, BinaryOp }
+import app.types.types { Kind, I32 }
+import app.types.check { CAPTURE_MOVE }
+import app.mir.mir {
+    ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_SWAP, VOLATILE_LOAD, VOLATILE_STORE,
+    CORO_RESUME,
+}
+import std.fs
+import app.codegen.codegen { Codegen, PlaceVal }
+
+implement Codegen {
+    // ---- closures ----------------------------------------------------------------------------
+    // A function value is a pair: the function, and the address of what it holds (null if it
+    // holds nothing). That memory starts with the function that gives it back (and cleans up
+    // the values the closure owns), then the variables, in Hir.captures order.
+
+    // The memory closure f holds (in the copy being generated).
+    function envType(mut self, f: u32): *mut u8 {
+        var fs: List[*mut u8] = List.new()
+        fs.push(self.ptrType())
+        let n = self.hir.captures.at(f as usize).count
+        for i in 0..n { fs.push(self.lt(self.conc(self.ck.captureType(f, i)))) }
+        unsafe { return ll.LLVMStructTypeInContext(self.ctx, fs.items().ptr(), fs.len() as u32, 0) }
+    }
+
+    function makeClosure(mut self, f: u32, inst: Range, args: Range): *mut u8 {
+        var targs: List[u32] = List.new()
+        for k in 0..inst.count { targs.push(self.conc(self.idAt(inst, k))) }
+        let fnv = self.instance(f, targs.items())
+        unsafe {
+            var env = ll.LLVMConstNull(self.ptrType())
+            if args.count > 0 {
+                let et = self.envType(f)
+                let size = ll.LLVMABISizeOfType(self.layout, et)
+                let align = ll.LLVMABIAlignmentOfType(self.layout, et) as u64
+                let alloc = self.instance(self.ck.preludeFunction("preludeAllocate"), &[])
+                var aargs: [2]*mut u8 = [ll.LLVMConstInt(self.usizeType(), size, 0), ll.LLVMConstInt(self.usizeType(), align, 0)]
+                env = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(alloc), alloc, aargs.ptr(), 2, "".ptr())
+                ll.LLVMBuildStore(self.b, self.envDrop(f, fnv, et), ll.LLVMBuildStructGEP2(self.b, et, env, 0, "".ptr()))
+                for i in 0..args.count {
+                    let v = self.operand(self.idAt(args, i))
+                    if v != 0 as *mut u8 { ll.LLVMBuildStore(self.b, v, ll.LLVMBuildStructGEP2(self.b, et, env, i + 1, "".ptr())) }
+                }
+            }
+            var pair = ll.LLVMGetPoison(self.pairType())
+            pair = ll.LLVMBuildInsertValue(self.b, pair, fnv, 0, "".ptr())
+            return ll.LLVMBuildInsertValue(self.b, pair, env, 1, "".ptr())
+        }
+    }
+
+    // The function that cleans up the values closure copy `fnv` owns and gives back its memory.
+    function envDrop(mut self, f: u32, fnv: *mut u8, et: *mut u8): *mut u8 {
+        let key = fnv as usize as u64
+        if let g = self.envDrops.get(key) { return g }
+        unsafe {
+            let g = ll.LLVMAddFunction(self.module, "drop.closure".ptr(), self.glueType())
+            ll.LLVMSetLinkage(g, 8) // internal
+            self.envDrops.set(key, g)
+            let savedFn = self.fnv
+            let savedB = ll.LLVMGetInsertBlock(self.b)
+            let savedDebug = self.debugPause()
+            self.fnv = g
+            ll.LLVMPositionBuilderAtEnd(self.b, self.newBlock())
+            let env = ll.LLVMGetParam(g, 0)
+            let caps = self.hir.captures.at(f as usize)
+            for i in 0..caps.count {
+                if self.ck.captureMode.at((caps.start + i) as usize) != CAPTURE_MOVE { continue }
+                let t = self.conc(self.ck.captureType(f, i))
+                if !self.hasValue(t) { continue }
+                self.dropValue(PlaceVal { addr: ll.LLVMBuildStructGEP2(self.b, et, env, i + 1, "".ptr()), len: 0 as *mut u8, ty: t })
+            }
+            let release = self.instance(self.ck.preludeFunction("preludeRelease"), &[])
+            var rargs: [3]*mut u8 = [
+                env, ll.LLVMConstInt(self.usizeType(), ll.LLVMABISizeOfType(self.layout, et), 0),
+                ll.LLVMConstInt(self.usizeType(), ll.LLVMABIAlignmentOfType(self.layout, et) as u64, 0),
+            ]
+            ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(release), release, rargs.ptr(), 3, "".ptr())
+            ll.LLVMBuildRetVoid(self.b)
+            self.fnv = savedFn
+            if savedB != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.b, savedB) }
+            self.debugResume(savedDebug)
+            return g
+        }
+    }
+
+    // An atomic operation (Rvalue.Atomic) on the integer or pointer at operand a, sequentially
+    // consistent.
+    function atomic(mut self, op: u32, a: u32, x: u32, y: u32): *mut u8 {
+        if op >= CORO_RESUME { return self.coroOp(op, self.operand(a), if x != NONE { self.conc(self.opType(x)) } else { NONE }) }
+        let seqCst: u32 = 7
+        let pt = self.opType(a)
+        let t = self.ck.resolve(self.pointee(pt))
+        let p = self.operand(a)
+        let size = self.sizeOf(self.conc(t)) as u32
+        unsafe {
+            if op == VOLATILE_LOAD {
+                let v = ll.LLVMBuildLoad2(self.b, self.lt(t), p, "".ptr())
+                ll.LLVMSetVolatile(v, 1)
+                ll.LLVMSetAlignment(v, ll.LLVMABIAlignmentOfType(self.layout, self.lt(self.conc(t))))
+                return v
+            }
+            if op == VOLATILE_STORE {
+                let st = ll.LLVMBuildStore(self.b, self.operand(x), p)
+                ll.LLVMSetVolatile(st, 1)
+                ll.LLVMSetAlignment(st, ll.LLVMABIAlignmentOfType(self.layout, self.lt(self.conc(t))))
+                return st
+            }
+            if op == ATOMIC_LOAD {
+                let v = ll.LLVMBuildLoad2(self.b, self.lt(t), p, "".ptr())
+                ll.LLVMSetOrdering(v, seqCst)
+                ll.LLVMSetAlignment(v, size)
+                return v
+            }
+            if op == ATOMIC_STORE {
+                let s = ll.LLVMBuildStore(self.b, self.operand(x), p)
+                ll.LLVMSetOrdering(s, seqCst)
+                ll.LLVMSetAlignment(s, size)
+                return s
+            }
+            if op == ATOMIC_ADD || op == ATOMIC_SWAP {
+                let rmw: u32 = if op == ATOMIC_ADD { 1 } else { 0 } // LLVMAtomicRMWBinOpAdd / Xchg
+                return ll.LLVMBuildAtomicRMW(self.b, rmw, p, self.operand(x), seqCst, 0)
+            }
+            let pair = ll.LLVMBuildAtomicCmpXchg(self.b, p, self.operand(x), self.operand(y), seqCst, seqCst, 0)
+            return ll.LLVMBuildExtractValue(self.b, pair, 0, "".ptr())
+        }
+    }
+
+    // Function f as a value: a function that takes (and ignores) a closure's first parameter,
+    // then calls f.
+    function thunk(mut self, f: u32): *mut u8 {
+        let target = self.instance(f, &[])
+        let key = target as usize as u64
+        if let t = self.thunks.get(key) { return t }
+        unsafe {
+            let fty = ll.LLVMGlobalGetValueType(target)
+            let d = self.ast.functions.at(f as usize)
+            var ps: List[*mut u8] = List.new()
+            ps.push(self.ptrType())
+            var n: u32 = 0
+            for p in self.ast.params.items()[d.params.start as usize..(d.params.start + d.params.count) as usize] {
+                let t = self.ck.resolve(self.ck.localTypes.at(p.local as usize))
+                if self.hasValue(t) {
+                    ps.push(self.lt(t))
+                    n += 1
+                }
+            }
+            let rt = ll.LLVMGetReturnType(fty)
+            let tty = ll.LLVMFunctionType(rt, ps.items().ptr(), ps.len() as u32, 0)
+            var nameC = c("thunk.{self.ast.str(d.name)}")
+            let g = ll.LLVMAddFunction(self.module, nameC.items().ptr(), tty)
+            ll.LLVMSetLinkage(g, 8) // internal
+            self.thunks.set(key, g)
+            let savedFn = self.fnv
+            let savedB = ll.LLVMGetInsertBlock(self.b)
+            let savedDebug = self.debugPause()
+            self.fnv = g
+            ll.LLVMPositionBuilderAtEnd(self.b, self.newBlock())
+            var vals: List[*mut u8] = List.new()
+            for i in 0..n { vals.push(ll.LLVMGetParam(g, i + 1)) }
+            let call = ll.LLVMBuildCall2(self.b, fty, target, vals.items().ptr(), n, "".ptr())
+            ll.LLVMSetInstructionCallConv(call, ll.LLVMGetFunctionCallConv(target))
+            if ll.LLVMGetTypeKind(rt) == 0 { ll.LLVMBuildRetVoid(self.b) } else { ll.LLVMBuildRet(self.b, call) }
+            self.fnv = savedFn
+            if savedB != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.b, savedB) }
+            self.debugResume(savedDebug)
+            return g
+        }
+    }
+
+    // Like thunk, for a function value of type `fnType` whose result wraps f's: Ok(result)
+    // (tag 0) or Some(result) (tag 1).
+    function wrappingThunk(mut self, f: u32, fnType: u32, tag: u32): *mut u8 {
+        let target = self.instance(f, &[])
+        let key = (target as usize as u64) ^ (0x8000000000000000 >> tag as u64)
+        if let t = self.thunks.get(key) { return t }
+        unsafe {
+            let fty = ll.LLVMGlobalGetValueType(target)
+            let d = self.ast.functions.at(f as usize)
+            var ps: List[*mut u8] = List.new()
+            ps.push(self.ptrType())
+            var n: u32 = 0
+            for p in self.ast.params.items()[d.params.start as usize..(d.params.start + d.params.count) as usize] {
+                let t = self.ck.resolve(self.ck.localTypes.at(p.local as usize))
+                if self.hasValue(t) {
+                    ps.push(self.lt(t))
+                    n += 1
+                }
+            }
+            let wrapped = self.ck.resolve(self.pointee(fnType))
+            let tty = ll.LLVMFunctionType(self.lt(wrapped), ps.items().ptr(), ps.len() as u32, 0)
+            var nameC = c("thunk.wrap.{self.ast.str(d.name)}")
+            let g = ll.LLVMAddFunction(self.module, nameC.items().ptr(), tty)
+            ll.LLVMSetLinkage(g, 8) // internal
+            self.thunks.set(key, g)
+            let savedFn = self.fnv
+            let savedB = ll.LLVMGetInsertBlock(self.b)
+            let savedDebug = self.debugPause()
+            let savedA = ll.LLVMGetInsertBlock(self.ab)
+            self.fnv = g
+            let entry = self.newBlock() // its temporaries, then on to the body
+            let body = self.newBlock()
+            ll.LLVMPositionBuilderAtEnd(self.ab, entry)
+            ll.LLVMPositionBuilderAtEnd(self.b, body)
+            var vals: List[*mut u8] = List.new()
+            for i in 0..n { vals.push(ll.LLVMGetParam(g, i + 1)) }
+            let call = ll.LLVMBuildCall2(self.b, fty, target, vals.items().ptr(), n, "".ptr())
+            ll.LLVMSetInstructionCallConv(call, ll.LLVMGetFunctionCallConv(target))
+            let data = if ll.LLVMGetTypeKind(ll.LLVMGetReturnType(fty)) == 0 { 0 as *mut u8 } else { call }
+            ll.LLVMBuildRet(self.b, self.makeTagged(wrapped, if tag == 1 { 1 } else { 0 }, data))
+            ll.LLVMBuildBr(self.ab, body)
+            self.fnv = savedFn
+            if savedB != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.b, savedB) }
+            if savedA != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.ab, savedA) }
+            self.debugResume(savedDebug)
+            return g
+        }
+    }
+
+    function makeFat(mut self, p: *mut u8, len: *mut u8): *mut u8 {
+        unsafe {
+            var v = ll.LLVMGetPoison(self.fatType())
+            v = ll.LLVMBuildInsertValue(self.b, v, p, 0, "".ptr())
+            return ll.LLVMBuildInsertValue(self.b, v, len, 1, "".ptr())
+        }
+    }
+
+    // A T? or T!E value with the given tag and data (null: no data). The data space is zeroed
+    // first: it is copied as whole integers, and an integer with uninitialized bytes in it
+    // would be poison in LLVM.
+    function makeTagged(mut self, t: u32, tag: u32, data: *mut u8): *mut u8 {
+        unsafe {
+            let st = self.lt(t)
+            let zero = ll.LLVMConstNull(st)
+            let tagV = ll.LLVMConstInt(ll.LLVMInt8TypeInContext(self.ctx), tag as u64, 0)
+            if data == 0 as *mut u8 { return ll.LLVMBuildInsertValue(self.b, zero, tagV, 0, "".ptr()) }
+            let slot = self.spill(zero)
+            ll.LLVMBuildStore(self.b, tagV, ll.LLVMBuildStructGEP2(self.b, st, slot, 0, "".ptr()))
+            ll.LLVMBuildStore(self.b, data, ll.LLVMBuildStructGEP2(self.b, st, slot, 1, "".ptr()))
+            return ll.LLVMBuildLoad2(self.b, st, slot, "".ptr())
+        }
+    }
+
+    // Enum.Variant(args...) (args empty for variants without data).
+    function variant(mut self, t: u32, v: u32, args: Range): *mut u8 {
+        var vals: List[*mut u8] = List.new()
+        for k in 0..args.count { vals.push(self.operand(self.idAt(args, k))) }
+        unsafe {
+            let et = self.lt(t)
+            let tag = ll.LLVMConstInt(self.tagType(t), v as u64, 0)
+            let zero = ll.LLVMConstNull(et)
+            if vals.len() == 0 {
+                return ll.LLVMBuildInsertValue(self.b, zero, tag, 0, "".ptr())
+            }
+            let slot = self.spill(zero)
+            ll.LLVMBuildStore(self.b, tag, ll.LLVMBuildStructGEP2(self.b, et, slot, 0, "".ptr()))
+            let data = ll.LLVMBuildStructGEP2(self.b, et, slot, 1, "".ptr())
+            let vt = self.variantType(t, v)
+            for i, x in vals {
+                if x != 0 as *mut u8 { ll.LLVMBuildStore(self.b, x, ll.LLVMBuildStructGEP2(self.b, vt, data, i as u32, "".ptr())) }
+            }
+            return ll.LLVMBuildLoad2(self.b, et, slot, "".ptr())
+        }
+    }
+
+    // [v; N]: a constant array if v is a constant, else stored into each element.
+    function repeat(mut self, t: u32, a: u32): *mut u8 {
+        let v = self.operand(a)
+        let n = self.ck.types.get(t).length
+        unsafe {
+            let ty = self.lt(t)
+            if ll.LLVMIsConstant(v) != 0 {
+                if ll.LLVMIsNull(v) != 0 { return ll.LLVMConstNull(ty) }
+                var xs: List[*mut u8] = List.new()
+                for i in 0..n { xs.push(v) }
+                let out = ll.LLVMConstArray2(ll.LLVMTypeOf(v), xs.items().ptr(), n)
+                return out
+            }
+            let slot = self.spill(ll.LLVMGetPoison(ty))
+            let iSlot = self.spill(ll.LLVMConstInt(self.usizeType(), 0, 0))
+            let condB = self.newBlock()
+            let bodyB = self.newBlock()
+            let endB = self.newBlock()
+            ll.LLVMBuildBr(self.b, condB)
+            ll.LLVMPositionBuilderAtEnd(self.b, condB)
+            let i = ll.LLVMBuildLoad2(self.b, self.usizeType(), iSlot, "".ptr())
+            ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 36, i, ll.LLVMConstInt(self.usizeType(), n, 0), "".ptr()), bodyB, endB)
+            ll.LLVMPositionBuilderAtEnd(self.b, bodyB)
+            var idx: [2]*mut u8 = [ll.LLVMConstInt(self.usizeType(), 0, 0), i]
+            ll.LLVMBuildStore(self.b, v, ll.LLVMBuildGEP2(self.b, ty, slot, idx.ptr(), 2, "".ptr()))
+            ll.LLVMBuildStore(self.b, ll.LLVMBuildAdd(self.b, i, ll.LLVMConstInt(self.usizeType(), 1, 0), "".ptr()), iSlot)
+            ll.LLVMBuildBr(self.b, condB)
+            ll.LLVMPositionBuilderAtEnd(self.b, endB)
+            return ll.LLVMBuildLoad2(self.b, ty, slot, "".ptr())
+        }
+    }
+
+    // Writes `v` into each element of the array of type t at `addr`: one memset for bytes.
+    function fillRepeat(mut self, addr: *mut u8, t: u32, v: *mut u8) {
+        let n = self.ck.types.get(t).length
+        unsafe {
+            let count = ll.LLVMConstInt(self.usizeType(), n, 0)
+            if ll.LLVMTypeOf(v) == ll.LLVMInt8TypeInContext(self.ctx) {
+                ll.LLVMBuildMemSet(self.b, addr, v, count, 1)
+                return
+            }
+            let ty = self.lt(t)
+            let iSlot = self.spill(ll.LLVMConstInt(self.usizeType(), 0, 0))
+            let condB = self.newBlock()
+            let bodyB = self.newBlock()
+            let endB = self.newBlock()
+            ll.LLVMBuildBr(self.b, condB)
+            ll.LLVMPositionBuilderAtEnd(self.b, condB)
+            let i = ll.LLVMBuildLoad2(self.b, self.usizeType(), iSlot, "".ptr())
+            ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 36, i, count, "".ptr()), bodyB, endB)
+            ll.LLVMPositionBuilderAtEnd(self.b, bodyB)
+            var idx: [2]*mut u8 = [ll.LLVMConstInt(self.usizeType(), 0, 0), i]
+            ll.LLVMBuildStore(self.b, v, ll.LLVMBuildGEP2(self.b, ty, addr, idx.ptr(), 2, "".ptr()))
+            ll.LLVMBuildStore(self.b, ll.LLVMBuildAdd(self.b, i, ll.LLVMConstInt(self.usizeType(), 1, 0), "".ptr()), iSlot)
+            ll.LLVMBuildBr(self.b, condB)
+            ll.LLVMPositionBuilderAtEnd(self.b, endB)
+        }
+    }
+
+    // The `&str` of a `string` value: { data, count } of its List[u8].
+    function stringText(mut self, s: *mut u8): *mut u8 {
+        unsafe {
+            let list = ll.LLVMBuildExtractValue(self.b, s, 0, "".ptr())
+            var parts: [2]*mut u8 = [ll.LLVMBuildExtractValue(self.b, list, 0, "".ptr()), ll.LLVMBuildExtractValue(self.b, list, 1, "".ptr())]
+            var fat = ll.LLVMConstNull(self.fatType())
+            fat = ll.LLVMBuildInsertValue(self.b, fat, parts[0], 0, "".ptr())
+            return ll.LLVMBuildInsertValue(self.b, fat, parts[1], 1, "".ptr())
+        }
+    }
+
+    function isComparison(self, op: BinaryOp): bool {
+        return op == BinaryOp.Eq || op == BinaryOp.Ne || op == BinaryOp.Lt || op == BinaryOp.Le || op == BinaryOp.Gt || op == BinaryOp.Ge
+    }
+
+    function binary(mut self, op: BinaryOp, a: u32, b: u32): *mut u8 {
+        var t = self.opType(a)
+        var l = self.operand(a)
+        var r = self.operand(b)
+        unsafe {
+            let rt = self.opType(b)
+            if self.isComparison(op) && (self.ck.isString(t) || self.ck.isString(rt)) {
+                // `string` (a List[u8]: data, count, capacity): compared as its text
+                if self.ck.isString(t) { l = self.stringText(l) }
+                if self.ck.isString(rt) { r = self.stringText(r) }
+                let f = self.instance(self.compareText, &[])
+                var args: [2]*mut u8 = [l, r]
+                l = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(f), f, args.ptr(), 2, "".ptr())
+                r = ll.LLVMConstInt(ll.LLVMInt32TypeInContext(self.ctx), 0, 0)
+                t = I32
+            } else if self.isComparison(op) && self.kind(t) == Kind.Ref && self.kind(self.ck.resolve(self.pointee(t))) == Kind.Str {
+                // text: compare(l, r) <op> 0
+                let f = self.instance(self.compareText, &[])
+                var args: [2]*mut u8 = [l, r]
+                l = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(f), f, args.ptr(), 2, "".ptr())
+                r = ll.LLVMConstInt(ll.LLVMInt32TypeInContext(self.ctx), 0, 0)
+                t = I32
+            }
+            let k = self.kind(t)
+            if (op == BinaryOp.Eq || op == BinaryOp.Ne) && !self.ck.isString(t) &&
+               (k == Kind.Struct || k == Kind.Array || (k == Kind.Enum && self.ck.hasData(self.ck.types.get(t).decl))) {
+                // part by part, by the compiler's preludeEquals[T]
+                let f = self.instance(self.ck.preludeFunction("preludeEquals"), &[t])
+                var args: [2]*mut u8 = [self.spill(l), self.spill(r)]
+                let same = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(f), f, args.ptr(), 2, "".ptr())
+                return if op == BinaryOp.Eq { same } else { ll.LLVMBuildNot(self.b, same, "".ptr()) }
+            }
+            if self.kind(t) == Kind.Enum || self.kind(t) == Kind.Optional {
+                // Enums without data, or `x == null`: compare the tags.
+                l = ll.LLVMBuildExtractValue(self.b, l, 0, "".ptr())
+                r = ll.LLVMBuildExtractValue(self.b, r, 0, "".ptr())
+            }
+            if self.isComparison(op) && self.kind(t) == Kind.Float {
+                let pred: u32 = match op {
+                    .Eq => 1,
+                    .Ne => 14, // NaN != NaN is true
+                    .Lt => 4,
+                    .Le => 5,
+                    .Gt => 2,
+                    _ => 3,
+                }
+                return ll.LLVMBuildFCmp(self.b, pred, l, r, "".ptr())
+            }
+            if self.isComparison(op) {
+                let s = self.kind(t) == Kind.Int && self.ck.types.get(t).isSigned
+                let pred: u32 = match op {
+                    .Eq => 32,
+                    .Ne => 33,
+                    .Lt => if s { 40 } else { 36 },
+                    .Le => if s { 41 } else { 37 },
+                    .Gt => if s { 38 } else { 34 },
+                    _ => if s { 39 } else { 35 },
+                }
+                return ll.LLVMBuildICmp(self.b, pred, l, r, "".ptr())
+            }
+        }
+        return self.arith(op, l, r, t)
+    }
+
+    // Integer, float and bitwise operators.
+    function arith(mut self, op: BinaryOp, l: *mut u8, r: *mut u8, t: u32): *mut u8 {
+        unsafe {
+            if self.kind(t) == Kind.Float {
+                return match op {
+                    .Add => ll.LLVMBuildFAdd(self.b, l, r, "".ptr()),
+                    .Sub => ll.LLVMBuildFSub(self.b, l, r, "".ptr()),
+                    .Mul => ll.LLVMBuildFMul(self.b, l, r, "".ptr()),
+                    .Div => ll.LLVMBuildFDiv(self.b, l, r, "".ptr()),
+                    _ => ll.LLVMBuildFRem(self.b, l, r, "".ptr()),
+                }
+            }
+            let s = self.ck.types.get(t).isSigned
+            let bits = self.ck.types.get(t).bits
+            let ty = ll.LLVMTypeOf(l)
+            match op {
+                .Add | .Sub | .Mul => { // checked in every build (wrappingAdd etc. do not check)
+                    let name = match op {
+                        .Add => if s { "llvm.sadd.with.overflow" } else { "llvm.uadd.with.overflow" },
+                        .Sub => if s { "llvm.ssub.with.overflow" } else { "llvm.usub.with.overflow" },
+                        _ => if s { "llvm.smul.with.overflow" } else { "llvm.umul.with.overflow" },
+                    }
+                    var types: [1]*mut u8 = [ty]
+                    let f = self.intrinsic(name, &types)
+                    var args: [2]*mut u8 = [l, r]
+                    let pair = ll.LLVMBuildCall2(self.b, f.ty, f.fn, args.ptr(), 2, "".ptr())
+                    self.checkOrTrap(ll.LLVMBuildExtractValue(self.b, pair, 1, "".ptr()), "integer overflow", self.stmtAt)
+                    return ll.LLVMBuildExtractValue(self.b, pair, 0, "".ptr())
+                }
+                .Div | .Rem => {
+                    // Division by zero (and MIN / -1) is undefined in LLVM: always check.
+                    var fail = ll.LLVMBuildICmp(self.b, 32, r, ll.LLVMConstInt(ty, 0, 0), "".ptr())
+                    if s {
+                        let min = self.signedMin(ty, bits)
+                        let minus1 = ll.LLVMConstInt(ty, 0xFFFFFFFFFFFFFFFF, 1)
+                        let both = ll.LLVMBuildAnd(self.b, ll.LLVMBuildICmp(self.b, 32, l, min, "".ptr()),
+                                                   ll.LLVMBuildICmp(self.b, 32, r, minus1, "".ptr()), "".ptr())
+                        fail = ll.LLVMBuildOr(self.b, fail, both, "".ptr())
+                    }
+                    self.checkOrTrap(fail, if s { "division by zero or overflow" } else { "division by zero" }, self.stmtAt)
+                    if op == BinaryOp.Div {
+                        return if s { ll.LLVMBuildSDiv(self.b, l, r, "".ptr()) } else { ll.LLVMBuildUDiv(self.b, l, r, "".ptr()) }
+                    }
+                    return if s { ll.LLVMBuildSRem(self.b, l, r, "".ptr()) } else { ll.LLVMBuildURem(self.b, l, r, "".ptr()) }
+                }
+                .BitAnd => return ll.LLVMBuildAnd(self.b, l, r, "".ptr()),
+                .BitOr => return ll.LLVMBuildOr(self.b, l, r, "".ptr()),
+                .BitXor => return ll.LLVMBuildXor(self.b, l, r, "".ptr()),
+                .Shl | .Shr => {
+                    // Shifting by >= the bit width is a bug: it stops the program. (Every integer
+                    // type can hold 128; a negative amount compares as huge.)
+                    self.checkOrTrap(ll.LLVMBuildICmp(self.b, 35, r, ll.LLVMConstInt(ll.LLVMTypeOf(r), bits as u64, 0), "".ptr()), "shift too large", self.stmtAt)
+                    if self.target.isAvr() && bits == 64 && ll.LLVMIsConstant(r) == 0 {
+                        // LLVM's AVR code cannot shift 64 bits by a variable amount: the
+                        // library's __ashldi3 / __lshrdi3 / __ashrdi3 (core/mcu.bnl) do
+                        let name = if op == BinaryOp.Shl { "__ashldi3" } else if s { "__ashrdi3" } else { "__lshrdi3" }
+                        return self.avrShift(name, l, r)
+                    }
+                    let amount = ll.LLVMBuildIntCast2(self.b, r, ty, 0, "".ptr())
+                    if op == BinaryOp.Shl { return ll.LLVMBuildShl(self.b, l, amount, "".ptr()) }
+                    return if s { ll.LLVMBuildAShr(self.b, l, amount, "".ptr()) } else { ll.LLVMBuildLShr(self.b, l, amount, "".ptr()) }
+                }
+                _ => return l,
+            }
+        }
+    }
+
+    function signedMin(mut self, ty: *mut u8, bits: u32): *mut u8 {
+        unsafe {
+            if bits <= 64 { return ll.LLVMConstInt(ty, (1 as u64) << ((bits - 1) as u64), 0) }
+            var words: [2]u64 = [0, 0x8000000000000000]
+            return ll.LLVMConstIntOfArbitraryPrecision(ty, 2, words.ptr())
+        }
+    }
+
+    function cast(mut self, a: u32, t: u32): *mut u8 {
+        let s = self.opType(a)
+        let v = self.operand(a)
+        if s == t { return v }
+        unsafe {
+            let ty = self.lt(t)
+            if self.kind(s) == Kind.Enum { return ll.LLVMBuildIntCast2(self.b, ll.LLVMBuildExtractValue(self.b, v, 0, "".ptr()), ty, 0, "".ptr()) }
+            let sf = self.kind(s) == Kind.Float
+            let tf = self.kind(t) == Kind.Float
+            if sf && tf { return ll.LLVMBuildFPCast(self.b, v, ty, "".ptr()) }
+            if sf { // rounds toward zero and saturates; NaN becomes 0
+                var types: [2]*mut u8 = [ty, ll.LLVMTypeOf(v)]
+                let f = self.intrinsic(if self.ck.types.get(t).isSigned { "llvm.fptosi.sat" } else { "llvm.fptoui.sat" }, &types)
+                var args: [1]*mut u8 = [v]
+                return ll.LLVMBuildCall2(self.b, f.ty, f.fn, args.ptr(), 1, "".ptr())
+            }
+            let srcSigned = self.kind(s) == Kind.Int && self.ck.types.get(s).isSigned
+            if tf { return if srcSigned { ll.LLVMBuildSIToFP(self.b, v, ty, "".ptr()) } else { ll.LLVMBuildUIToFP(self.b, v, ty, "".ptr()) } }
+            let sp = self.kind(s) == Kind.Ptr || self.kind(s) == Kind.Ref || self.kind(s) == Kind.CFn
+            let tp = self.kind(t) == Kind.Ptr || self.kind(t) == Kind.CFn
+            if sp && tp { return v } // all pointers are `ptr` in LLVM
+            if sp { return ll.LLVMBuildPtrToInt(self.b, v, ty, "".ptr()) }
+            if tp { return ll.LLVMBuildIntToPtr(self.b, ll.LLVMBuildIntCast2(self.b, v, self.usizeType(), if srcSigned { 1 } else { 0 }, "".ptr()), ty, "".ptr()) }
+            // int, bool, char
+            return ll.LLVMBuildIntCast2(self.b, v, ty, if srcSigned { 1 } else { 0 }, "".ptr())
+        }
+    }
+}

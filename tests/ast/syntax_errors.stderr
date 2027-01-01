@@ -1,0 +1,159 @@
+error: expected a variable name, found `=`
+ --> tests/ast/syntax_errors.bnl:5:9
+  |
+5 |     let = 5
+  |         ^
+
+error: expected `=` and a starting value, found a number
+ --> tests/ast/syntax_errors.bnl:6:11
+  |
+6 |     let x 5
+  |           ^
+
+error: expected `{` or `if` after `else`, found a number
+ --> tests/ast/syntax_errors.bnl:7:19
+  |
+7 |     if x { } else 5
+  |                   ^
+
+error: comparison operators cannot be chained
+ --> tests/ast/syntax_errors.bnl:8:19
+  |
+8 |     let y = a < b < c
+  |                   ^
+  = help: split it: `a < b && b < c`
+
+error: `or { ... }` ends the expression, so `+` cannot follow it
+  --> tests/ast/syntax_errors.bnl:10:24
+   |
+10 |     let w = v or { 0 } + 1
+   |                        ^
+   = help: wrap it in parentheses: `(value or { ... }) + ...`
+
+error: expected `in` after the loop variable, found name `on`
+  --> tests/ast/syntax_errors.bnl:11:11
+   |
+11 |     for x on items { }
+   |           ^^
+
+error: expected `=>` after the pattern, found a number
+  --> tests/ast/syntax_errors.bnl:12:17
+   |
+12 |     match x { 1 2 }
+   |                 ^
+
+error: expected `}` after the value in the string, found name `b`
+  --> tests/ast/syntax_errors.bnl:13:17
+   |
+13 |     let s = "{a b}"
+   |                 ^
+
+error: `async` goes before `function`: `async function load() { ... }`
+  --> tests/ast/syntax_errors.bnl:14:5
+   |
+14 |     async
+   |     ^^^^^
+
+error: expected `:` and a type after the field name, found a line break
+  --> tests/ast/syntax_errors.bnl:18:10
+   |
+18 |     field
+   |          ^
+
+error: enum variants cannot be marked `public`
+  --> tests/ast/syntax_errors.bnl:22:10
+   |
+22 | enum E { public A, B(, f64), C }
+   |          ^^^^^^
+   = note: a variant is visible wherever its enum is
+
+error: expected a type, found `,`
+  --> tests/ast/syntax_errors.bnl:22:22
+   |
+22 | enum E { public A, B(, f64), C }
+   |                      ^
+
+error: expected `"C"` or `"js"` after `extern`, found a string
+  --> tests/ast/syntax_errors.bnl:24:8
+   |
+24 | extern "D" function f()
+   |        ^^^
+
+error: expected a type, found `for`
+  --> tests/ast/syntax_errors.bnl:25:11
+   |
+25 | implement for X { }
+   |           ^^^
+
+error: expected a string, like `@os("windows")`, found a number
+  --> tests/ast/syntax_errors.bnl:26:5
+   |
+26 | @os(1) function g() { }
+   |     ^
+
+error: expected `)`, found a number
+  --> tests/ast/syntax_errors.bnl:26:5
+   |
+26 | @os(1) function g() { }
+   |     ^
+
+error: expected `function`, `struct`, `enum`, `interface`, `implement`, `type`, `const`, `static` or `extern`, found a number
+  --> tests/ast/syntax_errors.bnl:26:5
+   |
+26 | @os(1) function g() { }
+   |     ^
+
+error: expected a constant name, found `=`
+  --> tests/ast/syntax_errors.bnl:27:7
+   |
+27 | const = 1
+   |       ^
+
+error: `implement` blocks cannot be `public`
+  --> tests/ast/syntax_errors.bnl:28:1
+   |
+28 | public implement Area for X { }
+   | ^^^^^^
+
+error: generic interfaces are not supported yet
+  --> tests/ast/syntax_errors.bnl:29:12
+   |
+29 | interface I[T] { let x = 1 }
+   |            ^
+
+error: expected `function` (an interface lists functions), found `let`
+  --> tests/ast/syntax_errors.bnl:29:18
+   |
+29 | interface I[T] { let x = 1 }
+   |                  ^^^
+
+error: expected `const` or `mut` after `*` (a pointer type is `*const T` or `*mut T`), found name `u8`
+  --> tests/ast/syntax_errors.bnl:30:16
+   |
+30 | function h(a: *u8, 1) { }
+   |                ^^
+
+error: expected a parameter name, found a number
+  --> tests/ast/syntax_errors.bnl:30:20
+   |
+30 | function h(a: *u8, 1) { }
+   |                    ^
+
+error: expected `)`, found a number
+  --> tests/ast/syntax_errors.bnl:30:20
+   |
+30 | function h(a: *u8, 1) { }
+   |                    ^
+
+error: expected `{` to start the function body, found a number
+  --> tests/ast/syntax_errors.bnl:30:20
+   |
+30 | function h(a: *u8, 1) { }
+   |                    ^
+
+error: expected `)` or `,` in the argument list, found name `bar`
+  --> tests/ast/syntax_errors.bnl:34:5
+   |
+34 |     bar()
+   |     ^^^
+

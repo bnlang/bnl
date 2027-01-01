@@ -1,0 +1,7 @@
+error: module `text` has no `len`
+ --> -e:2:20
+  |
+2 | let n: bool = text.len("abc")
+  |                    ^^^
+
+bnl0: 1 error

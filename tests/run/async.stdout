@@ -1,0 +1,26 @@
+sum 5
+a step 0
+b step 0
+a step 1
+b step 1
+a step 2
+run 32
+drop never polled
+slow 2 done
+drop slow 2
+slow 3 done
+drop slow 3
+slow 1 done
+drop slow 1
+all: 1 2 3
+drop slow 4
+timed out
+slow 5 done
+drop slow 5
+in time: 5
+caught: not a number: bad
+useParse 42
+counter 6 6
+generic
+len 5
+main2 7

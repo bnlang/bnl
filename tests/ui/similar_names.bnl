@@ -1,0 +1,19 @@
+// A mistyped name gets "did you mean" with the closest one: a variable, a module's item,
+// a method.
+import std.fs
+
+struct User {
+    name: string
+    function greet(self) {}
+}
+
+function main() {
+    let count = 3
+    println("{cout}")
+    let t = fs.readFil("x")
+    let u = User { name: string.from("a") }
+    u.gret()
+    let s = string.from("a")
+    println("{s.lenght()}")
+    println("{nothingLikeIt}")
+}

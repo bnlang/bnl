@@ -1,0 +1,21 @@
+// exit: 0
+// A first program on a Cortex-M4: printing (through semihosting), a list on the heap, and
+// 64-bit division (done by the start code's __aeabi_uldivmod / __aeabi_ldivmod).
+import alloc.list { List }
+
+function main() {
+    println("Hello from a Cortex-M4!")
+    var squares: List[i32] = List.new()
+    for i in 1..6 { squares.push(i * i) }
+    var total = 0
+    for s in squares { total += s }
+    println("{squares.len()} squares, total {total}")
+    let big: u64 = 12345678901234
+    println("{big} / 1000 = {big / 1000}, remainder {big % 1000}")
+    let negative: i64 = -9876543210
+    println("{negative} / 7 = {negative / 7}, remainder {negative % 7}")
+    let top: u64 = 18446744073709551615
+    println("{top} / 3 = {top / 3}")
+    printInt(-9223372036854775807 - 1)
+    println("")
+}

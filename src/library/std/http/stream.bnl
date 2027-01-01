@@ -1,0 +1,259 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Streamed bodies: a request read as it arrives, a response written as it is made, and a
+// response read in parts. A part of std.http (std/http.bnl names what it shares):
+// `import std.http` to use it.
+
+import alloc.list { List }
+import core.io { Reader, Writer, BufferedReader, writeAll }
+import core.io
+import core.bytes
+import core.text
+import std.fs { File }
+import std.http.headers { Headers }
+import std.http.message { BodyState, Request, bodyText, chunkSize, readBodyPart, tooBig }
+import std.http.server { AsyncConnection, Connection }
+
+// The connection a request's body is read from, while the handler has it.
+struct Incoming {
+    input: BufferedReader[Connection]
+    state: BodyState
+}
+
+// The body as it comes (from the connection for a streamed request, else from `body`).
+implement Reader for Request {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if self.incoming.len() > 0 {
+            let inc = &mut self.incoming.itemsMut()[0]
+            return readBodyPart(&mut inc.input, &mut inc.state, buffer)?
+        }
+        var n = self.body.len() - self.taken
+        if n > buffer.len() { n = buffer.len() }
+        for i in 0..n { buffer[i] = self.body.at(self.taken + i) }
+        self.taken += n
+        return n
+    }
+}
+
+// What a Response.stream function writes to: each write goes to the client at once.
+public struct BodyWriter {
+    conn: &mut Connection
+    chunked: bool
+}
+
+implement Writer for BodyWriter {
+    function write(mut self, data: &[]u8): usize! {
+        if data.len() == 0 { return 0 }
+        if self.chunked {
+            var head = string.new()
+            pushHex(&mut head, data.len() as u64)
+            head.push("\r\n")
+            writeAll(self.conn, head.bytes())?
+            writeAll(self.conn, data)?
+            writeAll(self.conn, "\r\n".bytes())?
+        } else {
+            writeAll(self.conn, data)?
+        }
+        return data.len()
+    }
+
+    function flush(mut self): ! { self.conn.flush()? }
+}
+
+function pushHex(out: &mut string, n: u64) {
+    let digits = "0123456789abcdef".bytes()
+    var shift: u64 = 60
+    var started = false
+    for {
+        let d = (n >> shift) & 15
+        if d != 0 || started || shift == 0 {
+            out.pushByte(digits[d as usize])
+            started = true
+        }
+        if shift == 0 { return }
+        shift -= 4
+    }
+}
+
+// What a Response.events function sends events with.
+public struct EventWriter {
+    out: &mut BodyWriter
+
+    // An event: `event` names it (empty: the page's onmessage gets it), `data` is its text
+    // (a line each, for text with line breaks).
+    public function send(mut self, event: &str, data: &str): ! {
+        var t = string.new()
+        if event.len() > 0 { t.push("event: {event}\n") }
+        for line in text.split(data, "\n").iter() {
+            t.push("data: ")
+            t.push(*line)
+            t.push("\n")
+        }
+        t.push("\n")
+        writeAll(self.out, t.bytes())?
+    }
+
+    // A comment line: nothing for the page, but it keeps the connection from timing out.
+    public function ping(mut self): ! { writeAll(self.out, ": ping\n\n".bytes())? }
+}
+
+// A response whose body is read as it comes (Client.open): any size, without holding it in
+// memory. It is a Reader; or `saveTo` a file, or `readAll` it after all.
+//
+//     var res = http.open("https://example.com/big.iso")?
+//     if !res.isSuccess() { return error("{res.status}") }
+//     let size = res.saveTo("big.iso")?
+public struct StreamedResponse {
+    public status: u16
+    public reason: string
+    public headers: Headers
+    input: BufferedReader[Connection]
+    state: BodyState
+
+    public function isSuccess(self): bool { return self.status >= 200 && self.status <= 299 }
+
+    // The body's length if the server said it (Content-Length), else null.
+    public function length(self): u64? {
+        if self.state.kind == 1 { return self.state.left }
+        return null
+    }
+
+    // The rest of the body in memory (InvalidData if it is more than `limit` bytes).
+    public function readAll(mut self, limit: usize): List[u8]! {
+        var out: List[u8] = List.new()
+        var buffer: [16384]u8 = [0; 16384]
+        for {
+            let n = self.read(&mut buffer)?
+            if n == 0 { return out }
+            if out.len() + n > limit { return error(tooBig()) }
+            out.pushAll(&buffer[0..n])
+        }
+    }
+
+    // The rest of the body as text (UTF-8, at most `limit` bytes).
+    public function text(mut self, limit: usize): string! { return bodyText((self.readAll(limit)?).items())? }
+
+    // Writes the rest of the body to the file at `path` (made, or emptied); how many bytes.
+    public function saveTo(mut self, path: &str): u64! {
+        var file = File.create(path)?
+        return io.copy(self, &mut file)?
+    }
+}
+
+implement Reader for StreamedResponse {
+    function read(mut self, buffer: &mut []u8): usize! { return readBodyPart(&mut self.input, &mut self.state, buffer)? }
+}
+
+// The same for async functions (Client.openAsync): reading waits without holding up the
+// thread.
+public struct AsyncStreamedResponse {
+    public status: u16
+    public reason: string
+    public headers: Headers
+    conn: AsyncConnection
+    buffer: List[u8]   // read from the connection: unused bytes from `at` on
+    at: usize
+    state: BodyState
+
+    public function isSuccess(self): bool { return self.status >= 200 && self.status <= 299 }
+
+    public function length(self): u64? {
+        if self.state.kind == 1 { return self.state.left }
+        return null
+    }
+
+    // The next bytes of the body (at least one, waiting for them); 0 at its end.
+    public async function read(mut self, out: &mut []u8): usize! {
+        if self.state.done || out.len() == 0 { return 0 }
+        if self.state.kind == 3 {
+            let n = await self.raw(out)?
+            if n == 0 { self.state.done = true }
+            return n
+        }
+        if self.state.kind == 2 && self.state.left == 0 {
+            var line = await self.line(4096)?
+            let size = chunkSize(line.items())?
+            if size == 0 {
+                for {
+                    let t = await self.line(8192)?
+                    if t.len() <= 2 { break }
+                }
+                self.state.done = true
+                return 0
+            }
+            self.state.left = size
+        }
+        let want = if (out.len() as u64) < self.state.left { out.len() } else { self.state.left as usize }
+        let n = await self.raw(&mut out[0..want])?
+        if n == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the connection ended in the middle of the body")) }
+        self.state.left -= n as u64
+        if self.state.left == 0 {
+            if self.state.kind == 1 { self.state.done = true }
+            if self.state.kind == 2 {
+                let end = await self.line(2)?
+                if !(bytes.equal(end.items(), "\r\n".bytes()) || bytes.equal(end.items(), "\n".bytes())) {
+                    return error(Error.of(ErrorKind.InvalidData, "a chunk does not end with a line break"))
+                }
+            }
+        }
+        return n
+    }
+
+    public async function readAll(mut self, limit: usize): List[u8]! {
+        var out: List[u8] = List.new()
+        var buffer: [16384]u8 = [0; 16384]
+        for {
+            let n = await self.read(&mut buffer)?
+            if n == 0 { return out }
+            if out.len() + n > limit { return error(tooBig()) }
+            out.pushAll(&buffer[0..n])
+        }
+    }
+
+    public async function text(mut self, limit: usize): string! {
+        let all = await self.readAll(limit)?
+        return bodyText(all.items())?
+    }
+
+    public async function saveTo(mut self, path: &str): u64! {
+        var file = File.create(path)?
+        var buffer: [65536]u8 = [0; 65536]
+        var total: u64 = 0
+        for {
+            let n = await self.read(&mut buffer)?
+            if n == 0 { return total }
+            writeAll(&mut file, &buffer[0..n])?
+            total += n as u64
+        }
+    }
+
+    // Bytes from the connection: those read already first.
+    async function raw(mut self, out: &mut []u8): usize! {
+        if self.at < self.buffer.len() {
+            var n = self.buffer.len() - self.at
+            if n > out.len() { n = out.len() }
+            for i in 0..n { out[i] = self.buffer.items()[self.at + i] }
+            self.at += n
+            if self.at == self.buffer.len() {
+                self.buffer.clear()
+                self.at = 0
+            }
+            return n
+        }
+        return await self.conn.read(out)?
+    }
+
+    // Up to and with the next "\n" (at most `limit` bytes).
+    async function line(mut self, limit: usize): List[u8]! {
+        var out: List[u8] = List.new()
+        var one: [1]u8 = [0]
+        while out.len() < limit {
+            let n = await self.raw(&mut one)?
+            if n == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the connection ended in the middle of the body")) }
+            out.push(one[0])
+            if one[0] == '\n' as u8 { return out }
+        }
+        return error(Error.of(ErrorKind.InvalidData, "a chunk line is too long"))
+    }
+}

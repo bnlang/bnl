@@ -1,0 +1,454 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Calendar, formatting and reading dates, and durations as text. A part of std.time
+// (time.bnl and time/: one module).
+
+import std.time { DateTime, Duration, MONTHS, WEEKDAYS, pushStart }
+import std.time.zones { zone }
+
+// ---- Calendar, format, parse ------------------------------------------------------------
+
+// The pattern letters of DateTime.formatAs, ZonedTime.formatAs and parseAs:
+//
+//     YYYY 2026   YY 26     MMMM December  MMM Dec   MM 12   M 12
+//     DD 07       D 7       dddd Monday    ddd Mon   d 1 (0 Sunday)
+//     HH 09       H 9       hh 09 (12-hour)  h 9     A AM/PM  a am/pm
+//     mm 05       m 5       ss 03          s 3       SSS 250 (milliseconds; S to SSSSSSSSS)
+//     Z +06:00    ZZ +0600  z +06 or the zone's abbreviation (BST, EST)
+//     [text] as it is: "[at] HH:mm"; other letters and signs as they are.
+//
+// Bangla (formatBn): month and weekday names in Bangla, digits ০-৯, পূর্বাহ্ণ/অপরাহ্ণ.
+
+struct Fields {
+    year: i32
+    month: u32
+    day: u32
+    hour: u32
+    minute: u32
+    second: u32
+    nanos: u32
+    weekday: u32
+    offset: i32       // seconds east of UTC
+    zone: string      // abbreviation ("" for none)
+}
+
+const MONTHS_BN: [12]&str = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"]
+const WEEKDAYS_BN: [7]&str = ["রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার"]
+const DIGITS_BN: [10]&str = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"]
+
+function fieldsOf(d: &DateTime, offset: i32, zone: &str): Fields {
+    return Fields {
+        year: d.year, month: d.month, day: d.day, hour: d.hour, minute: d.minute, second: d.second, nanos: d.nanos,
+        weekday: d.weekday(), offset: offset, zone: string.from(zone),
+    }
+}
+
+// How many times the letter at `at` repeats.
+function runOf(p: &[]u8, at: usize): usize {
+    var n: usize = 1
+    while at + n < p.len() && p[at + n] == p[at] { n += 1 }
+    return n
+}
+
+function pushNumber(out: &mut string, value: i64, width: usize, bangla: bool) {
+    var digits = string.new()
+    var v = value
+    if v < 0 {
+        out.push("-")
+        v = 0 - v
+    }
+    digits.add(v)
+    for i in digits.len()..width { pushDigit(out, 0, bangla) }
+    for c in digits.bytes() { pushDigit(out, (c - '0' as u8) as u32, bangla) }
+}
+
+function pushDigit(out: &mut string, d: u32, bangla: bool) {
+    if bangla { out.push(DIGITS_BN[d as usize]) } else { out.pushByte('0' as u8 + d as u8) }
+}
+
+function pushOffset(out: &mut string, offset: i32, colon: bool, bangla: bool) {
+    var o = offset
+    out.push(if o < 0 { "-" } else { "+" })
+    if o < 0 { o = 0 - o }
+    pushNumber(out, (o / 3600) as i64, 2, bangla)
+    if colon { out.push(":") }
+    pushNumber(out, ((o / 60) % 60) as i64, 2, bangla)
+}
+
+function formatFields(f: &Fields, pattern: &str, bangla: bool): string {
+    var out = string.new()
+    let p = pattern.bytes()
+    var i: usize = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '[' as u8 {
+            var j = i + 1
+            while j < p.len() && p[j] != ']' as u8 { j += 1 }
+            out.push(&pattern[i + 1..j])
+            i = if j < p.len() { j + 1 } else { j }
+            continue
+        }
+        let n = runOf(p, i)
+        var used = n
+        if c == 'Y' as u8 {
+            if n == 2 { pushNumber(&mut out, (f.year % 100) as i64, 2, bangla) } else { pushNumber(&mut out, f.year as i64, 4, bangla) }
+        } else if c == 'M' as u8 {
+            if n >= 4 { out.push(if bangla { MONTHS_BN[(f.month - 1) as usize] } else { MONTHS[(f.month - 1) as usize] }) }
+            else if n == 3 { if bangla { out.push(MONTHS_BN[(f.month - 1) as usize]) } else { pushStart(&mut out, MONTHS[(f.month - 1) as usize], 3) } }
+            else { pushNumber(&mut out, f.month as i64, n, bangla) }
+        } else if c == 'D' as u8 {
+            pushNumber(&mut out, f.day as i64, if n >= 2 { 2 } else { 1 }, bangla)
+        } else if c == 'd' as u8 {
+            if n >= 4 { out.push(if bangla { WEEKDAYS_BN[f.weekday as usize] } else { WEEKDAYS[f.weekday as usize] }) }
+            else if n == 3 { if bangla { out.push(WEEKDAYS_BN[f.weekday as usize]) } else { pushStart(&mut out, WEEKDAYS[f.weekday as usize], 3) } }
+            else { pushNumber(&mut out, f.weekday as i64, 1, bangla) }
+        } else if c == 'H' as u8 {
+            pushNumber(&mut out, f.hour as i64, if n >= 2 { 2 } else { 1 }, bangla)
+        } else if c == 'h' as u8 {
+            let h12 = if f.hour % 12 == 0 { 12 } else { f.hour % 12 }
+            pushNumber(&mut out, h12 as i64, if n >= 2 { 2 } else { 1 }, bangla)
+        } else if c == 'm' as u8 {
+            pushNumber(&mut out, f.minute as i64, if n >= 2 { 2 } else { 1 }, bangla)
+        } else if c == 's' as u8 {
+            pushNumber(&mut out, f.second as i64, if n >= 2 { 2 } else { 1 }, bangla)
+        } else if c == 'S' as u8 {
+            let k = if n > 9 { 9 } else { n }
+            var scale: u32 = 100000000
+            for x in 0..k {
+                pushDigit(&mut out, (f.nanos / scale) % 10, bangla)
+                scale = scale / 10
+            }
+        } else if c == 'A' as u8 || c == 'a' as u8 {
+            used = 1
+            if bangla { out.push(if f.hour < 12 { "পূর্বাহ্ণ" } else { "অপরাহ্ণ" }) }
+            else if c == 'A' as u8 { out.push(if f.hour < 12 { "AM" } else { "PM" }) }
+            else { out.push(if f.hour < 12 { "am" } else { "pm" }) }
+        } else if c == 'Z' as u8 {
+            pushOffset(&mut out, f.offset, n == 1, bangla)
+        } else if c == 'z' as u8 {
+            if f.zone.len() > 0 { out.push(f.zone.text()) } else { pushOffset(&mut out, f.offset, true, bangla) }
+        } else {
+            used = 1
+            out.pushByte(c)
+        }
+        i += used
+    }
+    return out
+}
+
+// Reads `text` as `pattern` says (the letters of DateTime.formatAs). With an offset (Z or
+// ZZ) the moment is made UTC; without one the date and time are taken as they are (UTC).
+// A missing date is 1970-01-01; a missing time is midnight.
+//     let d = time.parseAs("17/12/2026 14:30", "DD/MM/YYYY HH:mm")?
+public function parseAs(text: &str, pattern: &str): DateTime! {
+    var f = Fields { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanos: 0, weekday: 0, offset: 0, zone: string.new() }
+    var pm: i32 = -1
+    var twelve = false
+    let p = pattern.bytes()
+    let t = text.bytes()
+    var i: usize = 0
+    var at: usize = 0
+    let bad = Error.of(ErrorKind.InvalidData, "not a date as \"{pattern}\": {text}")
+    while i < p.len() {
+        let c = p[i]
+        if c == '[' as u8 {
+            var j = i + 1
+            while j < p.len() && p[j] != ']' as u8 { j += 1 }
+            let literal = &p[i + 1..j]
+            if at + literal.len() > t.len() || !equalBytes(&t[at..at + literal.len()], literal) { return error(bad) }
+            at += literal.len()
+            i = if j < p.len() { j + 1 } else { j }
+            continue
+        }
+        let n = runOf(p, i)
+        var used = n
+        if c == 'Y' as u8 || c == 'D' as u8 || c == 'H' as u8 || c == 'h' as u8 || c == 'm' as u8 || c == 's' as u8 || (c == 'M' as u8 && n <= 2) {
+            // numbers: exactly n digits when n >= 2 (4 for YYYY), else 1 or 2
+            var most: usize = if c == 'Y' as u8 { if n == 2 { 2 } else { 4 } } else { 2 }
+            var least: usize = if n >= 2 { most } else { 1 }
+            if c == 'Y' as u8 && n != 2 { least = 4; most = 4 }
+            var v: i64 = 0
+            var digits: usize = 0
+            while digits < most && at < t.len() && t[at] >= '0' as u8 && t[at] <= '9' as u8 {
+                v = v * 10 + (t[at] - '0' as u8) as i64
+                at += 1
+                digits += 1
+            }
+            if digits < least { return error(bad) }
+            if c == 'Y' as u8 { f.year = if n == 2 { 2000 + v as i32 } else { v as i32 } }
+            else if c == 'M' as u8 { f.month = v as u32 }
+            else if c == 'D' as u8 { f.day = v as u32 }
+            else if c == 'H' as u8 { f.hour = v as u32 }
+            else if c == 'h' as u8 { f.hour = v as u32; twelve = true }
+            else if c == 'm' as u8 { f.minute = v as u32 }
+            else { f.second = v as u32 }
+        } else if c == 'M' as u8 || c == 'd' as u8 {
+            // a month or weekday name, whole or its first 3 letters
+            var names: &[]&str = &WEEKDAYS
+            if c == 'M' as u8 { names = &MONTHS }
+            var found = false
+            for k in 0..names.len() {
+                let whole = names[k]
+                let short = &whole[0..3]
+                let wanted = if n >= 4 { whole } else { short }
+                if at + wanted.len() <= t.len() && sameLetters(&text[at..at + wanted.len()], wanted) {
+                    at += wanted.len()
+                    if c == 'M' as u8 { f.month = (k + 1) as u32 }
+                    found = true
+                    break
+                }
+            }
+            if !found { return error(bad) }
+        } else if c == 'S' as u8 {
+            var scale: u32 = 100000000
+            var digits: usize = 0
+            while at < t.len() && t[at] >= '0' as u8 && t[at] <= '9' as u8 && digits < 9 {
+                f.nanos += (t[at] - '0' as u8) as u32 * scale
+                scale = scale / 10
+                at += 1
+                digits += 1
+            }
+            if digits == 0 { return error(bad) }
+        } else if c == 'A' as u8 || c == 'a' as u8 {
+            used = 1
+            if at + 2 > t.len() { return error(bad) }
+            let word = &text[at..at + 2]
+            if sameLetters(word, "AM") { pm = 0 } else if sameLetters(word, "PM") { pm = 1 } else { return error(bad) }
+            at += 2
+        } else if c == 'Z' as u8 || c == 'z' as u8 {
+            if at < t.len() && (t[at] == 'Z' as u8 || t[at] == 'z' as u8) {
+                at += 1
+            } else {
+                if at + 5 > t.len() || (t[at] != '+' as u8 && t[at] != '-' as u8) { return error(bad) }
+                let sign = t[at]
+                at += 1
+                var v: [4]u32 = [0; 4]
+                for k in 0..4 {
+                    if k == 2 && at < t.len() && t[at] == ':' as u8 { at += 1 }
+                    if at >= t.len() || t[at] < '0' as u8 || t[at] > '9' as u8 { return error(bad) }
+                    v[k] = (t[at] - '0' as u8) as u32
+                    at += 1
+                }
+                let seconds = ((v[0] * 10 + v[1]) * 3600 + (v[2] * 10 + v[3]) * 60) as i32
+                f.offset = if sign == '-' as u8 { 0 - seconds } else { seconds }
+            }
+        } else {
+            used = 1
+            if at >= t.len() || t[at] != c { return error(bad) }
+            at += 1
+        }
+        i += used
+    }
+    if at != t.len() { return error(bad) }
+    if twelve || pm >= 0 {
+        if f.hour < 1 || f.hour > 12 { return error(bad) }
+        if pm == 1 && f.hour != 12 { f.hour += 12 }
+        if pm == 0 && f.hour == 12 { f.hour = 0 }
+    }
+    var d = DateTime.new(f.year, f.month, f.day, f.hour, f.minute, if f.second == 60 { 59 } else { f.second }) or err { return error(bad) }
+    if f.offset != 0 { d = DateTime.fromUnix(d.toUnix() - f.offset as i64) }
+    d.nanos = f.nanos
+    return d
+}
+
+function sameLetters(a: &str, b: &str): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        var x = a.bytes()[i]
+        var y = b.bytes()[i]
+        if x >= 'a' as u8 && x <= 'z' as u8 { x -= 32 }
+        if y >= 'a' as u8 && y <= 'z' as u8 { y -= 32 }
+        if x != y { return false }
+    }
+    return true
+}
+
+// ---- Durations as text ------------------------------------------------------------------
+
+// "1h30m", "2.5s", "250ms", "1d2h" (d: 24 hours), "1h 30m"; a sign in front: "-5m". Units:
+// d h m s ms us µs ns, each with a whole or decimal number.
+public function parseDuration(text: &str): Duration! {
+    let t = text.bytes()
+    let bad = Error.of(ErrorKind.InvalidData, "not a duration: \"{text}\" (write it like 1h30m, 2.5s or 250ms)")
+    var at: usize = 0
+    var negative = false
+    if at < t.len() && (t[at] == '-' as u8 || t[at] == '+' as u8) {
+        negative = t[at] == '-' as u8
+        at += 1
+    }
+    var total: i64 = 0
+    var parts = 0
+    while at < t.len() {
+        if t[at] == ' ' as u8 { at += 1; continue }
+        var whole: i64 = 0
+        var digits = 0
+        while at < t.len() && t[at] >= '0' as u8 && t[at] <= '9' as u8 {
+            whole = whole * 10 + (t[at] - '0' as u8) as i64
+            at += 1
+            digits += 1
+        }
+        var fraction: i64 = 0
+        var scale: i64 = 1
+        if at < t.len() && t[at] == '.' as u8 {
+            at += 1
+            while at < t.len() && t[at] >= '0' as u8 && t[at] <= '9' as u8 {
+                if scale < 1000000000 {
+                    fraction = fraction * 10 + (t[at] - '0' as u8) as i64
+                    scale *= 10
+                }
+                at += 1
+                digits += 1
+            }
+        }
+        if digits == 0 { return error(bad) }
+        let start = at
+        while at < t.len() && t[at] != ' ' as u8 && t[at] != '.' as u8 && (t[at] < '0' as u8 || t[at] > '9' as u8) { at += 1 }
+        let unit = &text[start..at]
+        var nanos: i64 = 0
+        if unit == "d" { nanos = 86400000000000 }
+        else if unit == "h" { nanos = 3600000000000 }
+        else if unit == "m" { nanos = 60000000000 }
+        else if unit == "s" { nanos = 1000000000 }
+        else if unit == "ms" { nanos = 1000000 }
+        else if unit == "us" || unit == "µs" { nanos = 1000 }
+        else if unit == "ns" { nanos = 1 }
+        else { return error(bad) }
+        total += whole * nanos + fraction * nanos / scale
+        parts += 1
+    }
+    if parts == 0 { return error(bad) }
+    return Duration.nanos(if negative { 0 - total } else { total })
+}
+
+// ---- Reading dates ---------------------------------------------------------------------
+
+// An ISO 8601 / RFC 3339 date and time, made UTC: "2026-12-17T08:30:00Z",
+// "2026-12-17T14:30:00.25+06:00", "2026-12-17 08:30:00Z" (a space for T), or a date alone
+// "2026-12-17" (midnight UTC). A time without Z or an offset is taken as UTC.
+public function parseIso(text: &str): DateTime! {
+    var p = DateReader { t: text.bytes(), at: 0 }
+    let year = p.number(4)?
+    p.expect('-' as u8)?
+    let month = p.number(2)?
+    p.expect('-' as u8)?
+    let day = p.number(2)?
+    if p.done() { return checked(year, month, day, 0, 0, 0)? }
+    let sep = p.t[p.at]
+    if sep != 'T' as u8 && sep != 't' as u8 && sep != ' ' as u8 { return error(p.bad()) }
+    p.at += 1
+    let hour = p.number(2)?
+    p.expect(':' as u8)?
+    let minute = p.number(2)?
+    p.expect(':' as u8)?
+    let second = p.number(2)?
+    var nanos: u32 = 0
+    if !p.done() && (p.t[p.at] == '.' as u8 || p.t[p.at] == ',' as u8) {
+        p.at += 1
+        var scale: u32 = 100000000
+        var digits = 0
+        while !p.done() && p.t[p.at] >= '0' as u8 && p.t[p.at] <= '9' as u8 {
+            nanos += (p.t[p.at] - '0' as u8) as u32 * scale
+            scale = scale / 10
+            p.at += 1
+            digits += 1
+        }
+        if digits == 0 { return error(p.bad()) }
+    }
+    var offset: i64 = 0 // seconds east of UTC
+    if !p.done() {
+        let c = p.t[p.at]
+        p.at += 1
+        if c == '+' as u8 || c == '-' as u8 {
+            let oh = p.number(2)?
+            if !p.done() && p.t[p.at] == ':' as u8 { p.at += 1 }
+            let om = p.number(2)?
+            if oh > 23 || om > 59 { return error(p.bad()) }
+            offset = (oh * 3600 + om * 60) as i64
+            if c == '-' as u8 { offset = 0 - offset }
+        } else if c != 'Z' as u8 && c != 'z' as u8 {
+            return error(p.bad())
+        }
+    }
+    if !p.done() { return error(p.bad()) }
+    var d = checked(year, month, day, hour, minute, if second == 60 { 59 } else { second })? // a leap second as :59
+    if offset != 0 { d = DateTime.fromUnix(d.toUnix() - offset) }
+    d.nanos = nanos
+    return d
+}
+
+// A date as HTTP gives it: "Thu, 17 Dec 2026 08:30:00 GMT" (the form of RFC 9110).
+public function parseHttpDate(text: &str): DateTime! {
+    var p = DateReader { t: text.bytes(), at: 0 }
+    if p.t.len() != 29 { return error(p.bad()) }
+    var weekday: usize = 7
+    for i in 0..7 {
+        if equalBytes(&p.t[0..3], &WEEKDAYS[i].bytes()[0..3]) { weekday = i }
+    }
+    if weekday == 7 { return error(p.bad()) }
+    p.at = 3
+    p.expect(',' as u8)?
+    p.expect(' ' as u8)?
+    let day = p.number(2)?
+    p.expect(' ' as u8)?
+    var month: u32 = 0
+    for i in 0..12 {
+        if equalBytes(&p.t[p.at..p.at + 3], &MONTHS[i].bytes()[0..3]) { month = i as u32 + 1 }
+    }
+    if month == 0 { return error(p.bad()) }
+    p.at += 3
+    p.expect(' ' as u8)?
+    let year = p.number(4)?
+    p.expect(' ' as u8)?
+    let hour = p.number(2)?
+    p.expect(':' as u8)?
+    let minute = p.number(2)?
+    p.expect(':' as u8)?
+    let second = p.number(2)?
+    if !equalBytes(&p.t[p.at..], " GMT".bytes()) { return error(p.bad()) }
+    let d = checked(year, month, day, hour, minute, second)?
+    if d.weekday() as usize != weekday { return error(Error.of(ErrorKind.InvalidData, "the day of the week does not fit the date")) }
+    return d
+}
+
+// DateTime.new, failing with InvalidData (the text read was wrong, not an argument).
+function checked(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32): DateTime! {
+    return DateTime.new(year as i32, month, day, hour, minute, second) or err {
+        return error(Error.of(ErrorKind.InvalidData, "no such date and time"))
+    }
+}
+
+function equalBytes(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+struct DateReader {
+    t: &[]u8
+    at: usize
+
+    function done(self): bool { return self.at >= self.t.len() }
+
+    function bad(self): Error { return Error.of(ErrorKind.InvalidData, "not a date and time in the expected form") }
+
+    // Exactly `count` digits.
+    function number(mut self, count: usize): u32! {
+        if self.at + count > self.t.len() { return error(self.bad()) }
+        var n: u32 = 0
+        for i in 0..count {
+            let c = self.t[self.at + i]
+            if c < '0' as u8 || c > '9' as u8 { return error(self.bad()) }
+            n = n * 10 + (c - '0' as u8) as u32
+        }
+        self.at += count
+        return n
+    }
+
+    function expect(mut self, c: u8): ! {
+        if self.done() || self.t[self.at] != c { return error(self.bad()) }
+        self.at += 1
+    }
+}

@@ -1,0 +1,15 @@
+// exit: 0
+// A module in several files: x.bnl and the files in the folder x/ share their private items.
+
+import app.parts.counter
+import app.parts.user
+import app.parts.shape
+
+function main() {
+    var c = counter.Counter.new()
+    c.step()
+    println("{counter.value(&c)}")
+    println("{user.twoSteps()}")
+    let r = shape.Rect.new(2, 3)
+    println("{r.area()} {r.grown(1).area()}")
+}

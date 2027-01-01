@@ -1,0 +1,16 @@
+// exit: 0
+// List methods: sort (items that are Ord), sortBy, contains and indexOf (Eq), reverse.
+struct P { x: i32 }
+function main() {
+    var l: List[i32] = [3, 1, 2]
+    l.sort()
+    println("{l} {l.contains(&2)} {l.indexOf(&3)} {l.indexOf(&9)}")
+    l.reverse()
+    println("{l}")
+    var names: List[string] = [string.from("b"), string.from("a")]
+    names.sort()
+    println("{names} {names.contains(&string.from("a"))}")
+    var ps: List[P] = [P { x: 2 }, P { x: 1 }]
+    ps.sortBy((a, b) => a.x < b.x)
+    println("{ps.items()[0].x}")
+}

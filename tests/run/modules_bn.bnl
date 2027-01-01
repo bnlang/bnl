@@ -1,0 +1,12 @@
+// exit: 0
+// modules.bnl-এর ছোট সংস্করণ, বাংলা কীওয়ার্ডে।
+
+আমদানি app.modules.গণিত
+আমদানি app.modules.গণিত { বর্গ যেমন স্কয়ার }
+
+ফাংশন main() {
+    printInt(গণিত.বর্গ(4) as i64)
+    println("")
+    printInt(স্কয়ার(গণিত.সীমা) as i64)
+    println("")
+}

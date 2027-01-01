@@ -1,0 +1,49 @@
+// Errors for `T?`, `T!`, null, `?`, `or err`, `return error` and `if let`.
+
+enum ParseError { Empty, Bad }
+
+function maybe(): i32? {
+    return null
+}
+
+function fallible(): i32! {
+    return 1
+}
+
+function parse(): i32!ParseError {
+    return error(ParseError.Empty)
+}
+
+function plain(): i32 {
+    let a = maybe()?
+    let b = fallible()?
+    return error("no")
+}
+
+function wrongError(): i32! {
+    let n = parse()?
+    return n
+}
+
+function nulls(): i32 {
+    let a = null
+    let b: i32 = null
+    let c: i32! = null
+    let d = 5?
+    let e = 5.or(0)
+    let f = maybe() or err { 0 }
+    let g = fallible().or("text")
+    if let x = 5 {
+    }
+    let h = maybe() == maybe()
+    let i = maybe() + 1
+    return 0
+}
+
+function throwsWrong(): i32!ParseError {
+    return error("not a ParseError")
+}
+
+function main(): i32 {
+    return 0
+}

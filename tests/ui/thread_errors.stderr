@@ -1,0 +1,49 @@
+error: a closure that runs on another thread must own what it uses, but this one borrows `count`
+ --> tests/ui/thread_errors.bnl:8:26
+  |
+8 |     let a = thread.spawn(() => { count += 1 })
+  |                          ^^^^^^^^^^^^^^^^^^^^
+  = note: the other thread may run longer than this function: a borrowed variable could be gone
+  = help: write `move` before the closure: `move () => ...`
+
+error: `r` cannot go to another thread: `&string` is not Send
+  --> tests/ui/thread_errors.bnl:11:26
+   |
+11 |     let b = thread.spawn(move () => r.len())
+   |                          ^^^^^^^^^^^^^^^^^^
+   = note: references (they may outlive what they point to), `shared` (its count of owners is not safe between threads) and values holding them cannot go to another thread
+   = help: send an owned copy, or share it with `Mutex` / `Atomic` (std.sync), or pass values through a channel
+
+error: `s` cannot go to another thread: `shared[{integer}]` is not Send
+  --> tests/ui/thread_errors.bnl:13:26
+   |
+13 |     let c = thread.spawn(move () => *s.get())
+   |                          ^^^^^^^^^^^^^^^^^^^
+   = note: references (they may outlive what they point to), `shared` (its count of owners is not safe between threads) and values holding them cannot go to another thread
+   = help: send an owned copy, or share it with `Mutex` / `Atomic` (std.sync), or pass values through a channel
+
+error: `&isize` does not implement `Send`, which `T` needs in `Mutex`
+  --> tests/ui/thread_errors.bnl:14:13
+   |
+14 |     let m = Mutex.new(&count)
+   |             ^^^^^^^^^^^^^^^^^
+   = note: references (they may outlive what they point to), `shared` (its count of owners is not safe between threads) and values holding them cannot go to another thread
+   = help: send an owned copy, or share it with `Mutex` / `Atomic` (std.sync), or pass values through a channel
+
+error: `&str` does not implement `Send`, which `T` needs in `Receiver`
+  --> tests/ui/thread_errors.bnl:15:25
+   |
+15 |     let inbox: Receiver[&str] = Receiver.new()
+   |                         ^^^^
+   = note: references (they may outlive what they point to), `shared` (its count of owners is not safe between threads) and values holding them cannot go to another thread
+   = help: send an owned copy, or share it with `Mutex` / `Atomic` (std.sync), or pass values through a channel
+
+error: `g` cannot go to another thread: `MutexGuard[{integer}]` is not Send
+  --> tests/ui/thread_errors.bnl:17:26
+   |
+17 |     let d = thread.spawn(move () => { let x = g })
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: references (they may outlive what they point to), `shared` (its count of owners is not safe between threads) and values holding them cannot go to another thread
+   = help: send an owned copy, or share it with `Mutex` / `Atomic` (std.sync), or pass values through a channel
+
+bnl0: 6 errors

@@ -1,0 +1,135 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// MD5 (RFC 1321): a 16-byte digest. Broken: use it only where an old protocol requires it
+// (older database logins, checksums that are not about security).
+//
+//     import core.crypto.md5
+//     let digest = md5.hash("abc".bytes())           // [16]u8
+//     var h = md5.Md5.new()                           // in pieces
+//     h.update(part1)
+//     let d = h.finish()
+
+import core.bits { rotateLeft32 }
+
+// The digest of `data`.
+public function hash(data: &[]u8): [16]u8 {
+    var h = Md5.new()
+    h.update(data)
+    return h.finish()
+}
+
+// MD5 computed in pieces.
+public struct Md5 {
+    state: [4]u32
+    block: [64]u8   // bytes not yet hashed: block[0..used]
+    used: usize
+    total: u64      // bytes given so far
+
+    public function new(): Md5 {
+        return Md5 { state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476], block: [0; 64], used: 0, total: 0 }
+    }
+
+    // Adds `data` to what is hashed.
+    public function update(mut self, data: &[]u8) {
+        self.total += data.len() as u64
+        var i: usize = 0
+        if self.used > 0 {
+            while i < data.len() && self.used < 64 {
+                self.block[self.used] = data[i]
+                self.used += 1
+                i += 1
+            }
+            if self.used < 64 { return }
+            let b = self.block
+            compress(&mut self.state, &b, 0)
+            self.used = 0
+        }
+        while i + 64 <= data.len() {
+            compress(&mut self.state, data, i)
+            i += 64
+        }
+        while i < data.len() {
+            self.block[self.used] = data[i]
+            self.used += 1
+            i += 1
+        }
+    }
+
+    // The digest of everything given (the hasher is used up). MD5 stores numbers with the
+    // low byte first.
+    public function finish(mut self): [16]u8 {
+        let bits = self.total * 8
+        var pad: [72]u8 = [0; 72]
+        pad[0] = 0x80
+        let n = if self.used < 56 { 56 - self.used } else { 120 - self.used }
+        for k in 0..8 { pad[n + k] = (bits >> (8 * k) as u64) as u8 }
+        self.update(&pad[0..n + 8])
+        var out: [16]u8 = [0; 16]
+        for k in 0..4 {
+            let w = self.state[k]
+            out[4 * k] = w as u8
+            out[4 * k + 1] = (w >> 8) as u8
+            out[4 * k + 2] = (w >> 16) as u8
+            out[4 * k + 3] = (w >> 24) as u8
+        }
+        return out
+    }
+}
+
+const SHIFTS: [64]u32 = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]
+
+// floor(abs(sin(i + 1)) * 2^32)
+const K: [64]u32 = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
+
+function compress(state: &mut [4]u32, data: &[]u8, at: usize) {
+    var m: [16]u32 = [0; 16]
+    for t in 0..16 {
+        let p = at + 4 * t
+        m[t] = data[p] as u32 | (data[p + 1] as u32 << 8) | (data[p + 2] as u32 << 16) | (data[p + 3] as u32 << 24)
+    }
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    for i in 0..64 {
+        var f: u32 = 0
+        var g: usize = 0
+        if i < 16 {
+            f = (b & c) | (!b & d)
+            g = i
+        } else if i < 32 {
+            f = (d & b) | (!d & c)
+            g = (5 * i + 1) % 16
+        } else if i < 48 {
+            f = b ^ c ^ d
+            g = (3 * i + 5) % 16
+        } else {
+            f = c ^ (b | !d)
+            g = (7 * i) % 16
+        }
+        let x = f.wrappingAdd(a).wrappingAdd(K[i]).wrappingAdd(m[g])
+        a = d
+        d = c
+        c = b
+        b = b.wrappingAdd(rotateLeft32(x, SHIFTS[i]))
+    }
+    state[0] = state[0].wrappingAdd(a)
+    state[1] = state[1].wrappingAdd(b)
+    state[2] = state[2].wrappingAdd(c)
+    state[3] = state[3].wrappingAdd(d)
+}

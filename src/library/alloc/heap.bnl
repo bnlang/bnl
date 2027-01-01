@@ -1,0 +1,530 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The heap: memory that stays until it is given back with `release`.
+// Windows and Linux: small blocks from size classes kept here, each thread with its own
+// lists; big ones from the system (HeapAlloc; mmap). macOS: malloc.
+// Microcontrollers: the RAM between the variables and the stack, managed here.
+
+import core.mem { copyBytes }
+import core.atomic { atomicSwap, atomicStore }
+import std.libc
+import std.linux
+
+// Gives `size` bytes, aligned to `align` (at most 16). Stops the program if there is no
+// memory left. `size` 0 gives a small block.
+public function allocate(size: usize, align: usize): *mut u8 {
+    if align > 16 { panic("allocate: alignment above 16 is not supported yet") }
+    let p = systemAllocate(if size == 0 { 1 } else { size })
+    if p as usize == 0 { panic("out of memory") }
+    return p
+}
+
+// Gives back a block from `allocate` / `reallocate`. `size` is its current size.
+public function release(memory: *mut u8, size: usize, align: usize) {
+    systemRelease(memory, if size == 0 { 1 } else { size })
+}
+
+// Makes a block bigger or smaller, keeping its bytes (up to the smaller size). The block
+// may move: use the returned address.
+public function reallocate(memory: *mut u8, oldSize: usize, newSize: usize, align: usize): *mut u8 {
+    let p = systemReallocate(memory, if oldSize == 0 { 1 } else { oldSize },
+                             if newSize == 0 { 1 } else { newSize })
+    if p as usize == 0 { panic("out of memory") }
+    return p
+}
+
+// ---- Windows and Linux: size classes -------------------------------------------
+// Blocks up to 2048 bytes come from size classes. A free block's first word is the next
+// free one. Each thread takes from and gives back to its own lists: a set of them per
+// thread, picked by where its stack is (threads' stacks are apart: 1 MiB on Windows, 8 MiB
+// on Linux), so threads seldom meet at a lock (two that pick the same set share it). When
+// a list holds more than it needs (blocks given back on another thread than took them), half
+// goes to a shared list, where every thread takes from first. New blocks come 64 KiB at a
+// time from the system. Bigger blocks are the system's (HeapAlloc; on Linux mappings of
+// their own). `release` is told the size, so blocks need no header.
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+const CLASS_SIZES: [24]usize = [
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048,
+]
+@os("!macos")
+@os("!none")
+@os("!wasi")
+const CLASSES: usize = 24
+@os("!macos")
+@os("!none")
+@os("!wasi")
+const SMALL_LIMIT: usize = 2048
+@os("!macos")
+@os("!none")
+@os("!wasi")
+const CHUNK: usize = 65536
+@os("!macos")
+@os("!none")
+@os("!wasi")
+const SETS: usize = 16
+
+// For each set and class (set * CLASSES + class): the first free block, how many, a lock.
+@os("!macos")
+@os("!none")
+@os("!wasi")
+static FREE_BLOCKS: [384]usize = [0; 384]
+@os("!macos")
+@os("!none")
+@os("!wasi")
+static FREE_COUNTS: [384]usize = [0; 384]
+@os("!macos")
+@os("!none")
+@os("!wasi")
+static LOCKS: [384]u32 = [0; 384]
+// The shared lists, one for each class.
+@os("!macos")
+@os("!none")
+@os("!wasi")
+static SHARED_BLOCKS: [24]usize = [0; 24]
+@os("!macos")
+@os("!none")
+@os("!wasi")
+static SHARED_COUNTS: [24]usize = [0; 24]
+@os("!macos")
+@os("!none")
+@os("!wasi")
+static SHARED_LOCKS: [24]u32 = [0; 24]
+
+// The size class for `size` (at most SMALL_LIMIT).
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function classOf(size: usize): usize {
+    if size <= 128 { return if size == 0 { 0 } else { (size - 1) / 16 } }
+    var c: usize = 8
+    while CLASS_SIZES[c] < size { c += 1 }
+    return c
+}
+
+// How many free blocks of class `c` a thread keeps: 32 KiB of them, at least 16.
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function keepOf(c: usize): usize {
+    let n = 32768 / CLASS_SIZES[c]
+    return if n < 16 { 16 } else { n }
+}
+
+// The current thread's set of lists.
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function setOf(): usize {
+    var here: u8 = 0
+    return ((&here as *const u8 as usize) >> STACK_SHIFT) % SETS
+}
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function lock(word: *mut u32) {
+    var spins: u32 = 0
+    unsafe {
+        while atomicSwap(word, 1) != 0 {
+            spins += 1
+            if spins > 64 {
+                yieldThread()
+                spins = 0
+            }
+        }
+    }
+}
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function unlock(word: *mut u32) {
+    unsafe { atomicStore(word, 0) }
+}
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function systemAllocate(size: usize): *mut u8 {
+    if size > SMALL_LIMIT { return bigAllocate(size) }
+    let c = classOf(size)
+    let k = setOf() * CLASSES + c
+    unsafe {
+        lock(&mut LOCKS[k] as *mut u32)
+        var block = FREE_BLOCKS[k]
+        if block == 0 {
+            block = refill(c)
+            if block == 0 {
+                unlock(&mut LOCKS[k] as *mut u32)
+                return 0 as *mut u8
+            }
+            FREE_COUNTS[k] = countOf(block)
+        }
+        FREE_BLOCKS[k] = *(block as *const usize)
+        FREE_COUNTS[k] -= 1
+        unlock(&mut LOCKS[k] as *mut u32)
+        return block as *mut u8
+    }
+}
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function systemRelease(memory: *mut u8, size: usize) {
+    if size > SMALL_LIMIT {
+        bigRelease(memory, size)
+        return
+    }
+    let c = classOf(size)
+    let k = setOf() * CLASSES + c
+    unsafe {
+        lock(&mut LOCKS[k] as *mut u32)
+        *(memory as *mut usize) = FREE_BLOCKS[k]
+        FREE_BLOCKS[k] = memory as usize
+        FREE_COUNTS[k] += 1
+        if FREE_COUNTS[k] > 2 * keepOf(c) { // too many: half of them to the shared list
+            let half = keepOf(c)
+            var last = FREE_BLOCKS[k]
+            for i in 1..half { last = *(last as *const usize) }
+            let first = FREE_BLOCKS[k]
+            FREE_BLOCKS[k] = *(last as *const usize)
+            FREE_COUNTS[k] -= half
+            lock(&mut SHARED_LOCKS[c] as *mut u32)
+            *(last as *mut usize) = SHARED_BLOCKS[c]
+            SHARED_BLOCKS[c] = first
+            SHARED_COUNTS[c] += half
+            unlock(&mut SHARED_LOCKS[c] as *mut u32)
+        }
+        unlock(&mut LOCKS[k] as *mut u32)
+    }
+}
+
+// A list of free blocks of class `c` for a thread whose own is empty: up to keepOf(c) from
+// the shared list, else a new chunk cut into blocks. 0: no memory left.
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function refill(c: usize): usize {
+    unsafe {
+        lock(&mut SHARED_LOCKS[c] as *mut u32)
+        let first = SHARED_BLOCKS[c]
+        if first != 0 {
+            var last = first
+            var n: usize = 1
+            while n < keepOf(c) && *(last as *const usize) != 0 {
+                last = *(last as *const usize)
+                n += 1
+            }
+            SHARED_BLOCKS[c] = *(last as *const usize)
+            SHARED_COUNTS[c] -= n
+            *(last as *mut usize) = 0
+            unlock(&mut SHARED_LOCKS[c] as *mut u32)
+            return first
+        }
+        unlock(&mut SHARED_LOCKS[c] as *mut u32)
+        let chunk = mapChunk(CHUNK)
+        if chunk as usize == 0 { return 0 }
+        // the chunk into blocks of this class, linked in address order
+        let step = CLASS_SIZES[c]
+        let count = CHUNK / step
+        var i: usize = 0
+        while i + 1 < count {
+            *((chunk as usize + i * step) as *mut usize) = chunk as usize + (i + 1) * step
+            i += 1
+        }
+        *((chunk as usize + (count - 1) * step) as *mut usize) = 0
+        return chunk as usize
+    }
+}
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function countOf(first: usize): usize {
+    var n: usize = 0
+    var b = first
+    while b != 0 {
+        n += 1
+        unsafe { b = *(b as *const usize) }
+    }
+    return n
+}
+
+@os("!macos")
+@os("!none")
+@os("!wasi")
+function systemReallocate(memory: *mut u8, oldSize: usize, newSize: usize): *mut u8 {
+    if oldSize > SMALL_LIMIT && newSize > SMALL_LIMIT { return bigReallocate(memory, oldSize, newSize) }
+    if oldSize <= SMALL_LIMIT && newSize <= SMALL_LIMIT && classOf(oldSize) == classOf(newSize) { return memory }
+    let p = systemAllocate(newSize)
+    if p as usize == 0 { return p }
+    unsafe { copyBytes(p, memory as *const u8, if oldSize < newSize { oldSize } else { newSize }) }
+    systemRelease(memory, oldSize)
+    return p
+}
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+const STACK_SHIFT: usize = 20
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetProcessHeap(): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function HeapAlloc(heap: *mut u8, flags: u32, size: usize): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function HeapReAlloc(heap: *mut u8, flags: u32, memory: *mut u8, size: usize): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function HeapFree(heap: *mut u8, flags: u32, memory: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function VirtualAlloc(address: *mut u8, size: usize, kind: u32, protection: u32): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function SwitchToThread(): i32
+
+@os("windows")
+function yieldThread() { unsafe { SwitchToThread() } }
+
+@os("windows")
+function mapChunk(size: usize): *mut u8 {
+    unsafe { return VirtualAlloc(0 as *mut u8, size, 0x3000, 4) } // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+}
+
+// HeapAlloc returns 16-byte aligned blocks on 64-bit Windows.
+@os("windows")
+function bigAllocate(size: usize): *mut u8 {
+    unsafe { return HeapAlloc(GetProcessHeap(), 0, size) }
+}
+
+@os("windows")
+function bigRelease(memory: *mut u8, size: usize) {
+    unsafe { HeapFree(GetProcessHeap(), 0, memory) }
+}
+
+@os("windows")
+function bigReallocate(memory: *mut u8, oldSize: usize, newSize: usize): *mut u8 {
+    unsafe { return HeapReAlloc(GetProcessHeap(), 0, memory, newSize) }
+}
+
+// ---- Linux --------------------------------------------------------------------
+
+@os("linux")
+const STACK_SHIFT: usize = 23
+
+// A system call with up to 6 arguments; defined in the start code for Linux.
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize,
+                                 e: isize, f: isize): isize
+
+// A system call's result is an error (minus the errno: -4095 to -1)? On 32-bit Linux an
+// address above 2 GB is negative as an isize too.
+@os("linux")
+public function failed(r: isize): bool { return r < 0 && r > -4096 }
+
+@os("linux")
+function yieldThread() { unsafe { bnl_syscall6(linux.SCHED_YIELD, 0, 0, 0, 0, 0, 0) } }
+
+@os("linux")
+function mapChunk(size: usize): *mut u8 {
+    let readWrite = 3         // PROT_READ | PROT_WRITE
+    let privateAnonymous = 34 // MAP_PRIVATE | MAP_ANONYMOUS
+    unsafe {
+        let p = bnl_syscall6(linux.MMAP, 0, size as isize, readWrite, privateAnonymous, -1, 0)
+        if failed(p) { return 0 as *mut u8 }
+        return p as *mut u8
+    }
+}
+
+@os("linux")
+function bigAllocate(size: usize): *mut u8 { return mapChunk(size) }
+
+@os("linux")
+function bigRelease(memory: *mut u8, size: usize) {
+    unsafe { bnl_syscall6(linux.MUNMAP, memory as isize, size as isize, 0, 0, 0, 0) }
+}
+
+@os("linux")
+function bigReallocate(memory: *mut u8, oldSize: usize, newSize: usize): *mut u8 {
+    let mayMove = 1
+    unsafe {
+        let p = bnl_syscall6(linux.MREMAP, memory as isize, oldSize as isize, newSize as isize, mayMove, 0, 0)
+        if failed(p) { return 0 as *mut u8 }
+        return p as *mut u8
+    }
+}
+
+// ---- macOS --------------------------------------------------------------------
+// malloc gives 16-byte aligned blocks on macOS.
+
+@os("macos")
+function systemAllocate(size: usize): *mut u8 {
+    unsafe { return libc.malloc(size) }
+}
+
+@os("macos")
+function systemRelease(memory: *mut u8, size: usize) {
+    unsafe { libc.free(memory) }
+}
+
+@os("macos")
+function systemReallocate(memory: *mut u8, oldSize: usize, newSize: usize): *mut u8 {
+    unsafe { return libc.realloc(memory, newSize) }
+}
+
+// ---- Microcontrollers and WebAssembly --------------------------------------------
+// (`@os("!windows") @os("!linux") @os("!macos")`: on both.)
+// The RAM from __heap_start to __heap_end (the linker script places them), as a list of free
+// blocks in address order. Each block starts with two words: its size in bytes (with those
+// words; a multiple of 8) and, while it is free, the address of the next free block. A
+// block given out keeps its size word; the program's memory starts 8 bytes in.
+// The state (from the start code, 0 at first): the first free block, and "set up".
+
+@os("!windows") @os("!linux") @os("!macos")
+extern "C" function bnl_heap_state(): *mut usize
+
+@os("!windows") @os("!linux") @os("!macos")
+extern "C" function bnl_heap_start(): usize
+
+@os("!windows") @os("!linux") @os("!macos")
+extern "C" function bnl_heap_end(): usize
+
+@os("!windows") @os("!linux") @os("!macos")
+const HEADER: usize = 8
+
+@os("!windows") @os("!linux") @os("!macos")
+function freeList(): *mut usize {
+    unsafe {
+        let state = bnl_heap_state()
+        if *state.add(1) == 0 { // the first use: all of the heap is one free block
+            let start = (bnl_heap_start() + 7) / 8 * 8
+            let end = bnl_heap_end() / 8 * 8
+            if end > start + HEADER {
+                let block = start as *mut usize
+                *block = end - start
+                *block.add(1) = 0
+                *state = start
+            }
+            *state.add(1) = 1
+        }
+        return state
+    }
+}
+
+@os("!windows") @os("!linux") @os("!macos")
+function systemAllocate(size: usize): *mut u8 {
+    let need = if size <= HEADER { 2 * HEADER } else { (size + HEADER + 7) / 8 * 8 }
+    for {
+        let p = takeBlock(need)
+        if p as usize != 0 || !moreMemory(need) { return p }
+    }
+}
+
+// A free block of at least `need` bytes (its header included), or 0.
+@os("!windows") @os("!linux") @os("!macos")
+function takeBlock(need: usize): *mut u8 {
+    unsafe {
+        let state = freeList()
+        var link = state                // the word holding the address of `block`
+        var block = *state
+        while block != 0 {
+            let b = block as *mut usize
+            let blockSize = *b
+            if blockSize >= need {
+                if blockSize - need >= 2 * HEADER { // split: the rest stays free
+                    let rest = (block + need) as *mut usize
+                    *rest = blockSize - need
+                    *rest.add(1) = *b.add(1)
+                    *link = block + need
+                    *b = need
+                } else {
+                    *link = *b.add(1)
+                }
+                return (block + HEADER) as *mut u8
+            }
+            link = b.add(1)
+            block = *b.add(1)
+        }
+    }
+    return 0 as *mut u8
+}
+
+// A microcontroller's RAM is all there is.
+@os("none")
+function moreMemory(need: usize): bool { return false }
+
+@os("wasi")
+extern "C" function bnl_memory_grow(pages: usize): isize
+
+// WebAssembly: more memory (at least 1 MB at a time), added to the free blocks.
+@os("wasi")
+function moreMemory(need: usize): bool {
+    let pages = (need + HEADER + 65535) / 65536
+    let ask = if pages < 16 { 16 } else { pages }
+    let old = unsafe { bnl_memory_grow(ask) }
+    if old < 0 { return false }
+    unsafe {
+        let block = old as usize as *mut usize
+        *block = ask * 65536
+        systemRelease((old as usize + HEADER) as *mut u8, 0)
+    }
+    return true
+}
+
+@os("!windows") @os("!linux") @os("!macos")
+function systemRelease(memory: *mut u8, size: usize) {
+    unsafe {
+        let state = freeList()
+        let block = memory as usize - HEADER
+        let b = block as *mut usize
+        // The free blocks before and after it.
+        var before: usize = 0
+        var after = *state
+        while after != 0 && after < block {
+            before = after
+            after = *(after as *mut usize).add(1)
+        }
+        // Joined with the next block if they touch, else linked to it.
+        if after != 0 && block + *b == after {
+            *b = *b + *(after as *mut usize)
+            *b.add(1) = *(after as *mut usize).add(1)
+        } else {
+            *b.add(1) = after
+        }
+        // The same with the block before it.
+        if before == 0 {
+            *state = block
+        } else if before + *(before as *mut usize) == block {
+            *(before as *mut usize) = *(before as *mut usize) + *b
+            *(before as *mut usize).add(1) = *b.add(1)
+        } else {
+            *(before as *mut usize).add(1) = block
+        }
+    }
+}
+
+@os("!windows") @os("!linux") @os("!macos")
+function systemReallocate(memory: *mut u8, oldSize: usize, newSize: usize): *mut u8 {
+    unsafe {
+        let blockSize = *((memory as usize - HEADER) as *mut usize)
+        if newSize + HEADER <= blockSize { return memory } // it fits already
+        let p = systemAllocate(newSize)
+        if p as usize == 0 { return p }
+        copyBytes(p, memory as *const u8, if oldSize < newSize { oldSize } else { newSize })
+        systemRelease(memory, oldSize)
+        return p
+    }
+}

@@ -1,0 +1,493 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Checking ECDSA signatures (FIPS 186-5) on the NIST curves P-256, P-384 and P-521: what most
+// TLS servers and certificate authorities sign with today.
+//
+//     import core.crypto.ecdsa { Curve }
+//     let digest = sha256.hash(message)
+//     if ecdsa.verify(Curve.P256, publicKey, &digest, r, s) { ... }     // key: 04 || x || y
+//     if ecdsa.verifyDer(Curve.P256, publicKey, &digest, der) { ... }   // DER SEQUENCE { r, s }
+//     let der = ecdsa.sign(Curve.P256, secret, &digest, Algorithm.Sha256)?
+//
+// Checking is not constant time (the numbers are public); signing is. The nonce comes from
+// the key and the digest (RFC 6979), so a weak random source cannot reveal the key.
+
+import alloc.list { List }
+import core.crypto.bignum { Natural, Modulus }
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.hmac
+import core.bytes
+
+public enum Curve { P256, P384, P521 }
+
+// The size of a coordinate (and of r and s), in bytes.
+public function size(curve: Curve): usize {
+    return match curve {
+        .P256 => 32,
+        .P384 => 48,
+        .P521 => 66,
+    }
+}
+
+// Whether (r, s), as big-endian bytes, is a signature of `digest` by `publicKey` (SEC 1
+// uncompressed: 04 || x || y).
+public function verify(curve: Curve, publicKey: &[]u8, digest: &[]u8, r: &[]u8, s: &[]u8): bool {
+    let c = CurveMath.of(curve) or err { return false }
+    return c.verify(publicKey, digest, &Natural.fromBytes(r), &Natural.fromBytes(s))
+}
+
+// Whether `signature` (DER: SEQUENCE { INTEGER r, INTEGER s }, as TLS and X.509 carry it) is a
+// signature of `digest` by `publicKey`.
+public function verifyDer(curve: Curve, publicKey: &[]u8, digest: &[]u8, signature: &[]u8): bool {
+    var at: usize = 0
+    if signature.len() < 8 || signature[0] != 0x30 { return false }
+    var length: usize = signature[1] as usize
+    at = 2
+    if length == 0x81 {
+        length = signature[2] as usize
+        at = 3
+    } else if length > 0x80 {
+        return false
+    }
+    if at + length != signature.len() { return false }
+    var r = Natural.zero()
+    var s = Natural.zero()
+    if !derInteger(signature, &mut at, &mut r) || !derInteger(signature, &mut at, &mut s) { return false }
+    if at != signature.len() { return false }
+    let c = CurveMath.of(curve) or err { return false }
+    return c.verify(publicKey, digest, &r, &s)
+}
+
+// Signs `digest` (made with `algorithm`) with the private key `secret` (big-endian, as long as
+// the curve's order); the signature in DER, as TLS and X.509 carry it.
+public function sign(curve: Curve, secret: &[]u8, digest: &[]u8, algorithm: Algorithm): List[u8]! {
+    let c = CurveMath.of(curve)?
+    let order = c.n.value()
+    let d = Natural.fromBytes(secret)
+    if d.isZero() || d.compare(order) >= 0 { return error(Error.of(ErrorKind.InvalidInput, "not a private key for this curve")) }
+    var e = bitsToInt(digest, order.bitLength())
+    if e.compare(order) >= 0 { e = e.minus(order) }
+    // RFC 6979 3.2: HMAC_DRBG seeded with the key and the digest
+    let rlen = (order.bitLength() + 7) / 8
+    var x: List[u8] = List.new()
+    let _ = d.toBytes(rlen, &mut x)
+    var h1: List[u8] = List.new()
+    let _ = e.toBytes(rlen, &mut h1)
+    let hlen = hash.size(algorithm)
+    var v: List[u8] = List.new()
+    var k: List[u8] = List.new()
+    for i in 0..hlen {
+        v.push(1)
+        k.push(0)
+    }
+    for round in 0..2 {
+        var seed: List[u8] = List.new()
+        seed.pushAll(v.items())
+        seed.push(round as u8)
+        seed.pushAll(x.items())
+        seed.pushAll(h1.items())
+        k = hmac.compute(algorithm, k.items(), seed.items())
+        v = hmac.compute(algorithm, k.items(), v.items())
+    }
+    for {
+        var t: List[u8] = List.new()
+        while t.len() < rlen {
+            v = hmac.compute(algorithm, k.items(), v.items())
+            t.pushAll(v.items())
+        }
+        let nonce = bitsToInt(t.items(), order.bitLength())
+        if !nonce.isZero() && nonce.compare(order) < 0 {
+            var r = Natural.zero()
+            var s = Natural.zero()
+            if c.signWith(&d, &e, &nonce, &mut r, &mut s) {
+                var out: List[u8] = List.new()
+                out.push(0x30)
+                var body: List[u8] = List.new()
+                derPush(&mut body, &r)
+                derPush(&mut body, &s)
+                if body.len() < 128 {
+                    out.push(body.len() as u8)
+                } else {
+                    out.push(0x81)
+                    out.push(body.len() as u8)
+                }
+                out.pushAll(body.items())
+                bytes.wipe(x.itemsMut())
+                return out
+            }
+        }
+        var again: List[u8] = List.new()
+        again.pushAll(v.items())
+        again.push(0)
+        k = hmac.compute(algorithm, k.items(), again.items())
+        v = hmac.compute(algorithm, k.items(), v.items())
+    }
+}
+
+// The public key (04 || x || y) of the private key `secret`.
+public function publicKeyOf(curve: Curve, secret: &[]u8): List[u8]! {
+    let c = CurveMath.of(curve)?
+    let d = Natural.fromBytes(secret)
+    if d.isZero() || d.compare(c.n.value()) >= 0 { return error(Error.of(ErrorKind.InvalidInput, "not a private key for this curve")) }
+    let g = c.generator()
+    let q = c.ladder(&d, &g)
+    var out: List[u8] = List.new()
+    out.push(4)
+    let zi = c.p.invert(&q.z)
+    let x = c.p.leave(&c.p.mul(&q.x, &zi))
+    let y = c.p.leave(&c.p.mul(&q.y, &zi))
+    let _ = x.toBytes(c.size, &mut out)
+    let _ = y.toBytes(c.size, &mut out)
+    return out
+}
+
+// ECDH: the shared secret (the x coordinate, as long as the curve's coordinates) of our
+// private key `secret` and the peer's public key (04 || x || y), which is checked to be on
+// the curve. TLS key exchange with P-256 and P-384.
+public function sharedSecret(curve: Curve, secret: &[]u8, peerPublic: &[]u8): List[u8]! {
+    let c = CurveMath.of(curve)?
+    let d = Natural.fromBytes(secret)
+    if d.isZero() || d.compare(c.n.value()) >= 0 { return error(Error.of(ErrorKind.InvalidInput, "not a private key for this curve")) }
+    if peerPublic.len() != 1 + 2 * c.size || peerPublic[0] != 4 { return error(Error.of(ErrorKind.InvalidData, "not an uncompressed point")) }
+    let qx = Natural.fromBytes(&peerPublic[1..1 + c.size])
+    let qy = Natural.fromBytes(&peerPublic[1 + c.size..])
+    if qx.compare(c.p.value()) >= 0 || qy.compare(c.p.value()) >= 0 { return error(Error.of(ErrorKind.InvalidData, "the point is not on the curve")) }
+    let x = c.p.enter(&qx)
+    let y = c.p.enter(&qy)
+    if !c.onCurve(&x, &y) { return error(Error.of(ErrorKind.InvalidData, "the point is not on the curve")) }
+    let q = c.ladder(&d, &Point { x: x, y: y, z: c.p.one() })
+    if c.p.isZero(&q.z) { return error(Error.of(ErrorKind.InvalidData, "the shared point is at infinity")) }
+    let zi = c.p.invert(&q.z)
+    let sx = c.p.leave(&c.p.mul(&q.x, &zi))
+    var out: List[u8] = List.new()
+    let _ = sx.toBytes(c.size, &mut out)
+    return out
+}
+
+// The leftmost `bits` bits of `data` as a number.
+function bitsToInt(data: &[]u8, bits: usize): Natural {
+    let n = Natural.fromBytes(data)
+    if 8 * data.len() > bits { return n.shiftRight(8 * data.len() - bits) }
+    return n
+}
+
+function derPush(out: &mut List[u8], n: &Natural) {
+    var b: List[u8] = List.new()
+    let _ = n.toBytes((n.bitLength() + 7) / 8, &mut b)
+    if b.len() == 0 { b.push(0) }
+    let pad = (b.items()[0] & 0x80) != 0
+    out.push(0x02)
+    out.push((b.len() + (if pad { 1 } else { 0 })) as u8)
+    if pad { out.push(0) }
+    out.pushAll(b.items())
+}
+
+// A positive DER INTEGER at `at` (minimal encoding).
+function derInteger(data: &[]u8, at: &mut usize, out: &mut Natural): bool {
+    let i = *at
+    if i + 2 > data.len() || data[i] != 0x02 { return false }
+    let length = data[i + 1] as usize
+    if length == 0 || length > 0x7F || i + 2 + length > data.len() { return false }
+    let body = &data[i + 2..i + 2 + length]
+    if (body[0] & 0x80) != 0 { return false } // negative
+    if length > 1 && body[0] == 0 && (body[1] & 0x80) == 0 { return false } // not minimal
+    *out = Natural.fromBytes(body)
+    *at = i + 2 + length
+    return true
+}
+
+// A point in Jacobian coordinates (X/Z^2, Y/Z^3), in Montgomery form; Z = 0 is infinity.
+struct Point {
+    x: List[u32]
+    y: List[u32]
+    z: List[u32]
+}
+
+struct CurveMath {
+    p: Modulus
+    n: Modulus
+    b: List[u32]
+    gx: List[u32]
+    gy: List[u32]
+    size: usize
+
+    function of(curve: Curve): CurveMath! {
+        let k = match curve {
+            .P256 => &P256,
+            .P384 => &P384,
+            .P521 => &P521,
+        }
+        let size = k[0].len() / 2
+        let p = Modulus.new(&natural(k[0]))?
+        let n = Modulus.new(&natural(k[1]))?
+        let b = p.enter(&natural(k[2]))
+        let gx = p.enter(&natural(k[3]))
+        let gy = p.enter(&natural(k[4]))
+        return CurveMath { p: p, n: n, b: b, gx: gx, gy: gy, size: size }
+    }
+
+    function verify(self, publicKey: &[]u8, digest: &[]u8, r: &Natural, s: &Natural): bool {
+        let order = self.n.value()
+        if r.isZero() || s.isZero() || r.compare(order) >= 0 || s.compare(order) >= 0 { return false }
+        // the key: on the curve, coordinates below p
+        if publicKey.len() != 1 + 2 * self.size || publicKey[0] != 4 { return false }
+        let qx = Natural.fromBytes(&publicKey[1..1 + self.size])
+        let qy = Natural.fromBytes(&publicKey[1 + self.size..])
+        if qx.compare(self.p.value()) >= 0 || qy.compare(self.p.value()) >= 0 { return false }
+        let x = self.p.enter(&qx)
+        let y = self.p.enter(&qy)
+        if !self.onCurve(&x, &y) { return false }
+        // e: the leftmost bits of the digest, as many as n has
+        let bits = order.bitLength()
+        var e = Natural.fromBytes(digest)
+        if 8 * digest.len() > bits { e = e.shiftRight(8 * digest.len() - bits) }
+        if e.compare(order) >= 0 { e = e.minus(order) }
+        // u1 = e / s, u2 = r / s (mod n)
+        let w = self.n.invert(&self.n.enter(s))
+        let u1 = self.n.leave(&self.n.mul(&self.n.enter(&e), &w))
+        let u2 = self.n.leave(&self.n.mul(&self.n.enter(r), &w))
+        let g = Point { x: copied(&self.gx), y: copied(&self.gy), z: self.p.one() }
+        let q = Point { x: x, y: y, z: self.p.one() }
+        let sum = self.add(&self.times(&u1, &g), &self.times(&u2, &q))
+        if self.p.isZero(&sum.z) { return false }
+        // x of the sum, mod n, must be r
+        let zi = self.p.invert(&sum.z)
+        let zi2 = self.p.mul(&zi, &zi)
+        var rx = self.p.leave(&self.p.mul(&sum.x, &zi2))
+        if rx.compare(order) >= 0 { rx = rx.minus(order) }
+        return rx.compare(r) == 0
+    }
+
+    // r and s for the nonce k: false if either is zero (then another k is taken).
+    function signWith(self, d: &Natural, e: &Natural, k: &Natural, r: &mut Natural, s: &mut Natural): bool {
+        let g = self.generator()
+        let point = self.ladder(k, &g)
+        let zi = self.p.invert(&point.z)
+        var x = self.p.leave(&self.p.mul(&point.x, &zi))
+        let order = self.n.value()
+        if x.compare(order) >= 0 { x = x.minus(order) }
+        if x.isZero() { return false }
+        let n = &self.n
+        let kInverse = n.invert(&n.enter(k))
+        let rd = n.mul(&n.enter(&x), &n.enter(d))
+        let sum = n.add(&n.enter(e), &rd)
+        let sv = n.leave(&n.mul(&kInverse, &sum))
+        if sv.isZero() { return false }
+        *r = x
+        *s = sv
+        return true
+    }
+
+    // G in projective coordinates.
+    function generator(self): Point {
+        return Point { x: copied(&self.gx), y: copied(&self.gy), z: self.p.one() }
+    }
+
+    // k times a point (projective, X/Z, Y/Z), for a secret k: a Montgomery ladder over as many
+    // bits as the order has, with complete addition, and swaps by mask.
+    function ladder(self, k: &Natural, a: &Point): Point {
+        var r0 = Point { x: self.zero(), y: self.p.one(), z: self.zero() } // the point at infinity
+        var r1 = Point { x: copied(&a.x), y: copied(&a.y), z: copied(&a.z) }
+        var i = self.n.value().bitLength()
+        while i > 0 {
+            i -= 1
+            let bit = k.bitValue(i)
+            self.swapPoints(&mut r0, &mut r1, bit)
+            r1 = self.completeAdd(&r0, &r1)
+            r0 = self.completeAdd(&r0, &r0)
+            self.swapPoints(&mut r0, &mut r1, bit)
+        }
+        return r0
+    }
+
+    function swapPoints(self, a: &mut Point, b: &mut Point, bit: u32) {
+        self.p.swap(&mut a.x, &mut b.x, bit)
+        self.p.swap(&mut a.y, &mut b.y, bit)
+        self.p.swap(&mut a.z, &mut b.z, bit)
+    }
+
+    // P + Q in projective coordinates for a = -3, correct for every input (doubling and
+    // infinity too): Algorithm 4 of Renes, Costello, Batina, "Complete addition formulas for
+    // prime order elliptic curves" (2015).
+    function completeAdd(self, a: &Point, q: &Point): Point {
+        let p = &self.p
+        let b = &self.b
+        var t0 = p.mul(&a.x, &q.x)
+        var t1 = p.mul(&a.y, &q.y)
+        var t2 = p.mul(&a.z, &q.z)
+        var t3 = p.add(&a.x, &a.y)
+        var t4 = p.add(&q.x, &q.y)
+        t3 = p.mul(&t3, &t4)
+        t4 = p.add(&t0, &t1)
+        t3 = p.sub(&t3, &t4)
+        t4 = p.add(&a.y, &a.z)
+        var x3 = p.add(&q.y, &q.z)
+        t4 = p.mul(&t4, &x3)
+        x3 = p.add(&t1, &t2)
+        t4 = p.sub(&t4, &x3)
+        x3 = p.add(&a.x, &a.z)
+        var y3 = p.add(&q.x, &q.z)
+        x3 = p.mul(&x3, &y3)
+        y3 = p.add(&t0, &t2)
+        y3 = p.sub(&x3, &y3)
+        var z3 = p.mul(b, &t2)
+        x3 = p.sub(&y3, &z3)
+        z3 = p.add(&x3, &x3)
+        x3 = p.add(&x3, &z3)
+        z3 = p.sub(&t1, &x3)
+        x3 = p.add(&t1, &x3)
+        y3 = p.mul(b, &y3)
+        t1 = p.add(&t2, &t2)
+        t2 = p.add(&t1, &t2)
+        y3 = p.sub(&y3, &t2)
+        y3 = p.sub(&y3, &t0)
+        t1 = p.add(&y3, &y3)
+        y3 = p.add(&t1, &y3)
+        t1 = p.add(&t0, &t0)
+        t0 = p.add(&t1, &t0)
+        t0 = p.sub(&t0, &t2)
+        t1 = p.mul(&t4, &y3)
+        t2 = p.mul(&t0, &y3)
+        y3 = p.mul(&x3, &z3)
+        y3 = p.add(&y3, &t2)
+        x3 = p.mul(&t3, &x3)
+        x3 = p.sub(&x3, &t1)
+        z3 = p.mul(&t4, &z3)
+        t1 = p.mul(&t3, &t0)
+        z3 = p.add(&z3, &t1)
+        return Point { x: x3, y: y3, z: z3 }
+    }
+
+    // y^2 = x^3 - 3x + b
+    function onCurve(self, x: &List[u32], y: &List[u32]): bool {
+        let p = &self.p
+        let y2 = p.mul(y, y)
+        let x3 = p.mul(&p.mul(x, x), x)
+        let three = p.add(&p.add(x, x), x)
+        let right = p.add(&p.sub(&x3, &three), &self.b)
+        return p.equal(&y2, &right)
+    }
+
+    function infinity(self): Point {
+        return Point { x: self.p.one(), y: self.p.one(), z: self.zero() }
+    }
+
+    function zero(self): List[u32] {
+        var z: List[u32] = List.new()
+        for i in 0..self.p.size() { z.push(0) }
+        return z
+    }
+
+    // k times a point: double and add, from the top bit.
+    function times(self, k: &Natural, a: &Point): Point {
+        var result = self.infinity()
+        var i = k.bitLength()
+        while i > 0 {
+            i -= 1
+            result = self.double(&result)
+            if k.bit(i) { result = self.add(&result, a) }
+        }
+        return result
+    }
+
+    // dbl-2001-b (a = -3)
+    function double(self, a: &Point): Point {
+        let p = &self.p
+        if p.isZero(&a.z) || p.isZero(&a.y) { return self.infinity() }
+        let delta = p.mul(&a.z, &a.z)
+        let gamma = p.mul(&a.y, &a.y)
+        let beta = p.mul(&a.x, &gamma)
+        let t = p.mul(&p.sub(&a.x, &delta), &p.add(&a.x, &delta))
+        let alpha = p.add(&p.add(&t, &t), &t)
+        let beta4 = p.add(&p.add(&beta, &beta), &p.add(&beta, &beta))
+        let beta8 = p.add(&beta4, &beta4)
+        let x3 = p.sub(&p.mul(&alpha, &alpha), &beta8)
+        let yz = p.add(&a.y, &a.z)
+        let z3 = p.sub(&p.sub(&p.mul(&yz, &yz), &gamma), &delta)
+        let gg = p.mul(&gamma, &gamma)
+        let gg2 = p.add(&gg, &gg)
+        let gg4 = p.add(&gg2, &gg2)
+        let gg8 = p.add(&gg4, &gg4)
+        let y3 = p.sub(&p.mul(&alpha, &p.sub(&beta4, &x3)), &gg8)
+        return Point { x: x3, y: y3, z: z3 }
+    }
+
+    // add-2007-bl, with the special cases (infinity, equal points, opposite points)
+    function add(self, a: &Point, b: &Point): Point {
+        let p = &self.p
+        if p.isZero(&a.z) { return Point { x: copied(&b.x), y: copied(&b.y), z: copied(&b.z) } }
+        if p.isZero(&b.z) { return Point { x: copied(&a.x), y: copied(&a.y), z: copied(&a.z) } }
+        let z1z1 = p.mul(&a.z, &a.z)
+        let z2z2 = p.mul(&b.z, &b.z)
+        let u1 = p.mul(&a.x, &z2z2)
+        let u2 = p.mul(&b.x, &z1z1)
+        let s1 = p.mul(&p.mul(&a.y, &b.z), &z2z2)
+        let s2 = p.mul(&p.mul(&b.y, &a.z), &z1z1)
+        let h = p.sub(&u2, &u1)
+        let r0 = p.sub(&s2, &s1)
+        if p.isZero(&h) {
+            if p.isZero(&r0) { return self.double(a) }
+            return self.infinity()
+        }
+        let h2 = p.add(&h, &h)
+        let i = p.mul(&h2, &h2)
+        let j = p.mul(&h, &i)
+        let r = p.add(&r0, &r0)
+        let v = p.mul(&u1, &i)
+        let x3 = p.sub(&p.sub(&p.mul(&r, &r), &j), &p.add(&v, &v))
+        let s1j = p.mul(&s1, &j)
+        let y3 = p.sub(&p.mul(&r, &p.sub(&v, &x3)), &p.add(&s1j, &s1j))
+        let zs = p.add(&a.z, &b.z)
+        let z3 = p.mul(&p.sub(&p.sub(&p.mul(&zs, &zs), &z1z1), &z2z2), &h)
+        return Point { x: x3, y: y3, z: z3 }
+    }
+}
+
+function copied(a: &List[u32]): List[u32] {
+    var out: List[u32] = List.new()
+    out.pushAll(a.items())
+    return out
+}
+
+function natural(hex: &str): Natural {
+    var data: List[u8] = List.new()
+    let t = hex.bytes()
+    var i: usize = 0
+    while i + 1 < t.len() {
+        data.push(digit(t[i]) * 16 + digit(t[i + 1]))
+        i += 2
+    }
+    return Natural.fromBytes(data.items())
+}
+
+function digit(c: u8): u8 {
+    if c >= '0' as u8 && c <= '9' as u8 { return c - '0' as u8 }
+    return c - 'a' as u8 + 10
+}
+
+// p, n, b, Gx, Gy (FIPS 186-5 / SEC 2)
+const P256: [5]&str = [
+    "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+    "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+]
+
+const P384: [5]&str = [
+    "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+    "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+    "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+]
+
+const P521: [5]&str = [
+    "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+    "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+    "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+    "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+]

@@ -1,0 +1,256 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Private keys from PEM files (PKCS #8 "PRIVATE KEY", SEC 1 "EC PRIVATE KEY", PKCS #1 "RSA
+// PRIVATE KEY"), as certbot, acme.sh and openssl write them, and signing with them for TLS.
+//
+//     import core.keys { PrivateKey }
+//     let key = PrivateKey.fromPem(text)?
+//     if !key.matches(&certificate) { ... }
+//
+// Password-protected keys ("ENCRYPTED PRIVATE KEY") are not read yet.
+
+import alloc.list { List }
+import core.bytes
+import core.text { isAt }
+import core.asn1
+import core.pem
+import core.x509 { Certificate, KeyKind }
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.ecdsa { Curve }
+import core.crypto.ecdsa
+import core.crypto.rsa
+
+// The RSA public key in a PEM text: "PUBLIC KEY" (SubjectPublicKeyInfo, what servers send) or
+// "RSA PUBLIC KEY" (PKCS #1).
+public function rsaPublicKeyFromPem(input: &str): rsa.PublicKey! {
+    for b in (pem.decode(input)?) {
+        let label = b.label.text()
+        let der = b.data.items()
+        if label == "RSA PUBLIC KEY" { return rsaPublicKeyOf(der)? }
+        if label == "PUBLIC KEY" {
+            // SEQUENCE { AlgorithmIdentifier, BIT STRING key }
+            let s = asn1.expect(der, 0, der.len(), asn1.SEQUENCE)?
+            let alg = asn1.expect(der, s.start, s.end, asn1.SEQUENCE)?
+            let o = asn1.expect(der, alg.start, alg.end, asn1.OID)?
+            let id = asn1.oid(der, &o)?
+            if id.text() != "1.2.840.113549.1.1.1" { return error(Error.of(ErrorKind.Unsupported, "not an RSA public key ({id})")) }
+            let bits = asn1.expect(der, alg.next, s.end, asn1.BIT_STRING)?
+            return rsaPublicKeyOf(asn1.bitBytes(der, &bits)?)?
+        }
+    }
+    return error(Error.of(ErrorKind.InvalidData, "no PUBLIC KEY in the PEM text"))
+}
+
+// PKCS #1: SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+function rsaPublicKeyOf(der: &[]u8): rsa.PublicKey! {
+    let s = asn1.expect(der, 0, der.len(), asn1.SEQUENCE)?
+    let n = asn1.expect(der, s.start, s.end, asn1.INTEGER)?
+    let e = asn1.expect(der, n.next, s.end, asn1.INTEGER)?
+    return rsa.PublicKey.new(asn1.unsigned(der, &n)?, asn1.unsigned(der, &e)?)?
+}
+
+public struct PrivateKey {
+    public kind: KeyKind
+    secret: List[u8]           // EC: the scalar, as long as the curve's order
+    modulus: List[u8]          // RSA
+    publicExponent: List[u8]
+    privateExponent: List[u8]
+    point: List[u8]            // EC: the public key, 04 || x || y
+    crt: List[List[u8]]        // RSA: p, q, dp, dq, qinv (empty if not known)
+
+    // The first private key in a PEM text.
+    public function fromPem(input: &str): PrivateKey! {
+        for b in (pem.decode(input)?) {
+            let label = b.label.text()
+            if label == "PRIVATE KEY" || label == "EC PRIVATE KEY" || label == "RSA PRIVATE KEY" {
+                return PrivateKey.fromDer(b.data.items(), label)?
+            }
+            if label == "ENCRYPTED PRIVATE KEY" || text_contains(label, "ENCRYPTED") {
+                return error(Error.of(ErrorKind.Unsupported, "the private key is protected by a password, which Bnlang cannot read yet"))
+            }
+        }
+        return error(Error.of(ErrorKind.InvalidData, "no private key in the PEM text"))
+    }
+
+    // From DER: `label` says which kind ("PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY").
+    public function fromDer(der: &[]u8, label: &str): PrivateKey! {
+        var k = PrivateKey {
+            kind: KeyKind.Other, secret: List.new(), modulus: List.new(), publicExponent: List.new(),
+            privateExponent: List.new(), point: List.new(), crt: List.new(),
+        }
+        if label == "RSA PRIVATE KEY" {
+            k.readRsa(der)?
+        } else if label == "EC PRIVATE KEY" {
+            k.readEc(der, "")?
+        } else {
+            // PKCS #8: SEQUENCE { version, AlgorithmIdentifier, OCTET STRING key, ... }
+            let s = asn1.expect(der, 0, der.len(), asn1.SEQUENCE)?
+            let version = asn1.expect(der, s.start, s.end, asn1.INTEGER)?
+            let alg = asn1.expect(der, version.next, s.end, asn1.SEQUENCE)?
+            let o = asn1.expect(der, alg.start, alg.end, asn1.OID)?
+            let id = asn1.oid(der, &o)?
+            let key = asn1.expect(der, alg.next, s.end, asn1.OCTET_STRING)?
+            let inner = &der[key.start..key.end]
+            if id.text() == "1.2.840.113549.1.1.1" {
+                k.readRsa(inner)?
+            } else if id.text() == "1.2.840.10045.2.1" {
+                let c = asn1.expect(der, o.next, alg.end, asn1.OID)?
+                let curve = asn1.oid(der, &c)?
+                k.readEc(inner, curve.text())?
+            } else if id.text() == "1.3.101.112" {
+                return error(Error.of(ErrorKind.Unsupported, "Ed25519 keys are not supported yet"))
+            } else {
+                return error(Error.of(ErrorKind.Unsupported, "a private key of kind {id}"))
+            }
+        }
+        return k
+    }
+
+    // Another PrivateKey with the same key.
+    public function copy(self): PrivateKey {
+        var k = PrivateKey {
+            kind: self.kind, secret: List.new(), modulus: List.new(), publicExponent: List.new(),
+            privateExponent: List.new(), point: List.new(), crt: List.new(),
+        }
+        for part in self.crt.iter() {
+            var c: List[u8] = List.new()
+            c.pushAll(part.items())
+            k.crt.push(c)
+        }
+        k.secret.pushAll(self.secret.items())
+        k.modulus.pushAll(self.modulus.items())
+        k.publicExponent.pushAll(self.publicExponent.items())
+        k.privateExponent.pushAll(self.privateExponent.items())
+        k.point.pushAll(self.point.items())
+        return k
+    }
+
+    // Whether this is the private key of `certificate`'s public key.
+    public function matches(self, certificate: &Certificate): bool {
+        if certificate.keyKind != self.kind { return false }
+        if self.kind == KeyKind.Rsa {
+            return bytes.equal(certificate.keyBytes(), self.modulus.items()) &&
+                   bytes.equal(certificate.keyExponentBytes(), self.publicExponent.items())
+        }
+        return bytes.equal(certificate.keyBytes(), self.point.items())
+    }
+
+    // The TLS 1.3 signature scheme to use with this key, from those the peer offered (0: none).
+    public function tlsScheme(self, offered: &[]u16): u16 {
+        var want: [3]u16 = [0, 0, 0]
+        if self.kind == KeyKind.EcP256 {
+            want[0] = 0x0403
+        } else if self.kind == KeyKind.EcP384 {
+            want[0] = 0x0503
+        } else if self.kind == KeyKind.EcP521 {
+            want[0] = 0x0603
+        } else if self.kind == KeyKind.Rsa {
+            want = [0x0804, 0x0805, 0x0806]
+        }
+        for w in want {
+            if w == 0 { continue }
+            for o in offered {
+                if o == w { return w }
+            }
+        }
+        return 0
+    }
+
+    // Signs `message` by a TLS 1.3 scheme (from tlsScheme). `random`: 64 random bytes (the
+    // salt of an RSA-PSS signature; ECDSA does not need them).
+    public function signTls(self, scheme: u16, message: &[]u8, random: &[]u8): List[u8]! {
+        if scheme == 0x0403 || scheme == 0x0503 || scheme == 0x0603 {
+            let alg = if scheme == 0x0403 { Algorithm.Sha256 } else if scheme == 0x0503 { Algorithm.Sha384 } else { Algorithm.Sha512 }
+            let curve = if self.kind == KeyKind.EcP256 { Curve.P256 } else if self.kind == KeyKind.EcP384 { Curve.P384 } else { Curve.P521 }
+            let digest = hash.digest(alg, message)
+            return ecdsa.sign(curve, self.secret.items(), digest.items(), alg)?
+        }
+        if scheme == 0x0804 || scheme == 0x0805 || scheme == 0x0806 {
+            let alg = if scheme == 0x0804 { Algorithm.Sha256 } else if scheme == 0x0805 { Algorithm.Sha384 } else { Algorithm.Sha512 }
+            var key = rsa.PrivateKey.new(self.modulus.items(), self.publicExponent.items(), self.privateExponent.items())?
+            if self.crt.len() == 5 {
+                let c = self.crt.items()
+                key = key.withCrt(c[0].items(), c[1].items(), c[2].items(), c[3].items(), c[4].items())
+            }
+            let digest = hash.digest(alg, message)
+            let saltLength = hash.size(alg)
+            if random.len() < saltLength { return error(Error.of(ErrorKind.InvalidInput, "too few random bytes for the RSA-PSS salt")) }
+            return key.signPss(alg, digest.items(), &random[0..saltLength])?
+        }
+        return error(Error.of(ErrorKind.InvalidInput, "signature scheme {scheme} does not fit this key"))
+    }
+
+    // RSAPrivateKey: SEQUENCE { version, n, e, d, p, q, dp, dq, qinv }
+    function readRsa(mut self, der: &[]u8): ! {
+        let s = asn1.expect(der, 0, der.len(), asn1.SEQUENCE)?
+        let version = asn1.expect(der, s.start, s.end, asn1.INTEGER)?
+        let n = asn1.expect(der, version.next, s.end, asn1.INTEGER)?
+        let e = asn1.expect(der, n.next, s.end, asn1.INTEGER)?
+        let d = asn1.expect(der, e.next, s.end, asn1.INTEGER)?
+        self.modulus.pushAll(asn1.unsigned(der, &n)?)
+        self.publicExponent.pushAll(asn1.unsigned(der, &e)?)
+        self.privateExponent.pushAll(asn1.unsigned(der, &d)?)
+        // p, q, dp, dq, qinv: for faster signing
+        var at = d.next
+        for i in 0..5 {
+            let part = asn1.expect(der, at, s.end, asn1.INTEGER) or err { self.crt.clear(); break }
+            var v: List[u8] = List.new()
+            v.pushAll(asn1.unsigned(der, &part)?)
+            self.crt.push(v)
+            at = part.next
+        }
+        let _ = rsa.PrivateKey.new(self.modulus.items(), self.publicExponent.items(), self.privateExponent.items())?
+        self.kind = KeyKind.Rsa
+    }
+
+    // ECPrivateKey: SEQUENCE { 1, OCTET STRING key, [0] curve OID, [1] public key }
+    function readEc(mut self, der: &[]u8, outerCurve: &str): ! {
+        let s = asn1.expect(der, 0, der.len(), asn1.SEQUENCE)?
+        let version = asn1.expect(der, s.start, s.end, asn1.INTEGER)?
+        let key = asn1.expect(der, version.next, s.end, asn1.OCTET_STRING)?
+        var curve = string.from(outerCurve)
+        var at = key.next
+        while at < s.end {
+            let field = asn1.read(der, at, s.end)?
+            if field.tag == asn1.context(0) {
+                let o = asn1.expect(der, field.start, field.end, asn1.OID)?
+                curve = asn1.oid(der, &o)?
+            }
+            at = field.next
+        }
+        var c = Curve.P256
+        if curve.text() == "1.2.840.10045.3.1.7" {
+            self.kind = KeyKind.EcP256
+        } else if curve.text() == "1.3.132.0.34" {
+            self.kind = KeyKind.EcP384
+            c = Curve.P384
+        } else if curve.text() == "1.3.132.0.35" {
+            self.kind = KeyKind.EcP521
+            c = Curve.P521
+        } else {
+            return error(Error.of(ErrorKind.Unsupported, "an EC key on curve {curve}"))
+        }
+        let size = ecdsa.size(c)
+        let raw = &der[key.start..key.end]
+        if raw.len() > size { return error(Error.of(ErrorKind.InvalidData, "an EC private key that is too long")) }
+        for i in 0..size - raw.len() { self.secret.push(0) }
+        self.secret.pushAll(raw)
+        self.point = ecdsa.publicKeyOf(c, self.secret.items())?
+    }
+
+    function drop(mut self) {
+        bytes.wipe(self.secret.itemsMut())
+        bytes.wipe(self.privateExponent.itemsMut())
+        for i in 0..self.crt.len() { bytes.wipe(self.crt.itemsMut()[i].itemsMut()) }
+    }
+}
+
+function text_contains(t: &str, part: &str): bool {
+    if part.len() > t.len() { return false }
+    for i in 0..t.len() - part.len() + 1 {
+        if isAt(t, i, part) { return true }
+    }
+    return false
+}

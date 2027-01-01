@@ -1,0 +1,275 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// RSA signatures (RFC 8017): checking PKCS #1 v1.5 (most certificates) and PSS (TLS 1.3's
+// rsa_pss_rsae_*); making PSS signatures (PrivateKey.signPss), with the private exponent in
+// constant time (bignum.Modulus.powSecret) and each signature checked before it is given.
+//
+//     import core.crypto.rsa { PublicKey }
+//     let key = PublicKey.new(modulus, exponent)?        // big-endian bytes
+//     let digest = sha256.hash(message)
+//     if key.verifyPkcs1(Algorithm.Sha256, &digest, signature) { ... }
+//     if key.verifyPss(Algorithm.Sha256, &digest, signature) { ... }   // salt as long as the hash
+//     let secret = key.encryptOaep(Algorithm.Sha256, message, random.bytes(32).items())?
+//
+// A public key from a PEM file: core.keys.rsaPublicKeyFromPem.
+
+import alloc.list { List }
+import core.bytes
+import core.crypto.bignum { Natural, Modulus }
+import core.crypto.hash { Algorithm, Hasher }
+import core.crypto.hash
+
+public struct PublicKey {
+    modulus: Modulus
+    exponent: Natural
+    size: usize // the modulus in bytes
+
+    // `modulus` and `exponent` as big-endian bytes. The modulus must have 1024 to 16384
+    // bits; the exponent must be odd and more than 1.
+    public function new(modulus: &[]u8, exponent: &[]u8): PublicKey! {
+        let n = Natural.fromBytes(modulus)
+        let e = Natural.fromBytes(exponent)
+        if n.bitLength() < 1024 || n.bitLength() > 16384 {
+            return error(Error.of(ErrorKind.InvalidInput, "an RSA modulus of {n.bitLength()} bits is not allowed (1024 to 16384)"))
+        }
+        if !e.isOdd() || e.bitLength() < 2 || e.compare(&n) >= 0 {
+            return error(Error.of(ErrorKind.InvalidInput, "the RSA exponent is not valid"))
+        }
+        let size = (n.bitLength() + 7) / 8
+        return PublicKey { modulus: Modulus.new(&n)?, exponent: e, size: size }
+    }
+
+    // The size of the modulus, in bits.
+    public function bits(self): usize { return self.modulus.value().bitLength() }
+
+    // Whether `signature` is a PKCS #1 v1.5 signature of `digest` (made by `algorithm`).
+    public function verifyPkcs1(self, algorithm: Algorithm, digest: &[]u8, signature: &[]u8): bool {
+        if digest.len() != hash.size(algorithm) { return false }
+        var em: List[u8] = List.new()
+        if !self.open(signature, self.size, &mut em) { return false }
+        // 00 01 FF .. FF 00 DigestInfo digest
+        let prefix = digestInfo(algorithm)
+        let t = prefix.len() + digest.len()
+        if self.size < t + 11 { return false }
+        var expected: List[u8] = List.withCapacity(self.size)
+        expected.push(0)
+        expected.push(1)
+        for i in 0..self.size - t - 3 { expected.push(0xFF) }
+        expected.push(0)
+        expected.pushAll(prefix)
+        expected.pushAll(digest)
+        return bytes.equal(em.items(), expected.items())
+    }
+
+    // Whether `signature` is a PSS signature of `digest`, with MGF1 of the same hash and a
+    // salt as long as the digest (what TLS 1.3 and most certificates use).
+    public function verifyPss(self, algorithm: Algorithm, digest: &[]u8, signature: &[]u8): bool {
+        return self.verifyPssSalt(algorithm, digest, signature, hash.size(algorithm))
+    }
+
+    // PSS with a salt of `saltLength` bytes.
+    public function verifyPssSalt(self, algorithm: Algorithm, digest: &[]u8, signature: &[]u8, saltLength: usize): bool {
+        let h = hash.size(algorithm)
+        if digest.len() != h { return false }
+        let emBits = self.bits() - 1
+        let emLen = (emBits + 7) / 8
+        if emLen < h + saltLength + 2 { return false }
+        var full: List[u8] = List.new()
+        if !self.open(signature, self.size, &mut full) { return false }
+        // with emLen = size - 1 the first byte must be zero
+        if full.len() > emLen {
+            if full.items()[0] != 0 { return false }
+        }
+        let em = &full.items()[full.len() - emLen..]
+        if em[emLen - 1] != 0xBC { return false }
+        let dbLen = emLen - h - 1
+        let masked = &em[0..dbLen]
+        let hashed = &em[dbLen..dbLen + h]
+        let topBits = (8 * emLen - emBits) as u32
+        let topMask = (0xFFu32 >> topBits) as u8
+        if (masked[0] & !topMask) != 0 { return false }
+        var db: List[u8] = List.new()
+        mgf1(algorithm, hashed, dbLen, &mut db)
+        for i in 0..dbLen { db.set(i, db.items()[i] ^ masked[i]) }
+        db.set(0, db.items()[0] & topMask)
+        let ps = dbLen - saltLength - 1
+        for i in 0..ps { if db.items()[i] != 0 { return false } }
+        if db.items()[ps] != 1 { return false }
+        var mPrime = Hasher.new(algorithm)
+        let zeros: [8]u8 = [0; 8]
+        mPrime.update(&zeros)
+        mPrime.update(digest)
+        mPrime.update(&db.items()[dbLen - saltLength..])
+        let check = mPrime.finish()
+        return bytes.equal(check.items(), hashed)
+    }
+
+    // `message` encrypted with OAEP (RFC 8017 7.1; MGF1 and the label's hash are `algorithm`,
+    // the label is empty). `seed`: as many random bytes as the hash's size (std.random). The
+    // message can be at most the key's size - 2 * the hash's size - 2 bytes.
+    public function encryptOaep(self, algorithm: Algorithm, message: &[]u8, seed: &[]u8): List[u8]! {
+        let h = hash.size(algorithm)
+        let k = self.size
+        if seed.len() != h { return error(Error.of(ErrorKind.InvalidInput, "RSA-OAEP: the seed must be {h} bytes")) }
+        if message.len() + 2 * h + 2 > k { return error(Error.of(ErrorKind.InvalidInput, "RSA-OAEP: the message is too long for this key")) }
+        // DB = hash("") || zeros || 01 || message
+        var db: List[u8] = List.withCapacity(k - h - 1)
+        let empty = hash.digest(algorithm, &[])
+        db.pushAll(empty.items())
+        while db.len() < k - h - 1 - message.len() - 1 { db.push(0) }
+        db.push(1)
+        db.pushAll(message)
+        var dbMask: List[u8] = List.new()
+        mgf1(algorithm, seed, db.len(), &mut dbMask)
+        for i in 0..db.len() { db.set(i, db.items()[i] ^ dbMask.items()[i]) }
+        var seedMask: List[u8] = List.new()
+        mgf1(algorithm, db.items(), h, &mut seedMask)
+        var em: List[u8] = List.withCapacity(k)
+        em.push(0)
+        for i in 0..h { em.push(seed[i] ^ seedMask.items()[i]) }
+        em.pushAll(db.items())
+        let m = Natural.fromBytes(em.items())
+        let c = self.modulus.leave(&self.modulus.pow(&self.modulus.enter(&m), &self.exponent))
+        var out: List[u8] = List.new()
+        let _ = c.toBytes(k, &mut out)
+        return out
+    }
+
+    // signature^e mod n into `out` as `size` bytes; false if the signature is not valid.
+    function open(self, signature: &[]u8, size: usize, out: &mut List[u8]): bool {
+        if signature.len() != self.size { return false }
+        let s = Natural.fromBytes(signature)
+        if s.compare(self.modulus.value()) >= 0 { return false }
+        let a = self.modulus.enter(&s)
+        let m = self.modulus.leave(&self.modulus.pow(&a, &self.exponent))
+        return m.toBytes(size, out)
+    }
+}
+
+// MGF1 (RFC 8017 B.2.1): `length` bytes of mask from `seed`.
+function mgf1(algorithm: Algorithm, seed: &[]u8, length: usize, out: &mut List[u8]) {
+    var counter: u32 = 0
+    while out.len() < length {
+        var h = Hasher.new(algorithm)
+        h.update(seed)
+        var c: [4]u8 = [0; 4]
+        bytes.putU32Be(&mut c, 0, counter)
+        h.update(&c)
+        let d = h.finish()
+        for b in d { if out.len() < length { out.push(b) } }
+        counter += 1
+    }
+}
+
+// The DER DigestInfo before the digest (RFC 8017 9.2, note 1).
+function digestInfo(algorithm: Algorithm): &[]u8 {
+    return match algorithm {
+        .Sha256 => &SHA256_INFO[0..19],
+        .Sha384 => &SHA384_INFO[0..19],
+        .Sha512 => &SHA512_INFO[0..19],
+        .Sha1 => &SHA1_INFO[0..15],
+    }
+}
+
+const SHA1_INFO: [15]u8 = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14]
+const SHA256_INFO: [19]u8 = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+const SHA384_INFO: [19]u8 = [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]
+const SHA512_INFO: [19]u8 = [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+
+// An RSA private key: the modulus, the public and the private exponent.
+public struct PrivateKey {
+    public key: PublicKey
+    d: Natural
+    crt: List[Natural]   // p, q, d mod (p-1), d mod (q-1), 1/q mod p: about 3 times faster; empty if not known
+
+    // From big-endian bytes (as a PKCS #1 file has them).
+    public function new(modulus: &[]u8, publicExponent: &[]u8, privateExponent: &[]u8): PrivateKey! {
+        let key = PublicKey.new(modulus, publicExponent)?
+        let d = Natural.fromBytes(privateExponent)
+        if d.isZero() || d.compare(key.modulus.value()) >= 0 { return error(Error.of(ErrorKind.InvalidInput, "the RSA private exponent is not valid")) }
+        return PrivateKey { key: key, d: d, crt: List.new() }
+    }
+
+    // With the primes and the CRT values a PKCS #1 key also has (big-endian bytes): signing
+    // is then about 3 times faster. Wrong values are refused when the first signature does
+    // not check.
+    public function withCrt(move self, p: &[]u8, q: &[]u8, dp: &[]u8, dq: &[]u8, qinv: &[]u8): PrivateKey {
+        var k = self
+        let parts: [5]&[]u8 = [p, q, dp, dq, qinv]
+        for part in parts {
+            let n = Natural.fromBytes(part)
+            if n.isZero() { k.crt.clear(); return k }
+            k.crt.push(n)
+        }
+        // p and q odd, and p q the size of n
+        let bits = k.crt.items()[0].bitLength() + k.crt.items()[1].bitLength()
+        if !k.crt.items()[0].isOdd() || !k.crt.items()[1].isOdd() || bits < k.key.bits() || bits > k.key.bits() + 1 {
+            k.crt.clear()
+        }
+        return k
+    }
+
+    // x^d mod n: with the CRT when it is known, in constant time.
+    function power(self, x: &Natural): Natural {
+        let m = &self.key.modulus
+        if self.crt.len() == 5 {
+            if let r = self.powerCrt(x) { return r }
+        }
+        return m.leave(&m.powSecret(&m.enter(x), &self.d, m.value().bitLength()))
+    }
+
+    function powerCrt(self, x: &Natural): Natural? {
+        let c = self.crt.items()
+        let mp = Modulus.new(&c[0]) or err { return null }
+        let mq = Modulus.new(&c[1]) or err { return null }
+        let n = &self.key.modulus
+        let m1 = mp.leave(&mp.powSecret(&mp.enterWide(x), &c[2], c[0].bitLength()))
+        let m2 = mq.leave(&mq.powSecret(&mq.enterWide(x), &c[3], c[1].bitLength()))
+        // h = qinv (m1 - m2) mod p; the result m2 + h q, below n
+        let difference = mp.sub(&mp.enterWide(&m1), &mp.enterWide(&m2))
+        let h = mp.leave(&mp.mul(&mp.enterWide(&c[4]), &difference))
+        let sum = n.add(&n.enter(&m2), &n.mul(&n.enter(&h), &n.enter(&c[1])))
+        return n.leave(&sum)
+    }
+
+    // A PSS signature of `digest` (made by `algorithm`), MGF1 with the same hash, the salt
+    // `salt` (random; as long as the digest for TLS).
+    public function signPss(self, algorithm: Algorithm, digest: &[]u8, salt: &[]u8): List[u8]! {
+        let h = hash.size(algorithm)
+        if digest.len() != h { return error(Error.of(ErrorKind.InvalidInput, "the digest is not as long as the hash")) }
+        let emBits = self.key.bits() - 1
+        let emLen = (emBits + 7) / 8
+        if emLen < h + salt.len() + 2 { return error(Error.of(ErrorKind.InvalidInput, "the RSA key is too small for this salt")) }
+        var mPrime = Hasher.new(algorithm)
+        let zeros: [8]u8 = [0; 8]
+        mPrime.update(&zeros)
+        mPrime.update(digest)
+        mPrime.update(salt)
+        let hashed = mPrime.finish()
+        let dbLen = emLen - h - 1
+        var db: List[u8] = List.new()
+        for i in 0..dbLen - salt.len() - 1 { db.push(0) }
+        db.push(1)
+        db.pushAll(salt)
+        var mask: List[u8] = List.new()
+        mgf1(algorithm, hashed.items(), dbLen, &mut mask)
+        var em: List[u8] = List.new()
+        for i in 0..dbLen { em.push(db.items()[i] ^ mask.items()[i]) }
+        let topBits = (8 * emLen - emBits) as u32
+        em.set(0, em.items()[0] & (0xFFu32 >> topBits) as u8)
+        em.pushAll(hashed.items())
+        em.push(0xBC)
+        // s = em^d mod n, in constant time
+        let x = Natural.fromBytes(em.items())
+        let sv = self.power(&x)
+        var out: List[u8] = List.new()
+        if !sv.toBytes(self.key.size, &mut out) { return error(Error.of(ErrorKind.Other, "RSA: the signature does not fit")) }
+        // a fault while signing could give away the key: check the signature before giving it
+        if !self.key.verifyPssSalt(algorithm, digest, out.items(), salt.len()) {
+            return error(Error.of(ErrorKind.Other, "RSA: the signature made does not check"))
+        }
+        return out
+    }
+}
+

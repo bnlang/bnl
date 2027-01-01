@@ -1,0 +1,122 @@
+error: `&str` cannot be passed to a C function
+ --> tests/ui/memory_errors.bnl:6:34
+  |
+6 | extern "C" function takesText(s: &str)
+  |                                  ^^^^
+  = help: C has no slices or text: pass the address (`x.ptr()`) and the length (`x.len()`) apart
+
+error: unknown decorator `@windows`
+ --> tests/ui/memory_errors.bnl:8:1
+  |
+8 | @windows
+  | ^^^^^^^^
+  = help: known decorators: `@test`, `@os("...")`, `@arch("...")`, `@chip("...")`, `@link("...")`, `@export`, `@repr("C")`, `@interrupt("...")`
+
+error: `@os` needs a system name: `@os("windows")`, `@os("linux")`, `@os("macos")`, `@os("none")` (a microcontroller) or `@os("wasi")` (WebAssembly); `@os("!macos")`: every other system
+  --> tests/ui/memory_errors.bnl:11:1
+   |
+11 | @os("mac")
+   | ^^^^^^^^^^
+
+error: `str` has no fixed size, so it cannot be stored directly
+  --> tests/ui/memory_errors.bnl:15:11
+   |
+15 |     text: str
+   |           ^^^
+   = help: use a reference: `&str`
+
+error: cannot change `a[...]`
+  --> tests/ui/memory_errors.bnl:20:5
+   |
+20 |     a[0] = 5
+   |     ^ `a` was declared with `let`
+   = help: declare it with `var a = ...` to make it changeable
+
+error: mismatched types: expected an integer, found `bool`
+  --> tests/ui/memory_errors.bnl:21:21
+   |
+21 |     let mixed = [1, true]
+   |                     ^^^^ this is `bool`, but the first element has a different type
+
+error: the type of an empty array is not known
+  --> tests/ui/memory_errors.bnl:22:16
+   |
+22 |     let none = []
+   |                ^^
+   = help: write the type, e.g. `let a: [0]i32 = []`
+
+error: text (`str`) cannot be indexed by position
+  --> tests/ui/memory_errors.bnl:24:13
+   |
+24 |     let c = s[0]
+   |             ^^^^
+   = note: a character can take several bytes in UTF-8
+   = help: read a byte with `s.bytes()[i]`
+
+error: an integer cannot be indexed
+  --> tests/ui/memory_errors.bnl:26:13
+   |
+26 |     let x = n[0]
+   |             ^^^^
+   = help: indexing works on arrays (`[N]T`) and slices (`&[]T`)
+
+error: a value of type `[3]{integer}` has no method `size`
+  --> tests/ui/memory_errors.bnl:27:15
+   |
+27 |     let t = a.size()
+   |               ^^^^
+   = help: arrays and slices have `len()` and `ptr()`
+
+error: using a pointer with `*` is unsafe
+  --> tests/ui/memory_errors.bnl:29:13
+   |
+29 |     let v = *p
+   |             ^^
+   = help: wrap it in `unsafe { ... }` after checking that the pointer is valid
+
+error: moving a pointer with `add` is unsafe
+  --> tests/ui/memory_errors.bnl:30:13
+   |
+30 |     let q = p.add(1)
+   |             ^^^^^^^^
+   = help: wrap it in `unsafe { ... }`
+
+error: calling the C function `GetTickCount` is unsafe
+  --> tests/ui/memory_errors.bnl:31:17
+   |
+31 |     let ticks = GetTickCount()
+   |                 ^^^^^^^^^^^^^^
+   = help: wrap the call in `unsafe { ... }`, or call a safe Bnlang function that does
+
+error: mismatched types: expected `&mut []i32`, found `&[3]{integer}`
+  --> tests/ui/memory_errors.bnl:33:25
+   |
+33 |     let m: &mut []i32 = r
+   |                         ^ this is `&[3]{integer}`
+
+error: `str` has no fixed size, so it cannot be stored directly
+  --> tests/ui/memory_errors.bnl:34:15
+   |
+34 |     let text: str = *s
+   |               ^^^
+   = help: use a reference: `&str`
+
+error: a position must be an integer, found `&str`
+  --> tests/ui/memory_errors.bnl:35:15
+   |
+35 |     let i = a["0"]
+   |               ^^^
+
+error: mismatched types: expected `*mut i32`, found `&{integer}`
+  --> tests/ui/memory_errors.bnl:41:23
+   |
+41 |     let p: *mut i32 = &x          // `&` is read-only: only *const
+   |                       ^^ this is `&{integer}`
+
+error: mismatched types: expected `*mut i32`, found `&mut i64`
+  --> tests/ui/memory_errors.bnl:43:23
+   |
+43 |     let q: *mut i32 = &mut y      // a different type
+   |                       ^^^^^^ this is `&mut i64`
+
+bnl0: 18 errors

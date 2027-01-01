@@ -1,0 +1,25 @@
+a + b + c
+x, y, z | BNLANG বাংলা | ababab | 2 | [hi ]
+parsed -1.25
+true true
+min 3 max 2.5 clamp 10 abs 4 2.5
+sqrt 1.414214 12.0 floor -3.0 ceil 3.0 round -3.0
+exp 2.718282 log 1.0 log10 3.0 pow 1024.0 1.414214
+sin 0.5 cos 0.5 tan 1.0 atan2 3.141593
+asin 3.141593 acos 3.141593 nan true inf true
+verbose true out x.txt level 3 rest [in1.txt - -not-option]
+unknown --bogus
+true true true true
+apples 3
+3 true false
+apple still usable, apple
+apple banana fig pear
+Karim 25; Mina 31; Rahim 40; 
+a=3 b=0 size=2
+[3.14] [   3.142] [-3.1     ] [000003.14] [2.500]
+[Mina      ] [      Mina] [   Mina   ] [  বাংলা]
+[   42] [42   ] [00042] [-0042] [   big]
+8 chars, 5 in বাংলা
+ক = 2453
+31 true true
+hello

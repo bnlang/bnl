@@ -1,0 +1,75 @@
+// `bnl translate`: keywords and the library's names change; strings, comments (print, for, if)
+// and the program's own names stay.
+import std.fs { readFile }
+import core.text
+
+struct Counter {
+    items: List[i32]
+
+    // its own `push`: stays `push`
+    function push(mut self, x: i32) { self.items.push(x * 2) }
+
+    function total(self): i32 {
+        var sum = 0
+        for x in self.items { sum += x }
+        return sum
+    }
+}
+
+interface Show { function show(self): string }
+
+implement Show for Counter {
+    function show(self): string { return "{self.items.len()} items" }
+}
+
+enum Shape {
+    Circle(r: f64)
+    Square(side: f64)
+}
+
+function area(s: Shape): f64 {
+    return match s {
+        .Circle(r) => 3.0 * r * r,
+        .Square(side) => side * side,
+    }
+}
+
+struct Login {
+    user: string
+    @hidden
+    password: string
+}
+
+@alias("অর্ধেক")
+function half(n: i32): i32! {
+    if n % 2 != 0 { return error("{n} is odd") }
+    return n / 2
+}
+
+// a name of the program that is also a Bangla library name: `println` next to it stays
+function লাইনলিখুন(): bool { return true }
+
+function main() {
+    var names: List[&str] = List.new()
+    names.push("Mina")
+    names.push("Raju")
+    var c = Counter { items: List.new() }
+    c.push(1)
+    for i in 0..names.len() {
+        if names[i] == "Mina" {
+            println("found {names[i]} at {i}, [{text.trim("  x  ")}]")
+            continue
+        }
+    }
+    let t = readFile("none.txt") or err { string.from("none") }
+    let h = half(3) or err {
+        eprintln("error: {err.message}")
+        0
+    }
+    println("{t.len()} {c.show()} {c.total()} {h} {area(Shape.Square(2.0))} {লাইনলিখুন()}")
+    names.clear()
+    while names.len() > 0 { break }
+}
+
+@test
+function halves() { assert(half(4).or(0) == 2) }

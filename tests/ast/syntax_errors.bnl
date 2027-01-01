@@ -1,0 +1,35 @@
+// Syntax errors: each is reported once and parsing goes on. (An unclosed `(` comes last:
+// inside it, line breaks do not end statements.)
+
+function main() {
+    let = 5
+    let x 5
+    if x { } else 5
+    let y = a < b < c
+    let z = (v or { 0 }) + 1
+    let w = v or { 0 } + 1
+    for x on items { }
+    match x { 1 2 }
+    let s = "{a b}"
+    async
+}
+
+struct Broken {
+    field
+    public function f(self) { }
+}
+
+enum E { public A, B(, f64), C }
+
+extern "D" function f()
+implement for X { }
+@os(1) function g() { }
+const = 1
+public implement Area for X { }
+interface I[T] { let x = 1 }
+function h(a: *u8, 1) { }
+
+function last() {
+    foo(1, 2
+    bar()
+}

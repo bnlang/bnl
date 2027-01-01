@@ -1,0 +1,28 @@
+// exit: 1
+// Part of structs.bnl in Bangla.
+
+গঠন Point {
+    x: f64
+    y: f64
+
+    ফাংশন new(x: f64, y: f64): নিজধরন {
+        ফেরত নিজধরন { x, y }
+    }
+
+    ফাংশন lengthSquared(নিজ): f64 {
+        ফেরত নিজ.x * নিজ.x + নিজ.y * নিজ.y
+    }
+
+    ফাংশন moveBy(পরিবর্তনশীল নিজ, dx: f64, dy: f64) {
+        নিজ.x += dx
+        নিজ.y += dy
+    }
+}
+
+ফাংশন main(): i32 {
+    চলক p = Point.new(৩.০, ৪.০)
+    যদি p.lengthSquared() != ২৫.০ { ফেরত ১০ }
+    p.moveBy(১.০, ১.০)
+    যদি p.x != ৪.০ || p.y != ৫.০ { ফেরত ১১ }
+    ফেরত ১
+}

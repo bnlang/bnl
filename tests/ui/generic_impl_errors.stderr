@@ -1,0 +1,14 @@
+error: `Wrap[bool]` does not implement `Describe`, which `T` needs in `show`
+  --> tests/ui/generic_impl_errors.bnl:22:5
+   |
+22 |     show(&Wrap { value: true })
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `Describe` is implemented for `Wrap[T]` only where its type parameters meet their bounds: `bool` does not implement `Describe`
+
+error: a value of type `Wrap[&str]` has no method `describe`
+  --> tests/ui/generic_impl_errors.bnl:24:7
+   |
+24 |     w.describe()
+   |       ^^^^^^^^
+
+bnl0: 2 errors

@@ -1,0 +1,14 @@
+error: a cleanup function must be `function drop(mut self)`
+ --> tests/ui/drop_errors.bnl:9:14
+  |
+9 |     function drop(self) {}
+  |              ^^^^
+  = note: `drop` runs by itself when a value goes away; it takes no other parameters and returns nothing
+
+error: `Handle` cannot be Copy: it, or a part of it, has a cleanup (`drop`), which must run exactly once
+  --> tests/ui/drop_errors.bnl:16:1
+   |
+16 | implement Copy for Handle {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+bnl0: 2 errors

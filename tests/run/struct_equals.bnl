@@ -1,0 +1,27 @@
+// exit: 0
+// `==` on structs, enums with data, arrays and generic structs: part by part.
+struct Point { x: i32, y: i32 }
+struct User { name: string, age: i32, nick: &str?, at: Point }
+enum Shape {
+    Circle(f64)
+    Rect(Point, Point)
+    Empty
+}
+struct Pair[T] { a: T, b: T }
+
+function main() {
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 2 }
+    println("{p == q} {p != q} {p == Point { x: 2, y: 2 }}")
+    let u = User { name: string.from("Rahim"), age: 30, nick: "R", at: p }
+    let v = User { name: string.from("Rahim"), age: 30, nick: "R", at: q }
+    let w = User { name: string.from("Rahim"), age: 30, nick: null, at: q }
+    println("{u == v} {u == w} {u.name}")
+    println("{Shape.Circle(1.0) == Shape.Circle(1.0)} {Shape.Circle(1.0) == Shape.Circle(2.0)} {Shape.Rect(p, q) == Shape.Rect(p, q)} {Shape.Empty == Shape.Circle(0.0)} {Shape.Empty == Shape.Empty}")
+    let a = [p, q]
+    let b = [p, Point { x: 0, y: 0 }]
+    println("{a == a} {a == b}")
+    println("{Pair { a: 1, b: 2 } == Pair { a: 1, b: 2 }}")
+    var l: List[Point] = [p, q]
+    println("{l.contains(&Point { x: 1, y: 2 })} {l.indexOf(&Point { x: 5, y: 2 })}")
+}

@@ -1,0 +1,52 @@
+// Borrows. A borrow lasts until the last use of the reference made from it.
+import alloc.list { List }
+
+struct User {
+    name: string
+    age: i32
+
+    function nameText(self): &str { return self.name.text() }
+}
+
+function longest(a: &str, b: &str): &str { return if a.len() > b.len() { a } else { b } }
+
+function dangling(): &str {
+    let s = string.from("temp")
+    return s.text()
+}
+
+function main() {
+    var x = 5
+    let r = &x
+    x = 6
+    println("{*r}")
+
+    var list: List[i32] = List.new()
+    list.push(list.len() as i32)
+    let first = &list.items()[0]
+    list.push(2)
+    println("{*first}")
+
+    var u = User { name: string.from("Rahim"), age: 3 }
+    let n = u.nameText()
+    u.name = string.from("Karim")
+    println(n)
+
+    var m = 1
+    let a = &mut m
+    let b = &m
+    *a = 2
+    println("{*b}")
+
+    var keep: &str = ""
+    {
+        let inner = string.from("inner")
+        keep = inner.text()
+    }
+    println(keep)
+
+    let s1 = string.from("long one")
+    let l = longest(s1.text(), "x")
+    let moved = s1
+    println(l)
+}

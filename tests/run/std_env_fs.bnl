@@ -1,0 +1,43 @@
+// exit: 0
+// std.path, std.time, std.env and the folder functions of std.fs.
+import std.path
+import std.time
+import std.env
+import std.fs
+
+function main() {
+    let p = path.join("docs", "notes.tar.gz")
+    println("{p.text()} | {path.fileName(p.text())} | {path.extension(p.text())} | {path.stem(p.text())} | {path.parent(p.text())}")
+    println("{path.parent("/c")} | {path.parent("C:\\x")} | [{path.parent("c.txt")}] | {path.fileName("a/b/")} | [{path.extension(".gitignore")}]")
+    for part in path.parts("a//b\\c") { print("{part},") }
+    println("")
+    let j = path.join("a/", "C:\\abs")
+    println(j.text())
+
+    let start = time.now()
+    time.sleep(120)
+    let ms = start.elapsedMillis()
+    println("slept ok {ms >= 100 && ms < 1000}")
+    println("unix ok {time.unixSeconds() > 1700000000}")
+
+    env.set("BNL_TEST_VAR", "হ্যালো") or err { println("set failed") }
+    if let v = env.get("BNL_TEST_VAR") { println("var {v.text()}") }
+    println("missing {env.get("BNL_NO_SUCH_VAR") == null}")
+    let here = env.currentDir() or err { string.from("?") }
+    fs.createDirAll("build/tmp_std_test/a/b") or err { println("createDirAll failed") }
+    println("isDir {fs.isDir("build/tmp_std_test/a/b")} {fs.isFile("build/tmp_std_test/a/b")}")
+    fs.writeFile("build/tmp_std_test/a/b/f.txt", "12345") or err { println("write failed") }
+    let size = fs.fileSize("build/tmp_std_test/a/b/f.txt") or err { 0 }
+    println("size {size}")
+    fs.rename("build/tmp_std_test/a/b/f.txt", "build/tmp_std_test/a/g.txt") or err { println("rename failed") }
+    println("moved {fs.isFile("build/tmp_std_test/a/g.txt")} {fs.exists("build/tmp_std_test/a/b/f.txt")}")
+    env.setCurrentDir("build/tmp_std_test") or err { println("cd failed") }
+    println("cd {fs.isFile("a/g.txt")}")
+    env.setCurrentDir(here.text()) or err { println("cd back failed") }
+    fs.removeDir("build/tmp_std_test/a") or err { println("removeDir non-empty: {err.message}") }
+    fs.remove("build/tmp_std_test/a/g.txt") or err { println("remove failed") }
+    fs.removeDir("build/tmp_std_test/a/b") or err { println("rm b failed") }
+    fs.removeDir("build/tmp_std_test/a") or err { println("rm a failed") }
+    fs.removeDir("build/tmp_std_test") or err { println("rm s1 failed") }
+    println("gone {fs.exists("build/tmp_std_test")}")
+}

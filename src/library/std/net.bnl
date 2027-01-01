@@ -1,0 +1,1218 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Networking: TCP, UDP, local sockets and name lookups. Connections are core.io Readers and
+// Writers.
+//
+//     import std.net { TcpStream, TcpListener }
+//     import core.io { BufferedReader, writeText }
+//
+//     var conn = TcpStream.connect("example.com:80")?
+//     writeText(&mut conn, "HEAD / HTTP/1.0\r\nHost: example.com\r\n\r\n")?
+//     var reply = BufferedReader.new(conn)
+//     var line = string.new()
+//     while reply.readLine(&mut line)? { println(line.text()) }
+//
+//     var server = TcpListener.bind("127.0.0.1:8080")?    // "0.0.0.0:8080": every network
+//     for {
+//         var client = server.accept()?
+//         thread.spawn(move () => serve(client))              // one thread per connection
+//     }
+//
+// Addresses are "host:port" ("example.com:443", "[::1]:8080"). Calls block; `connectTimeout`
+// and `setReadTimeout` / `setWriteTimeout` limit them (then ErrorKind.TimedOut).
+// On Linux, names are looked up without a C library: /etc/hosts, then resolv.conf's servers.
+//
+// The system calls are in std/net/: windows, linux, macos, addrinfo (getaddrinfo, for
+// Windows and macOS), and names (looking up names without a C library, and SRV, TXT and MX
+// records).
+
+import alloc.list { List }
+import core.io { Reader, Writer }
+import core.bytes
+import std.time { Duration }
+import std.task
+import core.future { suspendNow }
+import std.time
+import std.fs
+public import std.net.names { lookupSrv, lookupTxt, lookupMx }
+import std.net.windows {
+    AF_INET6, IN_PROGRESS, SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR, connectOutcome, errorKind,
+    familyOf, putFamily, systemAccept, systemAddress, systemBind, systemClose, systemConnect,
+    systemListen, systemLookup, systemPoll, systemReceive, systemReceiveFrom, systemSend,
+    systemSendTo, systemSetBlocking, systemSetOption, systemShutdown, systemSocket, udpQuirks,
+}
+import std.net.linux {
+    AF_INET6, IN_PROGRESS, SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR, connectOutcome, errorKind,
+    familyOf, putFamily, systemAccept, systemAddress, systemBind, systemClose, systemConnect,
+    systemListen, systemLookup, systemPoll, systemReceive, systemReceiveFrom, systemSend,
+    systemSendTo, systemSetBlocking, systemSetOption, systemShutdown, systemSocket, udpQuirks,
+}
+import std.net.macos {
+    AF_INET6, IN_PROGRESS, SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR, connectOutcome, errorKind,
+    familyOf, putFamily, systemAccept, systemAddress, systemBind, systemClose, systemConnect,
+    systemListen, systemLookup, systemPoll, systemReceive, systemReceiveFrom, systemSend,
+    systemSendTo, systemSetBlocking, systemSetOption, systemShutdown, systemSocket, udpQuirks,
+}
+
+// ---- Addresses ----------------------------------------------------------------------
+
+// An IP address: IPv4 (192.168.1.10) or IPv6 (2001:db8::1).
+public struct IpAddress {
+    octets: [16]u8 // IPv4: the first 4
+    six: bool
+    scope: u32     // IPv6: the network interface, for fe80:: addresses ("fe80::1%3"); else 0
+
+    public function v4(a: u8, b: u8, c: u8, d: u8): IpAddress {
+        var o: [16]u8 = [0; 16]
+        o[0] = a
+        o[1] = b
+        o[2] = c
+        o[3] = d
+        return IpAddress { octets: o, six: false, scope: 0 }
+    }
+
+    public function v6(octets: [16]u8): IpAddress {
+        return IpAddress { octets: octets, six: true, scope: 0 }
+    }
+
+    // 127.0.0.1 and ::1: this computer.
+    public function localhost(): IpAddress { return IpAddress.v4(127, 0, 0, 1) }
+    public function localhostV6(): IpAddress {
+        var o: [16]u8 = [0; 16]
+        o[15] = 1
+        return IpAddress.v6(o)
+    }
+
+    // 0.0.0.0 and ::, which a server binds to for every network of the computer.
+    public function any(): IpAddress { return IpAddress.v4(0, 0, 0, 0) }
+    public function anyV6(): IpAddress { return IpAddress.v6([0; 16]) }
+
+    // "192.168.1.10", "::1", "2001:db8::1", "fe80::1%3", "::ffff:1.2.3.4". Fails with
+    // InvalidInput if it is not an IP address (a host name is not: see `lookup`).
+    public function parse(text: &str): IpAddress! {
+        if let ip = parseIp(text.bytes()) { return ip }
+        return error(Error.of(ErrorKind.InvalidInput, "not an IP address: {text}"))
+    }
+
+    public function isV4(self): bool { return !self.six }
+    public function isV6(self): bool { return self.six }
+
+    public function bytes(self): &[]u8 { return &self.octets[0..(if self.six { 16 } else { 4 })] }
+
+    // 127.x.x.x or ::1.
+    public function isLoopback(self): bool {
+        if !self.six { return self.octets[0] == 127 }
+        for i in 0..15 {
+            if self.octets[i] != 0 { return false }
+        }
+        return self.octets[15] == 1
+    }
+
+    public function isUnspecified(self): bool {
+        for b in self.bytes() {
+            if b != 0 { return false }
+        }
+        return true
+    }
+
+    public function equals(self, other: IpAddress): bool {
+        return self.six == other.six && bytes.equal(self.bytes(), other.bytes()) && self.scope == other.scope
+    }
+}
+
+implement Display for IpAddress {
+    function format(self, out: &mut string) {
+        let o = &self.octets
+        if !self.six {
+            out.add(o[0])
+            for i in 1..4 {
+                out.pushByte('.' as u8)
+                out.add(o[i])
+            }
+            return
+        }
+        // ::ffff:1.2.3.4, an IPv4 address in IPv6
+        var mapped = o[10] == 0xFF && o[11] == 0xFF
+        for i in 0..10 {
+            if o[i] != 0 { mapped = false }
+        }
+        if mapped {
+            out.push("::ffff:")
+            out.add(o[12])
+            for i in 13..16 {
+                out.pushByte('.' as u8)
+                out.add(o[i])
+            }
+            return
+        }
+        // RFC 5952: the longest run of 2 or more zero groups becomes "::"
+        var words: [8]u16 = [0; 8]
+        for i in 0..8 { words[i] = (o[2 * i] as u16 << 8) | o[2 * i + 1] as u16 }
+        var bestAt: usize = 8
+        var bestLength: usize = 1
+        var i: usize = 0
+        while i < 8 {
+            if words[i] != 0 {
+                i += 1
+                continue
+            }
+            var j = i
+            while j < 8 && words[j] == 0 { j += 1 }
+            if j - i > bestLength {
+                bestAt = i
+                bestLength = j - i
+            }
+            i = j
+        }
+        var k: usize = 0
+        while k < 8 {
+            if k == bestAt {
+                out.push("::")
+                k += bestLength
+                continue
+            }
+            if k > 0 && k != bestAt + bestLength { out.pushByte(':' as u8) }
+            pushHex(out, words[k])
+            k += 1
+        }
+        if self.scope != 0 {
+            out.pushByte('%' as u8)
+            out.add(self.scope)
+        }
+    }
+}
+
+function pushHex(out: &mut string, w: u16) {
+    let digits = "0123456789abcdef".bytes()
+    var started = false
+    var shift: i32 = 12
+    while shift >= 0 {
+        let d = (w >> shift as u16) & 15
+        if d != 0 || started || shift == 0 {
+            out.pushByte(digits[d as usize])
+            started = true
+        }
+        shift -= 4
+    }
+}
+
+// An IP address and a port: where a connection goes, or what a server listens on.
+public struct SocketAddress {
+    public ip: IpAddress
+    public port: u16
+
+    public function new(ip: IpAddress, port: u16): SocketAddress {
+        return SocketAddress { ip: ip, port: port }
+    }
+
+    // "192.168.1.10:80", "[::1]:8080" (IP addresses only: `resolve` looks names up).
+    public function parse(text: &str): SocketAddress! {
+        var host = string.new()
+        let port = splitHostPort(text, &mut host)?
+        if let ip = parseIp(host.bytes()) { return SocketAddress { ip: ip, port: port } }
+        return error(Error.of(ErrorKind.InvalidInput, "not an IP address and port: {text}"))
+    }
+}
+
+implement Display for SocketAddress {
+    function format(self, out: &mut string) {
+        if self.ip.six { out.pushByte('[' as u8) }
+        self.ip.format(out)
+        if self.ip.six { out.pushByte(']' as u8) }
+        out.pushByte(':' as u8)
+        out.add(self.port)
+    }
+}
+
+// Splits "host:port" ("[v6]:port"); the host goes to `host` (may be empty: ":8080").
+function splitHostPort(text: &str, host: &mut string): u16! {
+    let t = text.bytes()
+    var portAt: usize = 0
+    if t.len() > 0 && t[0] == '[' as u8 {
+        var close: usize = 0
+        for i in 1..t.len() {
+            if t[i] == ']' as u8 && close == 0 { close = i }
+        }
+        if close == 0 || close + 1 >= t.len() || t[close + 1] != ':' as u8 { return error(badAddress(text)) }
+        for i in 1..close { host.pushByte(t[i]) }
+        portAt = close + 2
+    } else {
+        var colon = t.len()
+        var colons = 0
+        for i in 0..t.len() {
+            if t[i] == ':' as u8 {
+                colon = i
+                colons += 1
+            }
+        }
+        if colons == 0 { return error(Error.of(ErrorKind.InvalidInput, "no port in `{text}` (write host:port)")) }
+        if colons > 1 { return error(Error.of(ErrorKind.InvalidInput, "an IPv6 address with a port is written in brackets: [::1]:80")) }
+        for i in 0..colon { host.pushByte(t[i]) }
+        portAt = colon + 1
+    }
+    let digits = &t[portAt..]
+    if digits.len() == 0 || digits.len() > 5 { return error(badAddress(text)) }
+    var port: u32 = 0
+    for c in digits {
+        if c < '0' as u8 || c > '9' as u8 { return error(badAddress(text)) }
+        port = port * 10 + (c - '0' as u8) as u32
+    }
+    if port > 65535 { return error(Error.of(ErrorKind.InvalidInput, "the port must be 0 to 65535: {text}")) }
+    return port as u16
+}
+
+function badAddress(text: &str): Error {
+    return Error.of(ErrorKind.InvalidInput, "not a host and port: `{text}` (write host:port)")
+}
+
+function parseIp(t: &[]u8): IpAddress? {
+    var o: [16]u8 = [0; 16]
+    if parseV4(t, &mut o) { return IpAddress { octets: o, six: false, scope: 0 } }
+    var end = t.len()
+    var scope: u32 = 0
+    for i in 0..t.len() {
+        if t[i] == '%' as u8 && end == t.len() { end = i }
+    }
+    if end < t.len() { // fe80::1%3: the interface number
+        if end + 1 == t.len() { return null }
+        for c in &t[end + 1..] {
+            if c < '0' as u8 || c > '9' as u8 || scope > 100000000 { return null }
+            scope = scope * 10 + (c - '0' as u8) as u32
+        }
+    }
+    if parseV6(&t[0..end], &mut o) { return IpAddress { octets: o, six: true, scope: scope } }
+    return null
+}
+
+// a.b.c.d (each 0 to 255, no 0 before other digits) into out[0..4].
+function parseV4(t: &[]u8, out: &mut [16]u8): bool {
+    var part: usize = 0
+    var i: usize = 0
+    while part < 4 {
+        var value: u32 = 0
+        var digits = 0
+        let start = i
+        while i < t.len() && t[i] >= '0' as u8 && t[i] <= '9' as u8 && digits < 4 {
+            value = value * 10 + (t[i] - '0' as u8) as u32
+            i += 1
+            digits += 1
+        }
+        if digits == 0 || digits > 3 || value > 255 || (digits > 1 && t[start] == '0' as u8) { return false }
+        out[part] = value as u8
+        part += 1
+        if part < 4 {
+            if i >= t.len() || t[i] != '.' as u8 { return false }
+            i += 1
+        }
+    }
+    return i == t.len()
+}
+
+function parseV6(t: &[]u8, out: &mut [16]u8): bool {
+    var words: [8]u16 = [0; 8]
+    var count: usize = 0
+    var gap: usize = 99 // where "::" is, in words
+    var i: usize = 0
+    if t.len() >= 2 && t[0] == ':' as u8 && t[1] == ':' as u8 {
+        gap = 0
+        i = 2
+    }
+    while i < t.len() {
+        // an IPv4 address at the end: ::ffff:1.2.3.4
+        var dot = false // the last group, with dots: an IPv4 address
+        for k in i..t.len() {
+            if t[k] == '.' as u8 { dot = true }
+            if t[k] == ':' as u8 {
+                dot = false
+                break
+            }
+        }
+        if dot {
+            var v4: [16]u8 = [0; 16]
+            if count > 6 || !parseV4(&t[i..], &mut v4) { return false }
+            words[count] = (v4[0] as u16 << 8) | v4[1] as u16
+            words[count + 1] = (v4[2] as u16 << 8) | v4[3] as u16
+            count += 2
+            break
+        }
+        var w: u32 = 0
+        var digits = 0
+        while i < t.len() && digits < 5 {
+            let v = hexValue(t[i])
+            if v > 15 { break }
+            w = w * 16 + v as u32
+            i += 1
+            digits += 1
+        }
+        if digits == 0 || digits > 4 || count == 8 { return false }
+        words[count] = w as u16
+        count += 1
+        if i == t.len() { break }
+        if t[i] != ':' as u8 { return false }
+        i += 1
+        if i < t.len() && t[i] == ':' as u8 {
+            if gap != 99 { return false }
+            gap = count
+            i += 1
+        } else if i == t.len() {
+            return false // "1:2:" ends with one colon
+        }
+    }
+    var full: [8]u16 = [0; 8]
+    if gap == 99 {
+        if count != 8 { return false }
+        full = words
+    } else {
+        if count > 7 { return false }
+        for k in 0..gap { full[k] = words[k] }
+        let after = count - gap
+        for k in 0..after { full[8 - after + k] = words[gap + k] }
+    }
+    for k in 0..8 {
+        out[2 * k] = (full[k] >> 8) as u8
+        out[2 * k + 1] = full[k] as u8
+    }
+    return true
+}
+
+function hexValue(c: u8): u8 {
+    if c >= '0' as u8 && c <= '9' as u8 { return c - '0' as u8 }
+    if c >= 'a' as u8 && c <= 'f' as u8 { return c - 'a' as u8 + 10 }
+    if c >= 'A' as u8 && c <= 'F' as u8 { return c - 'A' as u8 + 10 }
+    return 255
+}
+
+// ---- Looking up names ------------------------------------------------------------------
+
+// The IP addresses of a host name ("example.com"); an IP address gives itself. IPv4
+// addresses come first. Fails with HostNotFound if the name has none.
+public function lookup(host: &str): List[IpAddress]! {
+    var out: List[IpAddress] = List.new()
+    if let ip = parseIp(host.bytes()) {
+        out.push(ip)
+        return out
+    }
+    if host.len() == 0 || host.len() > 253 { return error(Error.of(ErrorKind.InvalidInput, "not a host name: `{host}`")) }
+    if lowerEquals(host, "localhost") {
+        out.push(IpAddress.localhost())
+        out.push(IpAddress.localhostV6())
+        return out
+    }
+    systemLookup(host, &mut out)?
+    if out.len() == 0 { return error(Error.of(ErrorKind.HostNotFound, "no address for {host}")) }
+    // IPv4 first: a computer without IPv6 is more common than one without IPv4
+    var sorted: List[IpAddress] = List.withCapacity(out.len())
+    for ip in out {
+        if !ip.six { sorted.push(ip) }
+    }
+    for ip in out {
+        if ip.six { sorted.push(ip) }
+    }
+    return sorted
+}
+
+// The addresses of "host:port" ("example.com:443", "[::1]:80", ":8080" for this computer).
+public function resolve(address: &str): List[SocketAddress]! {
+    return resolveFor(address, false)?
+}
+
+// listening: an empty host is every network (0.0.0.0), else this computer (127.0.0.1).
+function resolveFor(address: &str, listening: bool): List[SocketAddress]! {
+    var host = string.new()
+    let port = splitHostPort(address, &mut host)?
+    var out: List[SocketAddress] = List.new()
+    if host.len() == 0 {
+        out.push(SocketAddress { ip: if listening { IpAddress.any() } else { IpAddress.localhost() }, port: port })
+        return out
+    }
+    let ips = lookup(host.text())?
+    for ip in ips { out.push(SocketAddress { ip: ip, port: port }) }
+    return out
+}
+
+function lowerEquals(a: &str, b: &str): bool {
+    if a.len() != b.len() { return false }
+    let x = a.bytes()
+    let y = b.bytes()
+    for i in 0..x.len() {
+        let c = if x[i] >= 'A' as u8 && x[i] <= 'Z' as u8 { x[i] + 32 } else { x[i] }
+        let d = if y[i] >= 'A' as u8 && y[i] <= 'Z' as u8 { y[i] + 32 } else { y[i] }
+        if c != d { return false }
+    }
+    return true
+}
+
+// ---- TCP ------------------------------------------------------------------------------
+
+const AF_INET: i32 = 2
+const SOCK_STREAM: i32 = 1
+const SOCK_DGRAM: i32 = 2
+const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
+
+// A TCP connection: a Reader and a Writer of bytes. Closed when it goes away (or `close()`).
+public struct TcpStream {
+    handle: isize      // -1 once closed
+    readTimeout: i64   // milliseconds; -1: none
+    writeTimeout: i64
+
+    // Connects to "host:port", trying each address of the host until one answers.
+    public function connect(address: &str): TcpStream! {
+        return connectWithin(address, null)?
+    }
+
+    // The same, giving up on each address after `timeout` (TimedOut).
+    public function connectTimeout(address: &str, timeout: Duration): TcpStream! {
+        return connectWithin(address, timeout)?
+    }
+
+    // Connects to this address (with a time limit, or null: none).
+    public function connectTo(target: SocketAddress, timeout: Duration?): TcpStream! {
+        let h = newSocket(target.ip, SOCK_STREAM)?
+        var s = TcpStream { handle: h, readTimeout: -1, writeTimeout: -1 }
+        connectSocket(h, target, timeout)?
+        return s
+    }
+
+    // Reading fails with TimedOut after `timeout` (null: no limit); the connection stays usable.
+    public function setReadTimeout(mut self, timeout: Duration?) { self.readTimeout = millisOf(timeout) }
+
+    public function setWriteTimeout(mut self, timeout: Duration?) { self.writeTimeout = millisOf(timeout) }
+
+    // Sends small writes at once, instead of waiting a little to put them together
+    // (Nagle's algorithm): for request-and-answer protocols.
+    public function setNoDelay(mut self, on: bool): ! {
+        let r = systemSetOption(self.handle, IPPROTO_TCP, TCP_NODELAY, if on { 1 } else { 0 })
+        if r < 0 { return error(netError(r, "cannot set TCP_NODELAY")) }
+    }
+
+    public function peerAddress(self): SocketAddress! { return addressOf(self.handle, true)? }
+
+    public function localAddress(self): SocketAddress! { return addressOf(self.handle, false)? }
+
+    // The other side reads the end; this side can still read its answer.
+    public function shutdownWrite(mut self): ! {
+        let r = systemShutdown(self.handle, 1)
+        if r < 0 { return error(netError(r, "cannot shut the connection")) }
+    }
+
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    // Moves the connection out into a new TcpStream, leaving this one closed: for code that
+    // holds a connection where it cannot give it away (a closure for a thread).
+    public function take(mut self): TcpStream {
+        let moved = TcpStream { handle: self.handle, readTimeout: self.readTimeout, writeTimeout: self.writeTimeout }
+        self.handle = -1
+        return moved
+    }
+
+    // Something that waits for input on this connection, without using it: one thread waits
+    // with it while another writes. Not for use once the connection is closed.
+    public function readWaiter(self): ReadWaiter { return ReadWaiter { handle: self.handle } }
+
+    function drop(mut self) { self.close() }
+
+    function wait(self, forWrite: bool): ! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the connection is closed")) }
+        waitReady(self.handle, forWrite, if forWrite { self.writeTimeout } else { self.readTimeout })?
+    }
+}
+
+// Waits for input on a connection (TcpStream.readWaiter). It does not own the connection.
+public struct ReadWaiter {
+    handle: isize
+
+    // Whether input came within `timeout` (null: no limit).
+    public function wait(self, timeout: Duration?): bool! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the connection is closed")) }
+        if timeout == null {
+            for {
+                let r = systemPoll(self.handle, false, -1)
+                if r > 0 { return true }
+                if r < 0 && errorKind(r) != ErrorKind.Interrupted { return error(netError(r, "cannot wait for the socket")) }
+            }
+        }
+        waitReady(self.handle, false, millisOf(timeout)) or err {
+            if err.is(ErrorKind.TimedOut) { return false }
+            return error(err)
+        }
+        return true
+    }
+}
+
+implement Reader for TcpStream {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if buffer.len() == 0 { return 0 }
+        self.wait(false)?
+        let n = systemReceive(self.handle, buffer)
+        if n < 0 { return error(netError(n, "cannot read from the connection")) }
+        return n as usize
+    }
+}
+
+implement Writer for TcpStream {
+    function write(mut self, data: &[]u8): usize! {
+        if data.len() == 0 { return 0 }
+        self.wait(true)?
+        let n = systemSend(self.handle, data)
+        if n < 0 { return error(netError(n, "cannot write to the connection")) }
+        return n as usize
+    }
+
+    function flush(mut self): ! {} // TCP sends what it is given
+}
+
+function connectWithin(address: &str, timeout: Duration?): TcpStream! {
+    let targets = resolve(address)?
+    var last = Error.of(ErrorKind.HostNotFound, "no address for {address}")
+    for t in targets {
+        let s = TcpStream.connectTo(t, timeout) or err {
+            last = err
+            continue
+        }
+        return s
+    }
+    return error(last)
+}
+
+function connectSocket(h: isize, target: SocketAddress, timeout: Duration?): ! {
+    var raw: [128]u8 = [0; 128]
+    let n = encodeAddress(target, &mut raw)
+    if let limit = timeout {
+        setBlocking(h, false)?
+        let r = systemConnect(h, &raw[0..n])
+        if r < 0 && 0 - r != IN_PROGRESS { return error(connectError(r, target)) }
+        if r < 0 {
+            let ready = systemPoll(h, true, clampMillis(millisOf(limit)))
+            if ready == 0 { return error(Error.of(ErrorKind.TimedOut, "cannot connect to {target}: timed out")) }
+            if ready < 0 { return error(connectError(ready, target)) }
+            let e = connectOutcome(h)
+            if e < 0 { return error(connectError(e, target)) }
+            if e > 0 { return error(connectError(0 - e, target)) }
+        }
+        setBlocking(h, true)?
+        return
+    }
+    let r = systemConnect(h, &raw[0..n])
+    if r < 0 { return error(connectError(r, target)) }
+}
+
+function connectError(code: isize, target: SocketAddress): Error {
+    let kind = errorKind(code)
+    return Error.of(kind, "cannot connect to {target}: {kindText(kind, code)}")
+}
+
+// A TCP server.
+public struct TcpListener {
+    handle: isize
+
+    // Listens on "host:port": "127.0.0.1:8080" (this computer only), "0.0.0.0:8080" or ":8080"
+    // (every network), "[::]:8080" (IPv6). Port 0: the system chooses one (see localAddress).
+    public function bind(address: &str): TcpListener! {
+        let targets = resolveFor(address, true)?
+        var last = Error.of(ErrorKind.AddressNotAvailable, "no address for {address}")
+        for t in targets {
+            let h = newSocket(t.ip, SOCK_STREAM)?
+            var l = TcpListener { handle: h }
+            if SO_REUSEADDR != 0 { systemSetOption(h, SOL_SOCKET, SO_REUSEADDR, 1) } // restart at once (TIME_WAIT)
+            var raw: [128]u8 = [0; 128]
+            let n = encodeAddress(t, &mut raw)
+            var r = systemBind(h, &raw[0..n])
+            if r >= 0 { r = systemListen(h, 128) }
+            if r >= 0 { return l }
+            let kind = errorKind(r)
+            last = Error.of(kind, "cannot listen on {t}: {kindText(kind, r)}")
+        }
+        return error(last)
+    }
+
+    public function accept(mut self): TcpStream! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the listener is closed")) }
+        for {
+            let h = systemAccept(self.handle)
+            if h >= 0 { return TcpStream { handle: h, readTimeout: -1, writeTimeout: -1 } }
+            let kind = errorKind(h)
+            if kind == ErrorKind.Interrupted || kind == ErrorKind.ConnectionAborted { continue } // the client left first
+            return error(netError(h, "cannot accept a connection"))
+        }
+    }
+
+    // The address it listens on (with the port the system chose for port 0).
+    public function localAddress(self): SocketAddress! { return addressOf(self.handle, false)? }
+
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+// ---- async TCP (for async functions, with std.task) --------------------------------------
+
+// A TCP connection for async functions: reading and writing wait without holding up the
+// thread: other tasks run meanwhile. Run it from `task.block(...)`.
+//
+//     async function hello(): List[u8]! {
+//         var s = await AsyncTcpStream.connect("example.com:80")?
+//         await s.writeAll("HEAD / HTTP/1.0\r\nHost: example.com\r\n\r\n".bytes())?
+//         return await s.readToEnd(1000000)?
+//     }
+public struct AsyncTcpStream {
+    handle: isize // -1 once closed
+
+    // Connects to "host:port". (Looking up the host still blocks the thread.)
+    public async function connect(address: &str): AsyncTcpStream! {
+        let targets = resolve(address)?
+        var last = Error.of(ErrorKind.HostNotFound, "no address for {address}")
+        for t in targets {
+            let s = await AsyncTcpStream.connectTo(t) or err {
+                last = err
+                continue
+            }
+            return s
+        }
+        return error(last)
+    }
+
+    public async function connectTo(target: SocketAddress): AsyncTcpStream! {
+        let h = newSocket(target.ip, SOCK_STREAM)?
+        var s = AsyncTcpStream { handle: h }
+        setBlocking(h, false)?
+        var raw: [128]u8 = [0; 128]
+        let n = encodeAddress(target, &mut raw)
+        let r = systemConnect(h, &raw[0..n])
+        if r < 0 && 0 - r != IN_PROGRESS { return error(connectError(r, target)) }
+        if r < 0 {
+            while systemPoll(h, true, 0) == 0 {
+                task.wakeOn(h, true)
+                suspendNow()
+            }
+            let e = connectOutcome(h)
+            if e < 0 { return error(connectError(e, target)) }
+            if e > 0 { return error(connectError(0 - e, target)) }
+        }
+        return s
+    }
+
+    // Reads what has come (at least 1 byte, waiting for it); 0: the other side closed.
+    public async function read(mut self, buffer: &mut []u8): usize! {
+        if buffer.len() == 0 { return 0 }
+        for {
+            if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the connection is closed")) }
+            let n = systemReceive(self.handle, buffer)
+            if n >= 0 { return n as usize }
+            let kind = errorKind(n)
+            if kind != ErrorKind.WouldBlock && kind != ErrorKind.Interrupted { return error(netError(n, "cannot read from the connection")) }
+            task.wakeOn(self.handle, false)
+            suspendNow()
+        }
+    }
+
+    // Fills `buffer` (UnexpectedEnd if the other side closes first).
+    public async function readExact(mut self, buffer: &mut []u8): ! {
+        var at: usize = 0
+        while at < buffer.len() {
+            let n = await self.read(&mut buffer[at..])?
+            if n == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the connection closed before {buffer.len()} bytes came")) }
+            at += n
+        }
+    }
+
+    // Reads until the other side closes (InvalidData if more than `limit` bytes come).
+    public async function readToEnd(mut self, limit: usize): List[u8]! {
+        var out: List[u8] = List.new()
+        var buffer: [16384]u8 = [0; 16384]
+        for {
+            let n = await self.read(&mut buffer)?
+            if n == 0 { return out }
+            if out.len() + n > limit { return error(Error.of(ErrorKind.InvalidData, "more than {limit} bytes came")) }
+            out.pushAll(&buffer[0..n])
+        }
+    }
+
+    // Writes some of `data`; how much was written.
+    public async function write(mut self, data: &[]u8): usize! {
+        if data.len() == 0 { return 0 }
+        for {
+            if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the connection is closed")) }
+            let n = systemSend(self.handle, data)
+            if n >= 0 { return n as usize }
+            let kind = errorKind(n)
+            if kind != ErrorKind.WouldBlock && kind != ErrorKind.Interrupted { return error(netError(n, "cannot write to the connection")) }
+            task.wakeOn(self.handle, true)
+            suspendNow()
+        }
+    }
+
+    public async function writeAll(mut self, data: &[]u8): ! {
+        var at: usize = 0
+        while at < data.len() { at += await self.write(&data[at..])? }
+    }
+
+    public function setNoDelay(mut self, on: bool): ! {
+        let r = systemSetOption(self.handle, IPPROTO_TCP, TCP_NODELAY, if on { 1 } else { 0 })
+        if r < 0 { return error(netError(r, "cannot set TCP_NODELAY")) }
+    }
+
+    public function peerAddress(self): SocketAddress! { return addressOf(self.handle, true)? }
+    public function localAddress(self): SocketAddress! { return addressOf(self.handle, false)? }
+
+    public function shutdownWrite(mut self): ! {
+        let r = systemShutdown(self.handle, 1)
+        if r < 0 { return error(netError(r, "cannot shut the connection")) }
+    }
+
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+// A server for async functions: `accept` waits without holding up the thread.
+//
+//     var server = AsyncTcpListener.bind("127.0.0.1:8080")?
+//     for {
+//         let client = await server.accept()?
+//         task.spawn(serve(client))   // each connection in a task of its own
+//     }
+public struct AsyncTcpListener {
+    handle: isize
+
+    public function bind(address: &str): AsyncTcpListener! {
+        var l = TcpListener.bind(address)?
+        let h = l.handle
+        l.handle = -1
+        var a = AsyncTcpListener { handle: h }
+        setBlocking(h, false)?
+        return a
+    }
+
+    public async function accept(mut self): AsyncTcpStream! {
+        for {
+            if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the listener is closed")) }
+            let h = systemAccept(self.handle)
+            if h >= 0 {
+                var s = AsyncTcpStream { handle: h }
+                setBlocking(h, false)?
+                return s
+            }
+            let kind = errorKind(h)
+            if kind == ErrorKind.Interrupted || kind == ErrorKind.ConnectionAborted { continue }
+            if kind != ErrorKind.WouldBlock { return error(netError(h, "cannot accept a connection")) }
+            task.wakeOn(self.handle, false)
+            suspendNow()
+        }
+    }
+
+    public function localAddress(self): SocketAddress! { return addressOf(self.handle, false)? }
+
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+// ---- Local sockets (between programs on this computer) ------------------------------
+// A path in the file system names them (Unix domain sockets: Linux, macOS, and Windows 10
+// from 2018 on). Faster than TCP on 127.0.0.1, no port, and who may connect is who may open
+// the path.
+//
+//     var server = LocalListener.bind("/tmp/app.sock")?       // or "app.sock", "C:\\run\\app.sock"
+//     var client = server.accept()?                            // a LocalStream: Reader and Writer
+//
+//     var s = LocalStream.connect("/tmp/app.sock")?            // in the other program
+//     s.writeAll("hello".bytes())?
+
+const AF_UNIX: i32 = 1
+
+// The longest path: sockaddr_un holds 108 bytes (macOS 104), its last one the ending 0.
+@os("!macos") const LOCAL_PATH_MAX: usize = 107
+@os("macos") const LOCAL_PATH_MAX: usize = 103
+
+function encodeLocal(path: &str, out: &mut [128]u8): usize! {
+    let b = path.bytes()
+    if b.len() == 0 { return error(Error.of(ErrorKind.InvalidInput, "a local socket needs a path")) }
+    if b.len() > LOCAL_PATH_MAX {
+        return error(Error.of(ErrorKind.InvalidInput, "the path {path} is too long for a local socket (at most {LOCAL_PATH_MAX} bytes)"))
+    }
+    let n = 2 + b.len() + 1
+    putFamily(out, AF_UNIX, n)
+    for i in 0..b.len() { out[2 + i] = b[i] }
+    out[2 + b.len()] = 0
+    return n
+}
+
+function localSocket(): isize! {
+    let h = systemSocket(AF_UNIX, SOCK_STREAM)
+    if h < 0 { return error(netError(h, "cannot make a local socket")) }
+    return h
+}
+
+function connectLocal(path: &str): isize! {
+    var raw: [128]u8 = [0; 128]
+    let n = encodeLocal(path, &mut raw)?
+    let h = localSocket()?
+    let r = systemConnect(h, &raw[0..n])
+    if r < 0 {
+        systemClose(h)
+        let kind = errorKind(r)
+        if kind == ErrorKind.NotFound || kind == ErrorKind.ConnectionRefused {
+            return error(Error.of(kind, "cannot connect to {path}: nothing listens there"))
+        }
+        return error(Error.of(kind, "cannot connect to {path}: {kindText(kind, r)}"))
+    }
+    return h
+}
+
+// Listens on `path`: a socket file there, which a program that ended without closing its
+// listener may have left behind. If nothing answers on it, it is replaced; if a program
+// does, AddressInUse.
+function bindLocal(path: &str): isize! {
+    var raw: [128]u8 = [0; 128]
+    let n = encodeLocal(path, &mut raw)?
+    let h = localSocket()?
+    var r = systemBind(h, &raw[0..n])
+    if r < 0 && errorKind(r) == ErrorKind.AddressInUse {
+        match connectLocal(path) {
+            .Ok(other) => {
+                systemClose(other)
+                systemClose(h)
+                return error(Error.of(ErrorKind.AddressInUse, "cannot listen on {path}: another program does"))
+            }
+            .Error(e) => { // stale: no one listens
+                fs.remove(path) or {}
+                r = systemBind(h, &raw[0..n])
+            }
+        }
+    }
+    if r >= 0 { r = systemListen(h, 128) }
+    if r < 0 {
+        systemClose(h)
+        let kind = errorKind(r)
+        return error(Error.of(kind, "cannot listen on {path}: {kindText(kind, r)}"))
+    }
+    return h
+}
+
+// A connection to another program on this computer: a Reader and a Writer of bytes. Closed
+// when it goes away (or `close()`).
+public struct LocalStream {
+    inner: TcpStream
+
+    public function connect(path: &str): LocalStream! {
+        let h = connectLocal(path)?
+        return LocalStream { inner: TcpStream { handle: h, readTimeout: -1, writeTimeout: -1 } }
+    }
+
+    public function setReadTimeout(mut self, timeout: Duration?) { self.inner.setReadTimeout(timeout) }
+
+    public function setWriteTimeout(mut self, timeout: Duration?) { self.inner.setWriteTimeout(timeout) }
+
+    public function shutdownWrite(mut self): ! { self.inner.shutdownWrite()? }
+
+    public function close(mut self) { self.inner.close() }
+
+    // See TcpStream.take.
+    public function take(mut self): LocalStream { return LocalStream { inner: self.inner.take() } }
+
+    // Waits for input without reading it (see TcpStream.readWaiter).
+    public function readWaiter(self): ReadWaiter { return self.inner.readWaiter() }
+}
+
+implement Reader for LocalStream {
+    function read(mut self, buffer: &mut []u8): usize! { return self.inner.read(buffer)? }
+}
+
+implement Writer for LocalStream {
+    function write(mut self, data: &[]u8): usize! { return self.inner.write(data)? }
+    function flush(mut self): ! {}
+}
+
+// A server for other programs on this computer, on a path. Closing it removes the path.
+public struct LocalListener {
+    handle: isize
+    socketPath: string
+
+    // Listens on `path` (made; a stale one left by an ended program is replaced).
+    public function bind(path: &str): LocalListener! {
+        let h = bindLocal(path)?
+        return LocalListener { handle: h, socketPath: string.from(path) }
+    }
+
+    public function accept(mut self): LocalStream! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the listener is closed")) }
+        for {
+            let h = systemAccept(self.handle)
+            if h >= 0 { return LocalStream { inner: TcpStream { handle: h, readTimeout: -1, writeTimeout: -1 } } }
+            let kind = errorKind(h)
+            if kind == ErrorKind.Interrupted || kind == ErrorKind.ConnectionAborted { continue }
+            return error(netError(h, "cannot accept a connection"))
+        }
+    }
+
+    public function path(self): &str { return self.socketPath.text() }
+
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+            fs.remove(self.socketPath.text()) or {}
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+// A local connection for async functions (see AsyncTcpStream).
+public struct AsyncLocalStream {
+    inner: AsyncTcpStream
+
+    // Connects to the program listening on `path` (at once: a local connection does not wait).
+    public function connect(path: &str): AsyncLocalStream! {
+        let h = connectLocal(path)?
+        var s = AsyncLocalStream { inner: AsyncTcpStream { handle: h } }
+        setBlocking(h, false)?
+        return s
+    }
+
+    public async function read(mut self, buffer: &mut []u8): usize! { return await self.inner.read(buffer)? }
+    public async function readExact(mut self, buffer: &mut []u8): ! { await self.inner.readExact(buffer)? }
+    public async function readToEnd(mut self, limit: usize): List[u8]! { return await self.inner.readToEnd(limit)? }
+    public async function write(mut self, data: &[]u8): usize! { return await self.inner.write(data)? }
+    public async function writeAll(mut self, data: &[]u8): ! { await self.inner.writeAll(data)? }
+    public function shutdownWrite(mut self): ! { self.inner.shutdownWrite()? }
+    public function close(mut self) { self.inner.close() }
+}
+
+// A local server for async functions: `accept` waits without holding up the thread.
+public struct AsyncLocalListener {
+    inner: LocalListener
+
+    public function bind(path: &str): AsyncLocalListener! {
+        var l = AsyncLocalListener { inner: LocalListener.bind(path)? }
+        setBlocking(l.inner.handle, false)?
+        return l
+    }
+
+    public async function accept(mut self): AsyncLocalStream! {
+        for {
+            if self.inner.handle == -1 { return error(Error.of(ErrorKind.NotConnected, "the listener is closed")) }
+            let h = systemAccept(self.inner.handle)
+            if h >= 0 {
+                var s = AsyncLocalStream { inner: AsyncTcpStream { handle: h } }
+                setBlocking(h, false)?
+                return s
+            }
+            let kind = errorKind(h)
+            if kind == ErrorKind.Interrupted || kind == ErrorKind.ConnectionAborted { continue }
+            if kind != ErrorKind.WouldBlock { return error(netError(h, "cannot accept a connection")) }
+            task.wakeOn(self.inner.handle, false)
+            suspendNow()
+        }
+    }
+
+    public function path(self): &str { return self.inner.path() }
+    public function close(mut self) { self.inner.close() }
+}
+
+// ---- UDP ------------------------------------------------------------------------------
+
+// A datagram received: how many bytes, and from where.
+public struct Datagram {
+    public size: usize
+    public from: SocketAddress
+}
+
+// UDP: datagrams (messages of up to about 64 KiB, which may be lost or come in another order)
+// to and from any address.
+//
+//     var socket = UdpSocket.bind("0.0.0.0:0")?
+//     socket.sendTo("hello".bytes(), SocketAddress.parse("192.168.1.20:9000")?)?
+//     var buffer: [1500]u8 = [0; 1500]
+//     let got = socket.receiveFrom(&mut buffer)?   // got.size bytes from got.from
+public struct UdpSocket {
+    handle: isize
+    readTimeout: i64
+    writeTimeout: i64
+
+    // A socket on "host:port" ("0.0.0.0:0": any network, a port the system chooses).
+    public function bind(address: &str): UdpSocket! {
+        let targets = resolveFor(address, true)?
+        var last = Error.of(ErrorKind.AddressNotAvailable, "no address for {address}")
+        for t in targets {
+            let h = newSocket(t.ip, SOCK_DGRAM)?
+            var s = UdpSocket { handle: h, readTimeout: -1, writeTimeout: -1 }
+            udpQuirks(h)
+            var raw: [128]u8 = [0; 128]
+            let n = encodeAddress(t, &mut raw)
+            let r = systemBind(h, &raw[0..n])
+            if r >= 0 { return s }
+            let kind = errorKind(r)
+            last = Error.of(kind, "cannot bind to {t}: {kindText(kind, r)}")
+        }
+        return error(last)
+    }
+
+    // Sends `data` as one datagram to `target`; says how many bytes went.
+    public function sendTo(mut self, data: &[]u8, target: SocketAddress): usize! {
+        waitReady(self.handle, true, self.writeTimeout)?
+        var raw: [128]u8 = [0; 128]
+        let n = encodeAddress(target, &mut raw)
+        let r = systemSendTo(self.handle, data, &raw[0..n])
+        if r < 0 { return error(netError(r, "cannot send to {target}")) }
+        return r as usize
+    }
+
+    // Waits for a datagram: puts it in `buffer` (the rest of a longer one is lost).
+    public function receiveFrom(mut self, buffer: &mut []u8): Datagram! {
+        waitReady(self.handle, false, self.readTimeout)?
+        var raw: [128]u8 = [0; 128]
+        let n = systemReceiveFrom(self.handle, buffer, &mut raw)
+        if n < 0 { return error(netError(n, "cannot receive")) }
+        if let from = decodeAddress(&raw) { return Datagram { size: n as usize, from: from } }
+        return error(Error.of(ErrorKind.InvalidData, "a datagram from an unknown kind of address"))
+    }
+
+    // Sends to and receives from only `target` from now on (`send`, `receive`).
+    public function connect(mut self, target: SocketAddress): ! {
+        var raw: [128]u8 = [0; 128]
+        let n = encodeAddress(target, &mut raw)
+        let r = systemConnect(self.handle, &raw[0..n])
+        if r < 0 { return error(netError(r, "cannot connect to {target}")) }
+    }
+
+    // After `connect`: sends a datagram to that address.
+    public function send(mut self, data: &[]u8): usize! {
+        waitReady(self.handle, true, self.writeTimeout)?
+        let r = systemSend(self.handle, data)
+        if r < 0 { return error(netError(r, "cannot send")) }
+        return r as usize
+    }
+
+    // After `connect`: waits for a datagram from that address; says how many bytes.
+    public function receive(mut self, buffer: &mut []u8): usize! {
+        waitReady(self.handle, false, self.readTimeout)?
+        let r = systemReceive(self.handle, buffer)
+        if r < 0 { return error(netError(r, "cannot receive")) }
+        return r as usize
+    }
+
+    public function setReadTimeout(mut self, timeout: Duration?) { self.readTimeout = millisOf(timeout) }
+    public function setWriteTimeout(mut self, timeout: Duration?) { self.writeTimeout = millisOf(timeout) }
+
+    // Allows sending to a broadcast address (255.255.255.255, 192.168.1.255, ...).
+    public function setBroadcast(mut self, on: bool): ! {
+        let r = systemSetOption(self.handle, SOL_SOCKET, SO_BROADCAST, if on { 1 } else { 0 })
+        if r < 0 { return error(netError(r, "cannot allow broadcast")) }
+    }
+
+    public function localAddress(self): SocketAddress! { return addressOf(self.handle, false)? }
+
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+// ---- Shared ------------------------------------------------------------------------------
+
+function newSocket(ip: IpAddress, kind: i32): isize! {
+    let h = systemSocket(if ip.six { AF_INET6 } else { AF_INET }, kind)
+    if h < 0 { return error(netError(h, "cannot make a socket")) }
+    return h
+}
+
+function millisOf(timeout: Duration?): i64 {
+    if let d = timeout {
+        let ms = d.asMillis()
+        return if ms < 1 { 1 } else { ms }
+    }
+    return -1
+}
+
+function clampMillis(ms: i64): i32 { return if ms > 2147483647 { 2147483647 } else { ms as i32 } }
+
+// Waits until the socket can be read (or written), for at most `timeout` ms (-1: no limit).
+function waitReady(h: isize, forWrite: bool, timeout: i64): ! {
+    if timeout < 0 { return }
+    let deadline = time.now().plus(Duration.millis(timeout))
+    for {
+        let left = 0 - deadline.elapsedNanos() // nanoseconds, rounded up to milliseconds for poll
+        if left <= 0 { return error(Error.of(ErrorKind.TimedOut, if forWrite { "writing timed out" } else { "reading timed out" })) }
+        let r = systemPoll(h, forWrite, clampMillis((left + 999999) / 1000000))
+        if r > 0 { return }
+        if r < 0 && errorKind(r) != ErrorKind.Interrupted { return error(netError(r, "cannot wait for the socket")) }
+    }
+}
+
+function setBlocking(h: isize, blocking: bool): ! {
+    let r = systemSetBlocking(h, blocking)
+    if r < 0 { return error(netError(r, "cannot change the socket")) }
+}
+
+function addressOf(h: isize, peer: bool): SocketAddress! {
+    var raw: [128]u8 = [0; 128]
+    let r = systemAddress(h, peer, &mut raw)
+    if r < 0 { return error(netError(r, if peer { "no address of the other side" } else { "no address of this side" })) }
+    if let a = decodeAddress(&raw) { return a }
+    return error(Error.of(ErrorKind.InvalidData, "an unknown kind of address"))
+}
+
+// The system's sockaddr_in / sockaddr_in6 for `a`; gives its length.
+function encodeAddress(a: SocketAddress, out: &mut [128]u8): usize {
+    if !a.ip.six {
+        putFamily(out, AF_INET, 16)
+        bytes.putU16Be(out, 2, a.port)
+        for i in 0..4 { out[4 + i] = a.ip.octets[i] }
+        return 16
+    }
+    putFamily(out, AF_INET6, 28)
+    bytes.putU16Be(out, 2, a.port)
+    for i in 0..16 { out[8 + i] = a.ip.octets[i] }
+    bytes.putU32Le(out, 24, a.ip.scope)
+    return 28
+}
+
+function decodeAddress(raw: &[128]u8): SocketAddress? {
+    let family = familyOf(raw)
+    let port = bytes.u16Be(raw, 2)
+    if family == AF_INET { return SocketAddress { ip: IpAddress.v4(raw[4], raw[5], raw[6], raw[7]), port: port } }
+    if family == AF_INET6 {
+        var o: [16]u8 = [0; 16]
+        for i in 0..16 { o[i] = raw[8 + i] }
+        return SocketAddress { ip: IpAddress { octets: o, six: true, scope: bytes.u32Le(raw, 24) }, port: port }
+    }
+    return null
+}
+
+// An Error for a failed call: `code` is minus the system's error number.
+function netError(code: isize, doing: &str): Error {
+    let kind = errorKind(code)
+    return Error.of(kind, "{doing}: {kindText(kind, code)}")
+}
+
+function kindText(kind: ErrorKind, code: isize): string {
+    if kind == ErrorKind.Other { return "error {0 - code}" }
+    return "{kind}"
+}

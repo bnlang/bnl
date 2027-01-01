@@ -1,0 +1,51 @@
+// Mistakes with C functions, `@repr("C")` structs and `@export`.
+
+struct Plain { a: i32 }
+
+@repr("C")
+struct Good { a: i32, b: f64, c: [4]u8, d: *const u8, e: extern "C" function(i32): i32 }
+
+@repr("C")
+struct HasText { name: string }
+
+@repr("C")
+enum Color { Red, Green }
+
+@repr("C")
+struct Empty {}
+
+@repr("Fast")
+struct Wrong { a: i32 }
+
+extern "C" function takesPlain(p: Plain)
+extern "C" function takesText(s: &str)
+extern "C" function takesRef(r: &i32)
+extern "C" function givesList(): List[i32]
+extern "C" function takesClosure(f: function(i32): i32)
+extern "C" function fine(g: Good, f: extern "C" function(Good): bool): Good
+
+extern "C" function callback(x: i32): i32 { return x + 1 }
+
+@export("2bad")
+function badName(): i32 { return 1 }
+
+@export
+function generic[T](x: T) {}
+
+struct HasMethod {
+    a: i32
+    @export
+    function method(self): i32 { return self.a }
+}
+
+function double(x: i32): i32 { return x * 2 }
+
+function main() {
+    let f: extern "C" function(i32): i32 = callback
+    let n = f(1)
+    let g: extern "C" function(i32): i32 = double
+    let h: extern "C" function(i32): i32 + Send = callback
+    let k: extern "C" function(&str): i32 = callback
+    let ok = callback(2)
+    let p = f as *const u8
+}

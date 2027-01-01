@@ -1,0 +1,23 @@
+// exit: 33
+// Raw pointers and `unsafe`.
+
+function main(): i32 {
+    var a = [1, 2, 3, 4]
+    var total = 0
+    unsafe {
+        let p = a.ptr()
+        total += *p.add(2)               // 3
+        let q = &mut a[0] as *mut i32
+        *q = 10
+        *q.add(1) = 20
+    }
+    var x: u8 = 0
+    let px = &mut x as *mut u8
+    let address = px as usize
+    let same = address as *mut u8
+    unsafe { *same = 5 }
+    if px == same {
+        total += x as i32               // 5
+    }
+    return total + a[0] + a[1] - 5      // 3 + 5 + 10 + 20 - 5
+}

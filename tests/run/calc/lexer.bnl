@@ -1,0 +1,90 @@
+// The calculator's lexer: turns a line of text into tokens.
+
+public enum Kind {
+    Number
+    Name
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    LParen
+    RParen
+    Equals
+    End
+}
+
+public struct Token {
+    public kind: Kind
+    public value: i64   // Number: its value
+    public start: usize // where it starts in the line
+    public end: usize
+}
+
+// Everything that can go wrong in a line. `at`: a position in the line.
+public enum CalcError {
+    BadChar(at: usize)
+    Expected(what: &str, at: usize)
+    Unknown(start: usize, end: usize)
+    DivideByZero
+    TooBig
+    TooManyNames
+}
+
+public struct Lexer {
+    text: &[]u8
+    pos: usize
+
+    public function new(text: &str): Lexer {
+        return Lexer { text: text.bytes(), pos: 0 }
+    }
+
+    public function next(mut self): Token!CalcError {
+        while self.pos < self.text.len() && self.text[self.pos] == ' ' as u8 {
+            self.pos += 1
+        }
+        let start = self.pos
+        if start == self.text.len() {
+            return Token { kind: .End, value: 0, start, end: start }
+        }
+        let c = self.text[start]
+        if isDigit(c) {
+            var value: i64 = 0
+            while self.pos < self.text.len() && isDigit(self.text[self.pos]) {
+                if value > 100000000000 { return error(.TooBig) }
+                value = value * 10 + (self.text[self.pos] - '0' as u8) as i64
+                self.pos += 1
+            }
+            return Token { kind: .Number, value, start, end: self.pos }
+        }
+        if isLetter(c) {
+            while self.pos < self.text.len() && (isLetter(self.text[self.pos]) || isDigit(self.text[self.pos])) {
+                self.pos += 1
+            }
+            return Token { kind: .Name, value: 0, start, end: self.pos }
+        }
+        let kind: Kind = match c as char {
+            '+' => .Plus
+            '-' => .Minus
+            '*' => .Star
+            '/' => .Slash
+            '%' => .Percent
+            '^' => .Caret
+            '(' => .LParen
+            ')' => .RParen
+            '=' => .Equals
+            _ => return error(.BadChar(start))
+        }
+        self.pos += 1
+        return Token { kind, value: 0, start, end: self.pos }
+    }
+}
+
+function isDigit(c: u8): bool {
+    return c >= '0' as u8 && c <= '9' as u8
+}
+
+function isLetter(c: u8): bool {
+    return (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) || c == '_' as u8
+}

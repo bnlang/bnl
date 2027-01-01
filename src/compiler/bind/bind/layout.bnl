@@ -1,0 +1,169 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// C headers to Bnlang (app.bind.bind): the functions of Binder for constant expressions,
+// and layout (each target's C rules).
+
+import app.bind.ctoken { C_IDENT, C_NUMBER, C_CHAR, C_PUNCT }
+import app.bind.preprocess { levelOf, applyBinary, parseCInt, charValue }
+import core.text
+import app.bind.bind { Binder, K_ARRAY, K_BOOL, K_FLOAT, K_INT, K_PTR, K_RECORD, contains, isFloatLiteral, truncate }
+
+implement Binder {
+    // ---- constant expressions -------------------------------------------------------------
+
+    // A constant expression here (an array's length, an enum's value); sets evalFailed if
+    // it cannot be worked out.
+    function constant(mut self): i64 { return self.conditional() }
+
+    function conditional(mut self): i64 {
+        let c = self.binary(0)
+        if self.take("?") {
+            let a = self.conditional()
+            self.take(":")
+            let b = self.conditional()
+            return if c != 0 { a } else { b }
+        }
+        return c
+    }
+
+    function binary(mut self, level: u32): i64 {
+        if level >= 10 { return self.unary() }
+        var v = self.binary(level + 1)
+        while true {
+            let t = self.peek()
+            if t.kind != C_PUNCT { break }
+            if levelOf(self.word(t)) != level { break }
+            self.next()
+            let r = self.binary(level + 1)
+            v = applyBinary(self.word(t), v, r) // read again: reading on adds names
+            }
+        return v
+    }
+
+    function unary(mut self): i64 {
+        if self.take("-") { return 0 - self.unary() }
+        if self.take("+") { return self.unary() }
+        if self.take("!") { return if self.unary() == 0 { 1 } else { 0 } }
+        if self.take("~") { return self.unary() ^ -1 }
+        if self.at("sizeof") || self.at("_Alignof") || self.at("alignof") || self.at("__alignof__") {
+            let isSize = self.at("sizeof")
+            self.next()
+            if self.at("(") && self.isTypeStart(self.peekAt(1)) {
+                self.next()
+                let specs = self.specifiers()
+                let d = self.declarator(specs.ty, true)
+                self.take(")")
+                let n = if isSize { self.sizeOf(d.ty) } else { self.alignOf(d.ty) }
+                if n < 0 { self.evalFailed = true }
+                return n
+            }
+            self.evalFailed = true
+            self.unary()
+            return 0
+        }
+        if self.at("(") {
+            if self.isTypeStart(self.peekAt(1)) { // a cast
+                self.next()
+                let specs = self.specifiers()
+                let d = self.declarator(specs.ty, true)
+                self.take(")")
+                let v = self.unary()
+                let ct = self.types.at(d.ty as usize)
+                if ct.kind == K_INT || ct.kind == K_BOOL {
+                    let bits = if ct.kind == K_BOOL { 1 } else { ct.bits }
+                    self.evalUnsigned = !ct.signed || ct.kind == K_BOOL
+                    self.evalWide = bits >= 64
+                    return truncate(v, bits, ct.signed && ct.kind == K_INT)
+                }
+                if ct.kind != K_PTR { self.evalFailed = true }
+                return v
+            }
+            self.next()
+            let v = self.conditional()
+            self.take(")")
+            return v
+        }
+        let t = self.next()
+        if t.kind == C_NUMBER {
+            let s = self.pre.names.text(t.name)
+            if isFloatLiteral(s) { self.evalFailed = true }
+            if text.contains(s, "u") || text.contains(s, "U") { self.evalUnsigned = true }
+            let v = parseCInt(s)
+            let longSuffix = text.contains(s, "l") || text.contains(s, "L")
+            if text.contains(s, "ll") || text.contains(s, "LL") || (longSuffix && self.longBits() == 64) ||
+               (v as u64) > 4294967295 { self.evalWide = true }
+            return v
+        }
+        if t.kind == C_CHAR { return charValue(self.word(t)) }
+        if t.kind == C_IDENT {
+            if let v = self.enumValues.get(t.name) { return v }
+        }
+        self.evalFailed = true
+        return 0
+    }
+
+    // ---- layout (each target's C rules) -------------------------------------------------------
+
+    function sizeOf(mut self, ty: u32): i64 {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_INT || t.kind == K_FLOAT { return (t.bits / 8) as i64 }
+        if t.kind == K_BOOL { return 1 }
+        if t.kind == K_PTR { return (self.target.pointerBits / 8) as i64 }
+        if t.kind == K_ARRAY {
+            let e = self.sizeOf(t.of)
+            return if e < 0 || t.count < 0 { -1 } else { e * t.count }
+        }
+        if t.kind == K_RECORD { return self.recordLayout(t.record, true) }
+        return -1
+    }
+
+    function alignOf(mut self, ty: u32): i64 {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_INT || t.kind == K_FLOAT {
+            let n = (t.bits / 8) as i64
+            // 32-bit x86 Linux and macOS: 8-byte numbers are 4-aligned in structs
+            if n == 8 && self.target.arch == "x86" && self.target.os != "windows" { return 4 }
+            return n
+        }
+        if t.kind == K_BOOL { return 1 }
+        if t.kind == K_PTR { return (self.target.pointerBits / 8) as i64 }
+        if t.kind == K_ARRAY { return self.alignOf(t.of) }
+        if t.kind == K_RECORD { return self.recordLayout(t.record, false) }
+        return -1
+    }
+
+    // A record's size (or alignment); -1 if bind cannot know it.
+    function recordLayout(mut self, ri: u32, size: bool): i64 {
+        let r = self.records.at(ri as usize)
+        if !r.defined || r.why != 0 { return -1 }
+        var offset: i64 = 0
+        var align: i64 = 1
+        for k in 0..r.fieldCount {
+            let f = self.fields.at((r.fields + k) as usize)
+            let s = self.sizeOf(f.ty)
+            var a = self.alignOf(f.ty)
+            if s < 0 || a < 0 { return -1 }
+            if r.pack > 0 && a > r.pack as i64 { a = r.pack as i64 }
+            if a > align { align = a }
+            if r.isUnion {
+                if s > offset { offset = s }
+            } else {
+                offset = (offset + a - 1) / a * a + s
+            }
+        }
+        offset = (offset + align - 1) / align * align
+        return if size { offset } else { align }
+    }
+
+    // Does #pragma pack change record `ri` (a member less aligned than C would have it)?
+    function isPacked(mut self, ri: u32): bool {
+        let r = self.records.at(ri as usize)
+        if r.pack == 0 { return false }
+        for k in 0..r.fieldCount {
+            let f = self.fields.at((r.fields + k) as usize)
+            if self.alignOf(f.ty) > r.pack as i64 { return true }
+        }
+        return false
+    }
+}

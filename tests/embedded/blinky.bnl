@@ -1,0 +1,26 @@
+// arch: arm
+// exit: 0
+// Blinky: SysTick's interrupt turns an LED on and off (here a variable, so the test runs on
+// every QEMU board; on a real one, the pin's register). main sleeps until each interrupt and
+// says what the LED is.
+import core.cortexm
+import core.mem { volatileRead, volatileWrite }
+
+static LED: u32 = 0
+
+@interrupt("SysTick")
+function blink() {
+    unsafe { volatileWrite(&mut LED as *mut u32, volatileRead(&LED as *const u32) ^ 1) }
+}
+
+function main() {
+    unsafe { volatileWrite(&mut LED as *mut u32, 0) }
+    cortexm.startSysTick(2_500_000) // 100 ms at 25 MHz
+    for i in 0..6 {
+        cortexm.waitForInterrupt()
+        let on = unsafe { volatileRead(&LED as *const u32) & 1 }
+        let state = if on == 1 { "on" } else { "off" }
+        println("LED {state}")
+    }
+    cortexm.stopSysTick()
+}

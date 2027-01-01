@@ -1,0 +1,291 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for async functions (LLVM
+// coroutines, switch-resumed).
+
+import app.llvm.llvm { c }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, Span }
+import app.resolve.load { LIBRARY_PREFIX }
+import app.mir.mir { CORO_RESUME, CORO_DONE, CORO_PROMISE }
+import core.text
+import app.codegen.codegen { Codegen, Callable, Coroutine }
+
+implement Codegen {
+    // ---- async functions (LLVM coroutines, switch-resumed) -----------------------------------
+    // Calling an async function makes its coroutine: a frame on the heap holding its
+    // parameters and every value that lives across an `await` (so it never moves: references
+    // into it stay good), and returns its handle (the Future) at once, before running any of
+    // the body. Polling resumes it; it runs until it waits (`Suspend`) or returns: the result
+    // goes to the promise (a slot in the frame) and it stops at its final wait (done).
+    // Destroying it from a wait runs the cleanup of that wait (`cancel`), then frees the frame.
+
+    // In the entry: the frame. Returns the block that starts the function (from the entry).
+    function coroStart(mut self): *mut u8 {
+        unsafe {
+            let rt = self.conc(self.bd().retType)
+            let pt = if self.hasValue(rt) { self.lt(rt) } else { ll.LLVMInt8TypeInContext(self.ctx) }
+            let promise = ll.LLVMBuildAlloca(self.ab, pt, "promise".ptr())
+            ll.LLVMSetAlignment(promise, ll.LLVMABIAlignmentOfType(self.layout, pt))
+            let pro = self.newBlock()
+            ll.LLVMPositionBuilderAtEnd(self.b, pro)
+            let nul = ll.LLVMConstNull(self.ptrType())
+            let idf = self.intrinsic("llvm.coro.id", &[])
+            var idArgs: [4]*mut u8 = [ll.LLVMConstInt(ll.LLVMInt32TypeInContext(self.ctx), self.coroAlign() as u64, 0), promise, nul, nul]
+            let id = ll.LLVMBuildCall2(self.b, idf.ty, idf.fn, idArgs.ptr(), 4, "".ptr())
+            let alloc = self.instance(self.ck.preludeFunction("preludeAllocate"), &[])
+            var aargs: [2]*mut u8 = [self.coroSize(), ll.LLVMConstInt(self.usizeType(), self.coroAlign() as u64, 0)]
+            let mem = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(alloc), alloc, aargs.ptr(), 2, "".ptr())
+            let bf = self.intrinsic("llvm.coro.begin", &[])
+            var bargs: [2]*mut u8 = [id, mem]
+            let handle = ll.LLVMBuildCall2(self.b, bf.ty, bf.fn, bargs.ptr(), 2, "".ptr())
+            self.coro = Coroutine { on: true, id, handle, promise, finalB: self.newBlock(), freeB: self.newBlock(), endB: self.newBlock() }
+            return pro
+        }
+    }
+
+    function coroSize(mut self): *mut u8 {
+        unsafe {
+            var types: [1]*mut u8 = [self.usizeType()]
+            let sf = self.intrinsic("llvm.coro.size", &types)
+            return ll.LLVMBuildCall2(self.b, sf.ty, sf.fn, 0 as *const *mut u8, 0, "".ptr())
+        }
+    }
+
+    // A wait: 0 resumed (goes on at `next`), 1 destroyed (`cancel`), else back to the poller.
+    function coroWait(mut self, final: bool, next: *mut u8, cancel: *mut u8) {
+        unsafe {
+            let sf = self.intrinsic("llvm.coro.suspend", &[])
+            var sargs: [2]*mut u8 = [ll.LLVMConstNull(ll.LLVMTokenTypeInContext(self.ctx)),
+                                    ll.LLVMConstInt(ll.LLVMInt1TypeInContext(self.ctx), if final { 1 } else { 0 }, 0)]
+            let s = ll.LLVMBuildCall2(self.b, sf.ty, sf.fn, sargs.ptr(), 2, "".ptr())
+            let sw = ll.LLVMBuildSwitch(self.b, s, self.coro.endB, 2)
+            let i8t = ll.LLVMInt8TypeInContext(self.ctx)
+            ll.LLVMAddCase(sw, ll.LLVMConstInt(i8t, 0, 0), next)
+            ll.LLVMAddCase(sw, ll.LLVMConstInt(i8t, 1, 0), cancel)
+        }
+    }
+
+    // After the parameters are in the frame: on to the body (whose first block waits: nothing
+    // runs until polled); then the final wait, freeing the frame, and the return of the handle.
+    function coroFirstWait(mut self) {
+        unsafe {
+            ll.LLVMBuildBr(self.b, if self.blocks.len() > 0 { self.blocks.at(0) } else { self.coro.finalB })
+            ll.LLVMPositionBuilderAtEnd(self.b, self.coro.finalB)
+            let trap = self.newBlock()
+            self.coroWait(true, trap, self.coro.freeB)
+            // resumed after its end: a mistake (Future checks)
+            ll.LLVMPositionBuilderAtEnd(self.b, trap)
+            ll.LLVMBuildUnreachable(self.b)
+            ll.LLVMPositionBuilderAtEnd(self.b, self.coro.freeB)
+            let ff = self.intrinsic("llvm.coro.free", &[])
+            var fargs: [2]*mut u8 = [self.coro.id, self.coro.handle]
+            let mem = ll.LLVMBuildCall2(self.b, ff.ty, ff.fn, fargs.ptr(), 2, "".ptr())
+            let some = self.newBlock()
+            ll.LLVMBuildCondBr(self.b, ll.LLVMBuildIsNull(self.b, mem, "".ptr()), self.coro.endB, some)
+            ll.LLVMPositionBuilderAtEnd(self.b, some)
+            let release = self.instance(self.ck.preludeFunction("preludeRelease"), &[])
+            var rargs: [3]*mut u8 = [mem, self.coroSize(), ll.LLVMConstInt(self.usizeType(), self.coroAlign() as u64, 0)]
+            ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(release), release, rargs.ptr(), 3, "".ptr())
+            ll.LLVMBuildBr(self.b, self.coro.endB)
+            ll.LLVMPositionBuilderAtEnd(self.b, self.coro.endB)
+            let ef = self.intrinsic("llvm.coro.end", &[])
+            let n = ll.LLVMCountParamTypes(ef.ty)
+            var eargs: [3]*mut u8 = [self.coro.handle, ll.LLVMConstInt(ll.LLVMInt1TypeInContext(self.ctx), 0, 0),
+                                    ll.LLVMConstNull(ll.LLVMTokenTypeInContext(self.ctx))]
+            ll.LLVMBuildCall2(self.b, ef.ty, ef.fn, eargs.ptr(), n, "".ptr())
+            ll.LLVMBuildRet(self.b, self.coro.handle)
+        }
+    }
+
+    // What the heap's memory is aligned to (two pointers), which the frame may assume; LLVM
+    // realigns what needs more inside it.
+    function coroAlign(self): u32 { return self.target.pointerBits / 4 }
+
+    // CORO_* operations on a coroutine's handle (Future's intrinsics). The promise: of type
+    // `t`, at its alignment (as the async function made it).
+    function coroOp(mut self, op: u32, h: *mut u8, t: u32): *mut u8 {
+        unsafe {
+            if op == CORO_PROMISE {
+                let pf = self.intrinsic("llvm.coro.promise", &[])
+                let pt = if self.hasValue(t) { self.lt(t) } else { ll.LLVMInt8TypeInContext(self.ctx) }
+                let align = ll.LLVMABIAlignmentOfType(self.layout, pt)
+                var pargs: [3]*mut u8 = [h, ll.LLVMConstInt(ll.LLVMInt32TypeInContext(self.ctx), align as u64, 0),
+                                        ll.LLVMConstInt(ll.LLVMInt1TypeInContext(self.ctx), 0, 0)]
+                return ll.LLVMBuildCall2(self.b, pf.ty, pf.fn, pargs.ptr(), 3, "".ptr())
+            }
+            let name = if op == CORO_RESUME { "llvm.coro.resume" } else if op == CORO_DONE { "llvm.coro.done" } else { "llvm.coro.destroy" }
+            let f = self.intrinsic(name, &[])
+            var args: [1]*mut u8 = [h]
+            return ll.LLVMBuildCall2(self.b, f.ty, f.fn, args.ptr(), 1, "".ptr())
+        }
+    }
+
+    // Stack space for a temporary value.
+    function spill(mut self, v: *mut u8): *mut u8 {
+        unsafe {
+            let slot = ll.LLVMBuildAlloca(self.ab, ll.LLVMTypeOf(v), "".ptr())
+            ll.LLVMBuildStore(self.b, v, slot)
+            return slot
+        }
+    }
+
+    function newBlock(mut self): *mut u8 {
+        unsafe { return ll.LLVMAppendBasicBlockInContext(self.ctx, self.fnv, "".ptr()) }
+    }
+
+    // A panic when byte `p` of text (p <= len) is inside a character: a UTF-8 continuation byte.
+    function checkCharStart(mut self, data: *mut u8, p: *mut u8, len: *mut u8, at: Span) {
+        unsafe {
+            let i8t = ll.LLVMInt8TypeInContext(self.ctx)
+            let loadB = self.newBlock()
+            let afterB = self.newBlock()
+            ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 36, p, len, "".ptr()), loadB, afterB)
+            ll.LLVMPositionBuilderAtEnd(self.b, loadB)
+            var idx: [1]*mut u8 = [p]
+            let byte = ll.LLVMBuildLoad2(self.b, i8t, ll.LLVMBuildGEP2(self.b, i8t, data, idx.ptr(), 1, "".ptr()), "".ptr())
+            let top = ll.LLVMBuildAnd(self.b, byte, ll.LLVMConstInt(i8t, 0xC0, 0), "".ptr())
+            self.checkOrTrap(ll.LLVMBuildICmp(self.b, 32, top, ll.LLVMConstInt(i8t, 0x80, 0), "".ptr()),
+                             "range cuts a character in two (text is UTF-8)", at)
+            ll.LLVMBuildBr(self.b, afterB)
+            ll.LLVMPositionBuilderAtEnd(self.b, afterB)
+        }
+    }
+
+    // A function the WebAssembly runtime gives: its module (`wasi_snapshot_preview1`) and name.
+    function wasmImport(mut self, f: *mut u8, module: &str, name: &str) {
+        unsafe {
+            let k1 = "wasm-import-module"
+            let k2 = "wasm-import-name"
+            ll.LLVMAddAttributeAtIndex(f, 0xFFFFFFFF, ll.LLVMCreateStringAttribute(self.ctx, k1.ptr(), k1.len() as u32, module.ptr(), module.len() as u32))
+            ll.LLVMAddAttributeAtIndex(f, 0xFFFFFFFF, ll.LLVMCreateStringAttribute(self.ctx, k2.ptr(), k2.len() as u32, name.ptr(), name.len() as u32))
+        }
+    }
+
+    // WebAssembly: _start (the runtime calls it) runs __bnl_entry and ends with its exit code
+    // (WASI's proc_exit); and the heap's functions (alloc/heap.bnl): its state, its start
+    // (__heap_base, after the program's data and stack, from the linker), its end, and growing
+    // the memory (64 KB pages).
+    function wasmStart(mut self, entry: *mut u8, entryTy: *mut u8) {
+        unsafe {
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            let voidT = ll.LLVMVoidTypeInContext(self.ctx)
+            var one: [1]*mut u8 = [i32t]
+            let exitTy = ll.LLVMFunctionType(voidT, one.ptr(), 1, 0)
+            var exitFn = ll.LLVMGetNamedFunction(self.module, "proc_exit".ptr())
+            if exitFn == 0 as *mut u8 { exitFn = ll.LLVMAddFunction(self.module, "proc_exit".ptr(), exitTy) }
+            self.wasmImport(exitFn, "wasi_snapshot_preview1", "proc_exit")
+            self.attribute(exitFn, "noreturn")
+            let startTy = ll.LLVMFunctionType(voidT, 0 as *const *mut u8, 0, 0)
+            let start = ll.LLVMAddFunction(self.module, "_start".ptr(), startTy)
+            ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, start, "entry".ptr()))
+            var code: [1]*mut u8 = [ll.LLVMBuildCall2(self.b, entryTy, entry, 0 as *const *mut u8, 0, "".ptr())]
+            ll.LLVMBuildCall2(self.b, exitTy, exitFn, code.ptr(), 1, "".ptr())
+            ll.LLVMBuildUnreachable(self.b)
+
+            let ptrT = ll.LLVMPointerTypeInContext(self.ctx, 0)
+            let stateTy = ll.LLVMArrayType2(i32t, 2)
+            let state = ll.LLVMAddGlobal(self.module, stateTy, "bnl_heap".ptr())
+            ll.LLVMSetInitializer(state, ll.LLVMConstNull(stateTy))
+            ll.LLVMSetLinkage(state, 8)
+            let base = ll.LLVMAddGlobal(self.module, i32t, "__heap_base".ptr()) // the linker's
+            let noArgs = ll.LLVMFunctionType(ptrT, 0 as *const *mut u8, 0, 0)
+            let f1 = self.definedHere("bnl_heap_state", noArgs)
+            ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, f1, "entry".ptr()))
+            ll.LLVMBuildRet(self.b, state)
+            let sizeTy = ll.LLVMFunctionType(i32t, 0 as *const *mut u8, 0, 0)
+            let f2 = self.definedHere("bnl_heap_start", sizeTy)
+            ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, f2, "entry".ptr()))
+            ll.LLVMBuildRet(self.b, ll.LLVMBuildPtrToInt(self.b, base, i32t, "".ptr()))
+            let size = self.intrinsic("llvm.wasm.memory.size", &[i32t])
+            let grow = self.intrinsic("llvm.wasm.memory.grow", &[i32t])
+            let f3 = self.definedHere("bnl_heap_end", sizeTy)
+            ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, f3, "entry".ptr()))
+            var memory: [1]*mut u8 = [ll.LLVMConstInt(i32t, 0, 0)]
+            let pages = ll.LLVMBuildCall2(self.b, size.ty, size.fn, memory.ptr(), 1, "".ptr())
+            ll.LLVMBuildRet(self.b, ll.LLVMBuildShl(self.b, pages, ll.LLVMConstInt(i32t, 16, 0), "".ptr()))
+            // bnl_memory_grow(pages): the old end in bytes, or -1 (no more memory)
+            let growTy = ll.LLVMFunctionType(i32t, one.ptr(), 1, 0)
+            let f4 = self.definedHere("bnl_memory_grow", growTy)
+            ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, f4, "entry".ptr()))
+            var growArgs: [2]*mut u8 = [ll.LLVMConstInt(i32t, 0, 0), ll.LLVMGetParam(f4, 0)]
+            let old = ll.LLVMBuildCall2(self.b, grow.ty, grow.fn, growArgs.ptr(), 2, "".ptr())
+            let failed = ll.LLVMBuildICmp(self.b, 32, old, ll.LLVMConstInt(i32t, 0xFFFFFFFF, 1), "".ptr())
+            let bytes = ll.LLVMBuildShl(self.b, old, ll.LLVMConstInt(i32t, 16, 0), "".ptr())
+            ll.LLVMBuildRet(self.b, ll.LLVMBuildSelect(self.b, failed, old, bytes, "".ptr()))
+        }
+    }
+
+    // The function `name`, to be given its body here: the library's declaration of it, if
+    // there is one.
+    function definedHere(mut self, name: &str, ty: *mut u8): *mut u8 {
+        var nameC = c(name)
+        unsafe {
+            let f = ll.LLVMGetNamedFunction(self.module, nameC.items().ptr())
+            return if f != 0 as *mut u8 { f } else { ll.LLVMAddFunction(self.module, nameC.items().ptr(), ty) }
+        }
+    }
+
+    // __ashldi3(x: u64, n: i16) and the others: x shifted by n (0 to 63).
+    function avrShift(mut self, name: &str, x: *mut u8, n: *mut u8): *mut u8 {
+        unsafe {
+            let i64t = ll.LLVMInt64TypeInContext(self.ctx)
+            let i16t = ll.LLVMInt16TypeInContext(self.ctx)
+            var params: [2]*mut u8 = [i64t, i16t]
+            let fty = ll.LLVMFunctionType(i64t, params.ptr(), 2, 0)
+            var nameC = c(name)
+            var f = ll.LLVMGetNamedFunction(self.module, nameC.items().ptr())
+            if f == 0 as *mut u8 { f = ll.LLVMAddFunction(self.module, nameC.items().ptr(), fty) }
+            var args: [2]*mut u8 = [x, ll.LLVMBuildIntCast2(self.b, n, i16t, 0, "".ptr())]
+            return ll.LLVMBuildCall2(self.b, fty, f, args.ptr(), 2, "".ptr())
+        }
+    }
+
+    // Stops the program when `fail` is true: the prelude's preludeCheckFailed says what failed
+    // and where (`panic: index out of bounds at main.bnl:12:5`); without it, a trap instruction.
+    function checkOrTrap(mut self, fail: *mut u8, what: &str, at: Span) {
+        let failed = self.ck.preludeFunction("preludeCheckFailed")
+        unsafe {
+            let trapB = self.newBlock()
+            let okB = self.newBlock()
+            let br = ll.LLVMBuildCondBr(self.b, fail, trapB, okB)
+            ll.LLVMSetMetadata(br, self.profKind, self.unlikely)
+            ll.LLVMPositionBuilderAtEnd(self.b, trapB)
+            // AVR: a trap (exit code 132) in debug builds too: the messages, one for each
+            // check, would not fit in its RAM (where its constants are)
+            if failed == NONE || self.target.isAvr() {
+                let t = self.intrinsic("llvm.trap", &[])
+                ll.LLVMBuildCall2(self.b, t.ty, t.fn, 0 as *const *mut u8, 0, "".ptr())
+            } else {
+                var message = string.from(what)
+                if at.hi > 0 {
+                    let sources = &self.ck.diag.sources
+                    if let lc = sources.lookup(at.lo) {
+                        let name = sources.files.items()[lc.file].name.text()
+                        if text.startsWith(name, LIBRARY_PREFIX) {
+                            message.push(" at {&name[LIBRARY_PREFIX.len()..]}:{lc.line}:{lc.col} (library)")
+                        } else {
+                            message.push(" at {name}:{lc.line}:{lc.col}")
+                        }
+                    }
+                }
+                let fv = self.instance(failed, &[])
+                var args: [1]*mut u8 = [self.text(message.text())]
+                let call = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(fv), fv, args.ptr(), 1, "".ptr())
+                ll.LLVMSetInstructionCallConv(call, ll.LLVMGetFunctionCallConv(fv))
+            }
+            ll.LLVMBuildUnreachable(self.b)
+            ll.LLVMPositionBuilderAtEnd(self.b, okB)
+        }
+    }
+
+    function intrinsic(mut self, name: &str, types: &[]*mut u8): Callable {
+        unsafe {
+            let id = ll.LLVMLookupIntrinsicID(name.ptr(), name.len())
+            let fnv = ll.LLVMGetIntrinsicDeclaration(self.module, id, types.ptr(), types.len())
+            let ty = ll.LLVMIntrinsicGetType(self.ctx, id, types.ptr(), types.len())
+            return Callable { fn: fnv, ty }
+        }
+    }
+}

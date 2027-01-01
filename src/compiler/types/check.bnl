@@ -1,0 +1,451 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (HIR -> THIR): the type of every expression. Number literals start open and
+// get the type their use needs, else `int` or `f64`. What cannot be typed gets SKIPPED, which
+// reports nothing more. The Checker's functions are in check/: inference, program,
+// expressions, calls, interfaces, structs, patterns.
+
+import alloc.list { List }
+import core.text
+import app.basic.take { replace }
+import app.ast.ast { Ast, FORMAT_PRECISION, NONE, Span, Range, ExprNode, StmtNode, TypeKind, SelfKind, UnaryOp, BinaryOp, PatternKind, binaryOpText, isComparison, CLOSURE_ARROW }
+import app.basic.diagnostics { Diagnostics }
+import app.basic.similar { closest }
+import app.hir.hir { Hir, Res, Item, ItemKind, builtinTypeName, key }
+import app.resolve.load { Program, LIBRARY_PREFIX }
+import app.types.types {
+    Types, Type, Kind, ERROR, UNIT, NEVER, BOOL, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128,
+    F32, F64, CHAR, STR, ISIZE, USIZE, SKIPPED,
+}
+import app.types.check.inference
+import app.types.check.program
+import app.types.check.expressions
+import app.types.check.calls
+import app.types.check.interfaces
+import app.types.check.structs
+import app.types.check.patterns
+
+// Wrapping of a plain value where a `T?` / `T!E` is expected (per expression).
+public const WRAP_NONE: u8 = 0
+public const WRAP_SOME: u8 = 1
+public const WRAP_OK: u8 = 2
+public const WRAP_OK_SOME: u8 = 3 // T where T?! is expected: a value, not null and not an error
+public const WRAP_FN_OK: u8 = 4   // a named function returning T where one returning T! is expected
+public const WRAP_FN_SOME: u8 = 5 // ... returning T where one returning T? is expected
+
+// How a closure holds a variable it uses from outside.
+public const CAPTURE_REF: u8 = 0  // a `&` reference to it
+public const CAPTURE_MUT: u8 = 1  // a `&mut` reference (the closure changes it)
+public const CAPTURE_MOVE: u8 = 2 // its value (`move`)
+
+const CONST_NEW: u8 = 0
+const CONST_CHECKING: u8 = 1
+const CONST_DONE: u8 = 2
+
+public struct Checker {
+    public ast: &Ast
+    public hir: &Hir
+    public program: &Program
+    public diag: &mut Diagnostics
+    public types: Types
+    // THIR: what checking found, per Ast id.
+    public exprTypes: List[u32]   // per expression: its type
+    public coerceTo: List[u32]    // per expression: the type it is converted to where used, or NONE
+    // per expression: WRAP_SOME / WRAP_OK / WRAP_OK_SOME, or WRAP_NONE
+    public wrap: List[u8]
+    public localTypes: List[u32]  // per local
+    // per local: 1 if a `for` or `match` binds it to a reference to the part
+    public refBinding: List[u8]
+    bindMode: u8                  // while checking a pattern: 0 values, 1 `&` parts, 2 `&mut` parts
+    public structTypes: List[u32] // per struct: its type (generic: with its own parameters)
+    public paramTypes: List[u32]  // per generic parameter: its Param type
+    public ifaceSelf: List[u32]   // per interface: the type `Self` stands for in it
+    public fieldTypes: List[u32]  // per field declaration
+    public fnRet: List[u32]       // per function: its return type
+    public constTypes: List[u32]
+    public constFlexible: List[bool] // no type written and a number: takes the type where used
+    constState: List[u8]
+    public constOk: List[bool]    // the value was computed (no errors)
+    public constBits: List[u64]   // an integer, bool or char constant's value
+    public constFloat: List[f64]  // a float constant's value
+    constUses: List[ConstUse]     // uses of flexible constants: does the value fit the type found?
+    // Where checking is.
+    current: u32                  // the function whose body is checked, or NONE
+    module: u32
+    currentStruct: u32            // `Self` in a struct
+    currentSelf: u32              // `Self` in an interface or `implement` block (a type), or NONE
+    unsafeDepth: u32
+    loops: List[bool]             // the loops around, innermost last: has a `break`
+    inConst: bool
+    unsure: bool                  // something was skipped (SKIPPED) in this function
+    vars: List[u32]               // type variables made
+    // integer literals whose range is checked once their type is known
+    literals: List[u32]
+    literalNeg: List[bool]
+    negations: List[u32]          // `-x`: needs a signed type, checked once known
+    textArg: u32                  // the call argument being checked (may be text)
+    public fieldIndex: List[u32]  // per field expression: the field's position in its struct
+    public fieldDecl: List[u32]   // ... and its declaration (Ast.fieldDecls)
+    public callTarget: List[u32]  // per call: the function called, or NONE
+    // `list[i]` on a struct with `items()` (a list): per index expression, its `items` and
+    // `itemsMut` functions and the slices they give; listWrite: 1 where it is changed (`l[i] = x`,
+    // `&mut l[i]`), which goes through `itemsMut`.
+    public listItems: List[u32]
+    public listItemsMut: List[u32]
+    public listSlice: List[u32]
+    public listSliceMut: List[u32]
+    public listWrite: List[u8]
+    // `map[key]` on a struct with `get(self, key): V?` and `set(mut self, key, value)` (a map):
+    // per index expression, those functions; mapAssign: 1 for `map[key] = value` (a `set`).
+    public mapGet: List[u32]
+    public mapSet: List[u32]
+    public mapAssign: List[u8]
+    // `[a, b]` where a list is wanted, `["k": v]`: per literal, the collection's `new` and its
+    // `push` (a list) or `set` (a map).
+    public litNew: List[u32]
+    public litAdd: List[u32]
+    // per call: 1 `x.or(value)`, 2 `x.context(text)` (on a T? / T!), else 0
+    public wrapperMethod: List[u8]
+    // per argument of `error(...)`: 1 a `&str`, 2 a `string` (an `Error` made of it), else 0
+    public errorText: List[u8]
+    // per call of a generic function: its type arguments (of instArgs): the owner struct's,
+    // then the function's own
+    public callInst: List[Range]
+    public instArgs: List[u32]
+    // per call: of an interface's function, through a type parameter's bound
+    public callIface: List[bool]
+    public callRecv: List[bool]   // per call: a method called on a value (`x.f()`: x is `self`)
+    // per field or call expression that makes an enum value: the variant
+    public exprVariant: List[u32]
+    public impls: List[ImplEntry] // the usable `implement` blocks
+    implTarget: List[u32]         // per `implement` block: the type it is for
+    implsKnown: bool              // all `implement` blocks are known (bounds can be checked)
+    laterBounds: List[LaterBound] // bounds in signatures, checked once the blocks are known
+    pending: List[PendingArg]     // type arguments of the current function, checked after it
+    copyNeeds: List[CopyNeed]     // calls of `@needsCopy` methods in it, checked after it
+    reportedBounds: List[u64]     // (type, interface) pairs already reported
+    public copyIface: u32         // the prelude's `Copy`, or NONE
+    public sendIface: u32         // the prelude's `Send`, or NONE
+    displayIface: u32             // the prelude's `Display` (every type has it), or NONE
+    // core.hash `Hash` (structs, enums and arrays get one made by the compiler), or NONE
+    public hashIface: u32
+    // per expression: a value given to `print`/`println`/... that is not text: shown as
+    // "{value}" shows it
+    public shown: List[bool]
+    sendCache: List[u8]           // per type: 0 not known yet, 1 Send, 2 not
+    copyCache: List[u8]           // per type (struct or enum): 0 not known yet, 1 Copy, 2 not Copy
+    dropCache: List[u8]           // per type: 0 not known yet, 1 needs cleanup, 2 does not
+    usesCache: List[u8]           // per type, for dropUsesRefs: 0 not known yet, 1 yes, 2 no
+    public patTypes: List[u32]    // per pattern: the type of the values it is checked against
+    public patVariant: List[u32]  // per variant pattern: its variant (Ast.variants), or NONE
+    public patResult: List[u8]    // per pattern on a T!E: 1 `.Ok(...)`, 2 `.Error(...)`, else 0
+    // per arm pattern on a T?: 1 `null`, 2 one for the value inside, else 0 (`_`)
+    public patOptional: List[u8]
+    public patLo: List[u64]       // per literal or range pattern: its (first) value
+    public patHi: List[u64]       // its last value (the same for a literal)
+    patEmpty: List[bool]          // a range that matches nothing (reported)
+    patWild: List[bool]           // a name pattern that was reported (it matches anything)
+    matches: List[u32]            // the `match` expressions of the function, checked after it
+    synth: List[Synth]            // patterns made up while checking exhaustiveness
+    // per call: of a function value (a closure, or a function used as a value)
+    public callValue: List[bool]
+    // per capture (Hir.captureIds): CAPTURE_REF, CAPTURE_MUT or CAPTURE_MOVE
+    public captureMode: List[u8]
+    closureStack: List[u32]       // the closures being checked, innermost last
+    // per `for` variable going over an iterator: its `next` function, else NONE
+    public forNext: List[u32]
+    // per `for` variable going over a list: its `items` (or `itemsMut`) function, else NONE
+    public forItems: List[u32]
+    public forItemsType: List[u32] // ... and the `&[]T` (`&mut []T`) that function gives
+    public forItemsInst: List[Range] // ... and the list's type arguments (in instArgs)
+
+    public function new(ast: &Ast, hir: &Hir, program: &Program, diag: &mut Diagnostics, pointerBits: u32): Checker {
+        return Checker {
+            ast, hir, program, diag, types: Types.new(pointerBits),
+            exprTypes: filled(ast.exprs.len()), coerceTo: filled(ast.exprs.len()),
+            wrap: zeros(ast.exprs.len()), localTypes: filled(ast.locals.len()), refBinding: zeros(ast.locals.len()), bindMode: 0,
+            structTypes: filled(ast.structs.len()), paramTypes: filled(ast.genericParams.len()),
+            ifaceSelf: filled(ast.interfaces.len()), fieldTypes: filled(ast.fieldDecls.len()),
+            fnRet: filled(ast.functions.len()), constTypes: filled(ast.consts.len()),
+            constFlexible: falses(ast.consts.len()), constState: zeros(ast.consts.len()),
+            constOk: falses(ast.consts.len()), constBits: List.new(), constFloat: List.new(), constUses: List.new(),
+            current: NONE, module: NONE, currentStruct: NONE, currentSelf: NONE, unsafeDepth: 0,
+            loops: List.new(), inConst: false, unsure: false, vars: List.new(),
+            literals: List.new(), literalNeg: List.new(), negations: List.new(), textArg: NONE,
+            fieldIndex: filled(ast.exprs.len()), fieldDecl: filled(ast.exprs.len()), callTarget: filled(ast.exprs.len()), errorText: zeros(ast.exprs.len()), wrapperMethod: zeros(ast.exprs.len()), mapGet: filled(ast.exprs.len()), mapSet: filled(ast.exprs.len()), mapAssign: zeros(ast.exprs.len()), litNew: filled(ast.exprs.len()), litAdd: filled(ast.exprs.len()), listItems: filled(ast.exprs.len()), listItemsMut: filled(ast.exprs.len()),
+            listSlice: filled(ast.exprs.len()), listSliceMut: filled(ast.exprs.len()), listWrite: zeros(ast.exprs.len()), impls: List.new(),
+            callInst: noRanges(ast.exprs.len()), instArgs: List.new(), callIface: falses(ast.exprs.len()),
+            callRecv: falses(ast.exprs.len()), exprVariant: filled(ast.exprs.len()),
+            implTarget: filled(ast.impls.len()), implsKnown: false, laterBounds: List.new(),
+            pending: List.new(), copyNeeds: List.new(), reportedBounds: List.new(), copyIface: NONE, sendIface: NONE, displayIface: NONE, hashIface: NONE, shown: falses(ast.exprs.len()), sendCache: List.new(), copyCache: List.new(), dropCache: List.new(), usesCache: List.new(),
+            patTypes: filled(ast.patterns.len()), patVariant: filled(ast.patterns.len()), patResult: zeros(ast.patterns.len()), patOptional: zeros(ast.patterns.len()),
+            patLo: List.new(), patHi: List.new(), patEmpty: falses(ast.patterns.len()),
+            patWild: falses(ast.patterns.len()), matches: List.new(), synth: List.new(),
+            callValue: falses(ast.exprs.len()), captureMode: zeros(hir.captureIds.len()), closureStack: List.new(),
+            forNext: filled(ast.locals.len()), forItems: filled(ast.locals.len()), forItemsType: filled(ast.locals.len()), forItemsInst: List.new(),
+        }
+    }
+
+    // ---- messages ----------------------------------------------------------------------------
+
+    public function error(mut self, span: Span, message: &str) { self.diag.error(span.lo, span.hi, message) }
+    public function help(mut self, t: &str) { self.diag.help(t) }
+    public function note(mut self, t: &str) { self.diag.note(t) }
+    public function label(mut self, t: &str) { self.diag.label(t) }
+    public function str(self, sym: u32): &str { return self.ast.str(sym) }
+    public function span(self, e: u32): Span { return self.ast.span(e) }
+
+    // Something the checker cannot type: its type is unknown (and nothing more is reported).
+    public function skip(mut self): u32 {
+        self.unsure = true
+        return SKIPPED
+    }
+}
+
+struct Pair {
+    a: u32
+    b: u32
+}
+
+// A type parameter -> type map (`T` -> `i32`), for generic structs and functions.
+public struct Subst {
+    public from: List[u32]
+    public to: List[u32]
+
+    public function new(): Subst { return Subst { from: List.new(), to: List.new() } }
+
+    public function add(mut self, param: u32, t: u32) {
+        self.from.push(param)
+        self.to.push(t)
+    }
+
+    public function get(self, param: u32): u32 {
+        for i, p in self.from {
+            if p == param { return self.to.at(i) }
+        }
+        return NONE
+    }
+
+}
+
+public struct Marks {
+    vars: usize
+    literals: usize
+    negations: usize
+    uses: usize
+}
+
+struct ConstUse {
+    e: u32
+    c: u32
+}
+
+public struct ConstValue {
+    public ok: bool
+    public bits: u64 // integers (sign-extended to 64 bits), bool, char
+    public f: f64    // floats
+}
+
+function failed(): ConstValue { return ConstValue { ok: false, bits: 0, f: 0.0 } }
+function intValue(bits: u64): ConstValue { return ConstValue { ok: true, bits, f: 0.0 } }
+function floatValue(f: f64): ConstValue { return ConstValue { ok: true, bits: 0, f } }
+
+const I64_MIN_BITS: u64 = 0x8000000000000000
+
+// Rounds toward zero.
+function trunc(f: f64): f64 {
+    // already whole
+    if f >= 9223372036854775807.0 || f <= -9223372036854775807.0 || f != f { return f }
+    return (f as i64) as f64
+}
+
+// The remainder of a / b, with the sign of a (like C's fmod).
+function fmod(a: f64, b: f64): f64 {
+    if b == 0.0 || a != a || b != b {
+        let z = 0.0
+        return z / z
+    }
+    return a - trunc(a / b) * b
+}
+
+// 2 to the power n, as a float.
+function pow2(n: u32): f64 {
+    if n >= 64 { return 18446744073709551616.0 }
+    return ((1 as u64) << (n as u64)) as f64
+}
+
+// Made-up patterns have ids from SYNTH on.
+const SYNTH: u32 = 0x80000000
+
+struct Synth {
+    isVariant: bool // else a value
+    t: u32
+    variant: u32
+    bits: u64
+}
+
+// Rows of patterns, all of the same width (NONE: `_`).
+struct Matrix {
+    width: usize
+    rows: usize
+    cells: List[u32]
+
+    function new(width: usize): Matrix { return Matrix { width, rows: 0, cells: List.new() } }
+    function row(self, i: usize): &[]u32 { return &self.cells.items()[i * self.width..(i + 1) * self.width] }
+
+    function push(mut self, r: &[]u32) {
+        self.cells.pushAll(r)
+        self.rows += 1
+    }
+
+}
+
+// The end of the piece starting at starts[i] (pieces end where the next starts).
+function segmentEnd(starts: &List[u64], i: usize, hi: u64): u64 {
+    return if i + 1 < starts.len() { starts.at(i + 1) - 1 } else { hi }
+}
+
+// Adds `x` to the sorted list `l` (once).
+function insertSorted(l: &mut List[u64], x: u64) {
+    var i: usize = 0
+    while i < l.len() && l.at(i) < x { i += 1 }
+    if i < l.len() && l.at(i) == x { return }
+    l.push(x)
+    var j = l.len() - 1
+    while j > i {
+        l.set(j, l.at(j - 1))
+        j -= 1
+    }
+    l.set(i, x)
+}
+
+// `x` in upper-case hexadecimal digits.
+function hexText(x: u64): string {
+    if x == 0 { return string.from("0") }
+    var digits: List[u8] = List.new()
+    var v = x
+    while v > 0 {
+        let d = (v & 15) as u8
+        digits.push(if d < 10 { '0' as u8 + d } else { 'A' as u8 + d - 10 })
+        v = v >> 4
+    }
+    var out = string.new()
+    var i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.pushByte(digits.at(i))
+    }
+    return out
+}
+
+struct TypeName {
+    s: u32     // the struct, or NONE
+    inst: u32  // with type arguments written: its type, else NONE
+}
+
+public struct ImplEntry {
+    public target: u32
+    public iface: u32
+    public block: u32   // Ast.impls
+    public params: Range // its type parameters (`implement[T] ...`), of Ast.genericParams
+}
+
+struct PendingArg {
+    arg: u32       // the type argument
+    param: u32     // its type parameter (a Param type)
+    span: Span
+    what: string   // "`max`"
+    paramName: u32
+    hint: string
+    only: u32      // NONE: the parameter's bounds; else this interface (`@needs`)
+}
+
+struct CopyNeed {
+    t: u32    // the type that must be Copy
+    span: Span
+    f: u32    // the method
+}
+
+struct LaterBound {
+    t: u32
+    iface: u32
+    span: Span
+    message: string
+}
+
+function isBitwise(op: BinaryOp): bool { return op == BinaryOp.BitAnd || op == BinaryOp.BitOr || op == BinaryOp.BitXor }
+function isShift(op: BinaryOp): bool { return op == BinaryOp.Shl || op == BinaryOp.Shr }
+
+// "-128 to 127", "0 to 255"; empty for 128-bit types.
+function intRange(bits: u32, signed: bool): string {
+    if bits >= 128 { return string.new() }
+    if signed {
+        if bits == 64 { return string.from("-9223372036854775808 to 9223372036854775807") }
+        let max = ((1 as i64) << ((bits - 1) as i64)) - 1
+        return "{-max - 1} to {max}"
+    }
+    if bits == 64 { return string.from("0 to 18446744073709551615") }
+    return "0 to {((1 as u64) << (bits as u64)) - 1}"
+}
+
+function filled(n: usize): List[u32] {
+    var l: List[u32] = List.withCapacity(n)
+    for i in 0..n { l.push(NONE) }
+    return l
+}
+
+function zeros(n: usize): List[u8] {
+    var l: List[u8] = List.withCapacity(n)
+    for i in 0..n { l.push(0) }
+    return l
+}
+
+function noRanges(n: usize): List[Range] {
+    var l: List[Range] = List.withCapacity(n)
+    for i in 0..n { l.push(Range { start: 0, count: 0 }) }
+    return l
+}
+
+function falses(n: usize): List[bool] {
+    var l: List[bool] = List.withCapacity(n)
+    for i in 0..n { l.push(false) }
+    return l
+}
+
+// A name C code can use: letters, digits and `_`, not starting with a digit.
+public function isCName(n: &str): bool {
+    if n.len() == 0 { return false }
+    for i, b in n.bytes() {
+        let letter = (b >= 'a' as u8 && b <= 'z' as u8) || (b >= 'A' as u8 && b <= 'Z' as u8) || b == '_' as u8
+        if !letter && (i == 0 || b < '0' as u8 || b > '9' as u8) { return false }
+    }
+    return true
+}
+
+// The interrupts `@interrupt` can name: a Cortex-M processor's own exceptions, RISC-V's
+// machine interrupts, and IRQ0 to IRQ239, the chip's (its reference manual numbers them; on
+// RISC-V the interrupt's number in mcause).
+public function isInterruptName(n: &str): bool {
+    if n == "NMI" || n == "HardFault" || n == "MemManage" || n == "BusFault" || n == "UsageFault" ||
+       n == "SVCall" || n == "DebugMonitor" || n == "PendSV" || n == "SysTick" { return true }
+    // RISC-V
+    if n == "MachineSoftware" || n == "MachineTimer" || n == "MachineExternal" { return true }
+    return irqNumber(n) >= 0
+}
+
+// "IRQ17" -> 17; -1 if `n` is not IRQ0 to IRQ239.
+public function irqNumber(n: &str): i32 {
+    let b = n.bytes()
+    if b.len() < 4 || b.len() > 6 || !text.startsWith(n, "IRQ") { return -1 }
+    if b[3] == '0' as u8 && b.len() > 4 { return -1 }
+    var v: i32 = 0
+    for i in 3..b.len() {
+        if b[i] < '0' as u8 || b[i] > '9' as u8 { return -1 }
+        v = v * 10 + (b[i] - '0' as u8) as i32
+    }
+    return if v < 240 { v } else { -1 }
+}
+
+// `@needs("T: Ord")`: the type parameter, `T`.
+function needParam(arg: &str): &str { return text.trim(&arg[0..text.find(arg, ":").or(arg.len())]) }

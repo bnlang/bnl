@@ -1,0 +1,90 @@
+// exit: 0
+// Map[K, V] (alloc.map) with `Hash`: text and number keys, growth, removal,
+// a word count, and `Hash` for a type of the program.
+
+import alloc.map { Map }
+import alloc.list { List }
+import core.hash { Hash, combine, hashBytes }
+
+// Splits text at spaces and counts each word. The keys are views into `text`.
+function countWords(text: &str): Map[&str, i32] {
+    var counts: Map[&str, i32] = Map.new()
+    let b = text.bytes()
+    var start: usize = 0
+    for i in 0..=b.len() {
+        if i == b.len() || b[i] == ' ' as u8 {
+            if i > start {
+                let word = &text[start..i]
+                counts.set(word, counts.getOr(word, 0) + 1)
+            }
+            start = i + 1
+        }
+    }
+    return counts
+}
+
+// The smallest word first: a simple insertion sort over `&str` (uses `<` on text).
+function sorted(words: &mut List[&str]) {
+    for i in 1..words.len() {
+        var j = i
+        while j > 0 && words.at(j) < words.at(j - 1) {
+            let t = words.at(j)
+            words.set(j, words.at(j - 1))
+            words.set(j - 1, t)
+            j -= 1
+        }
+    }
+}
+
+enum Color { Red, Green, Blue }
+
+implement Hash for Color {
+    function hash(self): u64 {
+        return combine(hashBytes("Color".bytes()), match *self { Color.Red => 1, Color.Green => 2, Color.Blue => 3 })
+    }
+}
+
+function main() {
+    var ages: Map[&str, i32] = Map.new()
+    ages.set("Ada", 36)
+    ages.set("Grace", 45)
+    ages.set("Ada", 37)
+    if let a = ages.get("Ada") { println("Ada {a}") }
+    println("len {ages.len()}, has Bob {ages.has("Bob")}, Grace {ages.at("Grace")}")
+    if ages.get("Bob") == null { println("no Bob") }
+    ages.free()
+    println("after free: {ages.len()} {ages.isEmpty()}")
+
+    var squares: Map[i64, i64] = Map.new()
+    for i in 0..10000 { squares.set(i as i64, i as i64 * i as i64) }
+    var removed = 0
+    for i in 0..10000 { if i % 2 == 0 { if let x = squares.remove(i as i64) { removed += 1 } } }
+    var sum: i64 = 0
+    for i in 0..10000 { sum += squares.getOr(i as i64, 0) }
+    println("count {squares.len()}, removed {removed}, sum {sum}")
+    for i in 0..100 { squares.set(i as i64, 1) }  // reuses removed slots
+    var keys = squares.keys()
+    var values = squares.values()
+    var vsum: i64 = 0
+    for v in values { vsum += v }
+    println("count {squares.len()}, keys {keys.len()}, values sum {vsum}")
+    keys.free()
+    values.free()
+    squares.clear()
+    println("cleared: {squares.len()} {squares.has(1)}")
+    squares.free()
+
+    var counts = countWords("the cat and the dog and the bird আম জাম আম")
+    var words = counts.keys()
+    sorted(&mut words)
+    for w in words { print("{w}={counts.at(w)} ") }
+    println("")
+    words.free()
+    counts.free()
+
+    var colors: Map[Color, &str] = Map.new()
+    colors.set(Color.Red, "লাল")
+    colors.set(Color.Blue, "নীল")
+    println("{colors.getOr(Color.Red, "?")} {colors.getOr(Color.Green, "?")} {colors.getOr(Color.Blue, "?")}")
+    colors.free()
+}

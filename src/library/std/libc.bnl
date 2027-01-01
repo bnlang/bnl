@@ -1,0 +1,249 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// macOS: the C library functions the standard library calls. macOS has no stable system
+// call numbers; every program reaches the system through libSystem (/usr/lib/libSystem.B.dylib).
+// They are kept in this module so their names (read, rename, ...) do not clash with the
+// library's own functions: `libc.rename(...)`.
+//
+// On Intel Macs some functions have other names for the linker (`stat$INODE64`): the
+// versions with today's 64-bit file numbers, which Apple Silicon has under the plain names.
+// Structures used here (struct stat, struct dirent) then have the same layout on both.
+
+// ---- files and folders ----
+
+@os("macos")
+public extern "C" function isatty(fd: i32): i32
+
+@os("macos")
+public extern "C" function sched_yield(): i32
+
+@os("macos")
+public extern "C" function write(fd: i32, data: *const u8, count: usize): isize
+
+@os("macos")
+public extern "C" function read(fd: i32, data: *mut u8, count: usize): isize
+
+@os("macos")
+@variadic("2")
+public extern "C" function open(path: *const u8, flags: i32, mode: u32): i32
+
+@os("macos")
+public extern "C" function close(fd: i32): i32
+
+@os("macos")
+public extern "C" function access(path: *const u8, mode: i32): i32
+
+@os("macos")
+public extern "C" function unlink(path: *const u8): i32
+
+@os("macos")
+public extern "C" function mkdir(path: *const u8, mode: u16): i32
+
+@os("macos")
+public extern "C" function rmdir(path: *const u8): i32
+
+@os("macos")
+public extern "C" function rename(from: *const u8, to: *const u8): i32
+
+@os("macos")
+@arch("arm64")
+public extern "C" function stat(path: *const u8, buffer: *mut u8): i32
+
+@os("macos")
+@arch("x86_64")
+@symbol("stat$INODE64")
+public extern "C" function stat(path: *const u8, buffer: *mut u8): i32
+
+@os("macos")
+@arch("arm64")
+public extern "C" function opendir(path: *const u8): *mut u8
+
+@os("macos")
+@arch("x86_64")
+@symbol("opendir$INODE64")
+public extern "C" function opendir(path: *const u8): *mut u8
+
+@os("macos")
+@arch("arm64")
+public extern "C" function readdir(dir: *mut u8): *const u8
+
+@os("macos")
+@arch("x86_64")
+@symbol("readdir$INODE64")
+public extern "C" function readdir(dir: *mut u8): *const u8
+
+@os("macos")
+public extern "C" function closedir(dir: *mut u8): i32
+
+// The address of this thread's `errno`.
+@os("macos")
+@symbol("__error")
+public extern "C" function errnoAddress(): *mut i32
+
+// ---- memory ----
+
+@os("macos")
+public extern "C" function malloc(size: usize): *mut u8
+
+@os("macos")
+public extern "C" function realloc(memory: *mut u8, size: usize): *mut u8
+
+@os("macos")
+public extern "C" function free(memory: *mut u8)
+
+// ---- the process ----
+
+@os("macos")
+public extern "C" function exit(code: i32): never
+
+@os("macos")
+public extern "C" function getpid(): i32
+
+@os("macos")
+@symbol("_NSGetArgc")
+public extern "C" function argcAddress(): *mut i32
+
+@os("macos")
+@symbol("_NSGetArgv")
+public extern "C" function argvAddress(): *mut *mut *mut u8
+
+@os("macos")
+@symbol("_NSGetEnviron")
+public extern "C" function environAddress(): *mut *mut *mut u8
+
+@os("macos")
+public extern "C" function getenv(name: *const u8): *const u8
+
+@os("macos")
+public extern "C" function setenv(name: *const u8, value: *const u8, overwrite: i32): i32
+
+@os("macos")
+public extern "C" function getcwd(buffer: *mut u8, size: usize): *mut u8
+
+@os("macos")
+public extern "C" function chdir(path: *const u8): i32
+
+@os("macos")
+public extern "C" function posix_spawnp(pid: *mut i32, file: *const u8, actions: *const *mut u8,
+                                        attributes: *const *mut u8, argv: *const *mut u8,
+                                        envp: *const *mut u8): i32
+
+@os("macos")
+public extern "C" function posix_spawn_file_actions_init(actions: *mut *mut u8): i32
+
+@os("macos")
+public extern "C" function posix_spawn_file_actions_addopen(actions: *mut *mut u8, fd: i32, path: *const u8,
+                                                            flags: i32, mode: u16): i32
+
+@os("macos")
+public extern "C" function posix_spawn_file_actions_destroy(actions: *mut *mut u8): i32
+
+@os("macos")
+public extern "C" function waitpid(pid: i32, status: *mut i32, options: i32): i32
+
+@os("macos")
+public extern "C" function sysconf(name: i32): i64
+
+// ---- time ----
+
+@os("macos")
+public extern "C" function clock_gettime(clock: u32, spec: *mut i64): i32
+
+@os("macos")
+public extern "C" function nanosleep(wanted: *const i64, left: *mut i64): i32
+
+// ---- threads ----
+
+@os("macos")
+public extern "C" function pthread_create(thread: *mut usize, attributes: *const u8, start: *mut u8, arg: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_join(thread: usize, result: *mut *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_mutex_init(mutex: *mut u8, attributes: *const u8): i32
+
+@os("macos")
+public extern "C" function pthread_mutex_lock(mutex: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_mutex_unlock(mutex: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_mutex_destroy(mutex: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_cond_init(condition: *mut u8, attributes: *const u8): i32
+
+@os("macos")
+public extern "C" function pthread_cond_wait(condition: *mut u8, mutex: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_cond_signal(condition: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_cond_broadcast(condition: *mut u8): i32
+
+@os("macos")
+public extern "C" function pthread_cond_destroy(condition: *mut u8): i32
+
+// ---- random bytes ----
+
+// Fills `buffer` with random bytes from the system (at most 256 at a time); 0 when done.
+@os("macos")
+public extern "C" function getentropy(buffer: *mut u8, length: usize): i32
+
+// ---- sockets (std.net) ----
+
+@os("macos")
+public extern "C" function socket(family: i32, kind: i32, protocol: i32): i32
+
+@os("macos")
+public extern "C" function connect(fd: i32, address: *const u8, length: u32): i32
+
+@os("macos")
+public extern "C" function bind(fd: i32, address: *const u8, length: u32): i32
+
+@os("macos")
+public extern "C" function listen(fd: i32, backlog: i32): i32
+
+@os("macos")
+public extern "C" function accept(fd: i32, address: *mut u8, length: *mut u32): i32
+
+@os("macos")
+public extern "C" function recvfrom(fd: i32, buffer: *mut u8, length: usize, flags: i32, from: *mut u8,
+                                    fromLength: *mut u32): isize
+
+@os("macos")
+public extern "C" function sendto(fd: i32, data: *const u8, length: usize, flags: i32, to: *const u8,
+                                  toLength: u32): isize
+
+@os("macos")
+public extern "C" function shutdown(fd: i32, how: i32): i32
+
+@os("macos")
+public extern "C" function setsockopt(fd: i32, level: i32, name: i32, value: *const u8, length: u32): i32
+
+@os("macos")
+public extern "C" function getsockopt(fd: i32, level: i32, name: i32, value: *mut u8, length: *mut u32): i32
+
+@os("macos")
+public extern "C" function getsockname(fd: i32, address: *mut u8, length: *mut u32): i32
+
+@os("macos")
+public extern "C" function getpeername(fd: i32, address: *mut u8, length: *mut u32): i32
+
+@os("macos")
+public extern "C" function poll(fds: *mut u8, count: u32, timeout: i32): i32
+
+@os("macos")
+@variadic("2")
+public extern "C" function fcntl(fd: i32, command: i32, argument: i32): i32
+
+@os("macos")
+public extern "C" function getaddrinfo(node: *const u8, service: *const u8, hints: *const u8,
+                                       result: *mut *mut u8): i32
+
+@os("macos")
+public extern "C" function freeaddrinfo(info: *mut u8)

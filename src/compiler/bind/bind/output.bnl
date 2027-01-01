@@ -1,0 +1,503 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// C headers to Bnlang (app.bind.bind): the functions of Binder for writing Bnlang.
+
+import alloc.list { List }
+import app.basic.path
+import app.bind.ctoken { C_NUMBER, C_STRING, C_PUNCT }
+import core.text
+import app.bind.bind { Binder, Bound, Function, K_ARRAY, K_BOOL, K_FLOAT, K_FUNC, K_INT, K_NAMED, K_PTR, K_RECORD, K_VOID, SIZE_ISIZE, SIZE_USIZE, cString, contains, floatText, intText, isFloatLiteral, isReserved, truncate }
+
+implement Binder {
+    // ---- writing Bnlang -----------------------------------------------------------------------
+
+    function write(mut self, out: &mut Bound, header: &str, link: &str) {
+        var reserved: List[u32] = List.new() // names functions and constants take
+        // which structs: those defined in the bound files, and what bound things use
+        for i in 1..self.records.len() {
+            let r = self.records.at(i)
+            if r.bound && r.defined { self.markRecord(i as u32) }
+        }
+        var funcs = string.new()
+        var skipped = string.new()
+        var fnNames: List[u32] = List.new()
+        for i in 0..self.functions.len() {
+            let f = self.functions.at(i)
+            if !f.bound || f.isStatic { continue }
+            fnNames.push(f.name)
+        }
+        for i in 0..self.functions.len() {
+            let f = self.functions.at(i)
+            if !f.bound || f.isStatic { continue }
+            var why = string.new()
+            var line = self.functionText(&f, link, &mut why)
+            let name = self.pre.names.text(f.name)
+            if isReserved(name) && why.isEmpty() { why.push("`{name}` is a Bnlang keyword") }
+            if !why.isEmpty() {
+                skipped.push("// not bound: {name} ({why.text()})\n")
+                out.skipped += 1
+                continue
+            }
+            funcs.push(line.text())
+            out.functions += 1
+        }
+        // names for the structs (unique, not a keyword, not a function's)
+        var taken: List[string] = List.new()
+        for n in fnNames { taken.push(string.from(self.pre.names.text(n))) }
+        for i in 1..self.records.len() {
+            var r = self.records.at(i)
+            if !r.used { continue }
+            var base = if r.name != 0 { string.from(self.pre.names.text(r.name)) } else { "Anon{i}" }
+            if r.tag == 0 && r.name != 0 && !self.isTopName(i as u32) {
+                let parent = self.parentOf(i as u32)
+                if parent != 0 { base = "{self.recordName(parent)}_{base.text()}" } else { base = "Anon{i}_{base.text()}" }
+            }
+            if isReserved(base.text()) { base.push("_") }
+            var name = string.from(base.text())
+            var n = 2
+            while contains(&taken, name.text()) {
+                name = "{base.text()}{n}"
+                n += 1
+            }
+            taken.push(string.from(name.text()))
+            r.name = self.pre.names.id(name.text())
+            self.records.set(i, r)
+        }
+        var structs = string.new()
+        for i in 1..self.records.len() {
+            let r = self.records.at(i)
+            if !r.used { continue }
+            var s = self.recordText(i as u32)
+            structs.push(s.text())
+            out.structs += 1
+        }
+        // the functions again, now with the structs' final names
+        funcs = string.new()
+        for i in 0..self.functions.len() {
+            let f = self.functions.at(i)
+            if !f.bound || f.isStatic { continue }
+            var why = string.new()
+            var line = self.functionText(&f, link, &mut why)
+            if why.isEmpty() && !isReserved(self.pre.names.text(f.name)) { funcs.push(line.text()) }
+        }
+
+        var consts = string.new()
+        for e in 0..self.enums.len() {
+            let info = self.enums.at(e)
+            if !info.bound || info.count == 0 { continue }
+            var ty = "i32"
+            for k in 0..info.count {
+                let v = self.enumerators.at((info.first + k) as usize).value
+                if v > 2147483647 || v < -2147483648 { ty = "i64" }
+            }
+            var title = if info.name != 0 { string.from(self.pre.names.text(info.name)) } else { string.from("(no name)") }
+            consts.push("\n// enum {title.text()}\n")
+            for k in 0..info.count {
+                let en = self.enumerators.at((info.first + k) as usize)
+                let name = self.pre.names.text(en.name)
+                if isReserved(name) || contains(&taken, name) { continue }
+                consts.push("public const {name}: {ty} = {intText(en.value)}\n")
+                taken.push(string.from(name))
+                out.constants += 1
+            }
+        }
+        var macros = string.new()
+        for i in 0..self.pre.defines.len() {
+            let name = self.pre.defines.at(i)
+            var nameText = string.from(self.pre.names.text(name))
+            let n = nameText.text()
+            if text.startsWith(n, "_") || isReserved(n) || contains(&taken, n) || self.enumValues.has(name) { continue }
+            if !self.pre.isMacro(name) { continue } // #undef later
+            var c = self.macroConstant(name)
+            if c.isEmpty() { continue }
+            macros.push("public const {n}: {c.text()}\n")
+            taken.push(string.from(n))
+            out.constants += 1
+        }
+
+        let t = self.target
+        var o = &mut out.text
+        o.push("// Made by `bnl bind {path.fileName(header)}` for {t.name}: the C declarations of the header\n")
+        o.push("// as Bnlang. C's `long` is {self.longBits()} bits there; calling C is `unsafe`.\n")
+        if !macros.isEmpty() {
+            o.push("\n// #define\n")
+            o.push(macros.text())
+        }
+        o.push(consts.text())
+        if !structs.isEmpty() {
+            o.push("\n")
+            o.push(structs.text())
+        }
+        if !funcs.isEmpty() {
+            if structs.isEmpty() { o.push("\n") }
+            o.push(funcs.text())
+        }
+        if !skipped.isEmpty() {
+            o.push("\n")
+            o.push(skipped.text())
+        }
+    }
+
+    // Is record `ri` a member's type (named after the member, not on its own)?
+    function isTopName(self, ri: u32): bool {
+        let r = self.records.at(ri as usize)
+        if r.tag != 0 { return true }
+        for k in 0..self.fields.len() {
+            let f = self.fields.at(k)
+            let ft = self.types.at(f.ty as usize)
+            if ft.kind == K_RECORD && ft.record == ri && f.name == r.name { return false }
+        }
+        return true
+    }
+
+    // Does a value of type `ty` hold (not through a pointer) a union whose members are all
+    // floating-point numbers? C passes it in floating-point registers, the bytes Bnlang has
+    // for it in integer ones.
+    function floatUnion(self, ty: u32): bool {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_ARRAY { return self.floatUnion(t.of) }
+        if t.kind != K_RECORD { return false }
+        let r = self.records.at(t.record as usize)
+        if r.isUnion { return self.onlyFloats(ty) }
+        for k in 0..r.fieldCount {
+            if self.floatUnion(self.fields.at((r.fields + k) as usize).ty) { return true }
+        }
+        return false
+    }
+
+    function onlyFloats(self, ty: u32): bool {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_FLOAT { return true }
+        if t.kind == K_ARRAY { return self.onlyFloats(t.of) }
+        if t.kind != K_RECORD { return false }
+        let r = self.records.at(t.record as usize)
+        if r.fieldCount == 0 { return false }
+        for k in 0..r.fieldCount {
+            if !self.onlyFloats(self.fields.at((r.fields + k) as usize).ty) { return false }
+        }
+        return true
+    }
+
+    // The record with a member of record type `ri`, or 0.
+    function parentOf(self, ri: u32): u32 {
+        for p in 1..self.records.len() {
+            let r = self.records.at(p)
+            for k in 0..r.fieldCount {
+                let ft = self.types.at(self.fields.at((r.fields + k) as usize).ty as usize)
+                if ft.kind == K_RECORD && ft.record == ri { return p as u32 }
+            }
+        }
+        return 0
+    }
+
+    // Record `ri` is needed: and what it holds.
+    function markRecord(mut self, ri: u32) {
+        var r = self.records.at(ri as usize)
+        if r.used { return }
+        r.used = true
+        self.records.set(ri as usize, r)
+        if !r.defined || r.why != 0 { return }
+        for k in 0..r.fieldCount {
+            let f = self.fields.at((r.fields + k) as usize)
+            self.markType(f.ty)
+        }
+    }
+
+    function markType(mut self, ty: u32) {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_RECORD { self.markRecord(t.record) } else if t.kind == K_PTR || t.kind == K_ARRAY { self.markType(t.of) } else if t.kind == K_FUNC {
+            for k in 0..t.paramCount {
+                let p = self.paramTypes.at((t.params + k) as usize)
+                self.markType(p)
+            }
+            self.markType(t.of)
+        }
+    }
+
+    function functionText(mut self, f: &Function, link: &str, why: &mut string): string {
+        let t = self.types.at(f.ty as usize)
+        var s = string.new()
+        if t.variadic {
+            why.push("variadic: Bnlang cannot pass a varying number of arguments")
+            return s
+        }
+        if t.stdcall && self.target.arch == "x86" && self.target.os == "windows" {
+            why.push("__stdcall")
+            return s
+        }
+        var params = string.new()
+        for k in 0..t.paramCount {
+            let pt = self.paramTypes.at((t.params + k) as usize)
+            self.markType(pt)
+            if self.floatUnion(pt) {
+                why.push("a union of floating-point numbers, by value")
+                return s
+            }
+            var ptext = self.bnType(pt, false, why)
+            if !why.isEmpty() { return s }
+            if k > 0 { params.push(", ") }
+            var pname = string.new()
+            let pn = self.paramNames.at((t.params + k) as usize)
+            if pn == 0 { pname = "p{k}" } else { pname = string.from(self.pre.names.text(pn)) }
+            if isReserved(pname.text()) { pname.push("_") }
+            params.push("{pname.text()}: {ptext.text()}")
+        }
+        var result = string.new()
+        let rt = self.types.at(t.of as usize)
+        if rt.kind != K_VOID {
+            self.markType(t.of)
+            if self.floatUnion(t.of) {
+                why.push("a union of floating-point numbers, by value")
+                return s
+            }
+            var r = self.bnType(t.of, false, why)
+            if !why.isEmpty() { return s }
+            result = ": {r.text()}"
+        }
+        if link.len() > 0 { s.push("@link(\"{link}\")\n") }
+        s.push("public extern \"C\" function {self.pre.names.text(f.name)}({params.text()}){result.text()}\n")
+        return s
+    }
+
+    function recordText(mut self, ri: u32): string {
+        let r = self.records.at(ri as usize)
+        var nameText = string.from(self.pre.names.text(r.name))
+        let name = nameText.text()
+        var s = string.new()
+        var why = string.new()
+        if r.defined && r.why == 0 && self.isPacked(ri) { why.push("packed with #pragma pack") }
+        if r.why != 0 { why.push(self.pre.names.text(r.why)) }
+        if !r.defined {
+            s.push("// Only used through pointers: C does not show what is inside.\npublic struct {name} {{}}\n\n")
+            return s
+        }
+        if r.isUnion && why.isEmpty() {
+            let size = self.recordLayout(ri, true)
+            let align = self.recordLayout(ri, false)
+            if size > 0 && align > 0 {
+                var members = string.new()
+                for k in 0..r.fieldCount {
+                    let f = self.fields.at((r.fields + k) as usize)
+                    if k > 0 { members.push(", ") }
+                    members.push(self.pre.names.text(f.name))
+                }
+                let unit = if align >= 16 { "u128" } else if align >= 8 { "u64" } else if align >= 4 { "u32" } else if align >= 2 { "u16" } else { "u8" }
+                let n = size / (if align >= 16 { 16 } else { align })
+                s.push("// union {name}: one of {members.text()} (Bnlang has no unions: its bytes)\n")
+                s.push("@repr(\"C\")\npublic struct {name} {{\n    public bytes: [{n}]{unit}\n}}\n\n")
+                return s
+            }
+            why.push("its size is unknown")
+        }
+        var body = string.new()
+        if why.isEmpty() {
+            for k in 0..r.fieldCount {
+                let f = self.fields.at((r.fields + k) as usize)
+                var fw = string.new()
+                var ft = self.bnType(f.ty, false, &mut fw)
+                if !fw.isEmpty() {
+                    why = "member {self.pre.names.text(f.name)}: {fw.text()}"
+                    break
+                }
+                var fname = string.from(self.pre.names.text(f.name))
+                if fname.isEmpty() { fname = "field{k}" }
+                if isReserved(fname.text()) { fname.push("_") }
+                body.push("    public {fname.text()}: {ft.text()}\n")
+            }
+        }
+        if !why.isEmpty() {
+            s.push("// Only through pointers ({why.text()}).\npublic struct {name} {{}}\n\n")
+            return s
+        }
+        s.push("@repr(\"C\")\npublic struct {name} {{\n{body.text()}}}\n")
+        if self.holdsPointer(ri) { s.push("implement Copy for {name} {{}}\n") }
+        s.push("\n")
+        return s
+    }
+
+    // Does the record hold a raw pointer (then it is Copy only when it says so)?
+    function holdsPointer(self, ri: u32): bool {
+        let r = self.records.at(ri as usize)
+        for k in 0..r.fieldCount {
+            let f = self.fields.at((r.fields + k) as usize)
+            if self.typeHoldsPointer(f.ty) { return true }
+        }
+        return false
+    }
+
+    function typeHoldsPointer(self, ty: u32): bool {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_PTR {
+            let p = self.types.at(t.of as usize)
+            return p.kind != K_FUNC
+        }
+        if t.kind == K_ARRAY { return self.typeHoldsPointer(t.of) }
+        if t.kind == K_RECORD { return self.holdsPointer(t.record) }
+        return false
+    }
+
+    // Type `ty` in Bnlang; `pointee`: as what a pointer points to. If Bnlang cannot say it,
+    // `why` says why.
+    function bnType(mut self, ty: u32, pointee: bool, why: &mut string): string {
+        let t = self.types.at(ty as usize)
+        if t.kind == K_VOID {
+            if pointee { return string.from("u8") }
+            why.push("a `void` value")
+            return string.new()
+        }
+        if t.kind == K_INT {
+            if t.size == SIZE_USIZE { return string.from("usize") }
+            if t.size == SIZE_ISIZE { return string.from("isize") }
+            if t.plainChar { return string.from(if pointee || self.unsignedChar() { "u8" } else { "i8" }) }
+            return "{if t.signed { "i" } else { "u" }}{t.bits}"
+        }
+        if t.kind == K_FLOAT { return "f{t.bits}" }
+        if t.kind == K_BOOL { return string.from("bool") }
+        if t.kind == K_PTR {
+            let p = self.types.at(t.of as usize)
+            if p.kind == K_FUNC { return self.cfnType(t.of, why) }
+            var inner = string.new()
+            var w = string.new()
+            inner = self.bnType(t.of, true, &mut w)
+            if !w.isEmpty() { inner = string.from("u8") } // to what Bnlang cannot say: bytes
+            if p.kind == K_RECORD { self.markRecord(p.record) }
+            return "*{if p.isConst { "const" } else { "mut" }} {inner.text()}"
+        }
+        if t.kind == K_ARRAY {
+            if t.count < 0 {
+                why.push("an array without a length")
+                return string.new()
+            }
+            var e = self.bnType(t.of, false, why)
+            return "[{t.count}]{e.text()}"
+        }
+        if t.kind == K_FUNC {
+            why.push("a function type")
+            return string.new()
+        }
+        if t.kind == K_RECORD {
+            let r = self.records.at(t.record as usize)
+            self.markRecord(t.record)
+            if !pointee {
+                if !r.defined {
+                    why.push("struct {self.recordName(t.record)} is only declared")
+                    return string.new()
+                }
+                if r.why != 0 || self.isPacked(t.record) {
+                    why.push("struct {self.recordName(t.record)} cannot be a Bnlang struct")
+                    return string.new()
+                }
+            }
+            return string.from(self.recordName(t.record))
+        }
+        if t.kind == K_NAMED {
+            why.push("unknown type `{self.pre.names.text(t.name)}`")
+            return string.new()
+        }
+        why.push(self.pre.names.text(t.name))
+        return string.new()
+    }
+
+    function recordName(self, ri: u32): &str {
+        let r = self.records.at(ri as usize)
+        return self.pre.names.text(r.name)
+    }
+
+    function cfnType(mut self, fty: u32, why: &mut string): string {
+        let t = self.types.at(fty as usize)
+        if t.variadic {
+            why.push("a variadic function's address")
+            return string.new()
+        }
+        var s = string.from("extern \"C\" function(")
+        for k in 0..t.paramCount {
+            if k > 0 { s.push(", ") }
+            let pt = self.paramTypes.at((t.params + k) as usize)
+            var p = self.bnType(pt, false, why)
+            if !why.isEmpty() { return string.new() }
+            s.push(p.text())
+        }
+        s.push(")")
+        let rt = self.types.at(t.of as usize)
+        if rt.kind != K_VOID {
+            var r = self.bnType(t.of, false, why)
+            if !why.isEmpty() { return string.new() }
+            s.push(": ")
+            s.push(r.text())
+        }
+        return s
+    }
+
+    // A #define as a constant's type and value ("i32 = 5", "&str = \"x\""), or "".
+    function macroConstant(mut self, name: u32): string {
+        var toks = self.pre.macroValue(name)
+        if toks.isEmpty() { return string.new() }
+        // strings, one after another
+        var allStrings = true
+        for t in toks {
+            if t.kind != C_STRING { allStrings = false }
+        }
+        if allStrings {
+            var s = string.from("&str = \"")
+            for t in toks {
+                let w = self.pre.names.text(t.name)
+                if !text.startsWith(w, "\"") { return string.new() } // L"..." and others
+                if !cString(&w[1..w.len() - 1], &mut s) { return string.new() }
+            }
+            s.push("\"")
+            return s
+        }
+        // a floating-point number: 1.5, -2.0f, (0.25)
+        var number = string.new()
+        var negative = false
+        var floats = 0
+        var others = 0
+        for t in toks {
+            let w = self.pre.names.text(t.name)
+            if t.kind == C_NUMBER && isFloatLiteral(w) {
+                floats += 1
+                number = string.from(w)
+            } else if t.kind == C_PUNCT && w == "-" {
+                negative = !negative
+            } else if !(t.kind == C_PUNCT && (w == "(" || w == ")" || w == "+")) {
+                others += 1
+            }
+        }
+        if floats > 0 {
+            if floats != 1 || others != 0 { return string.new() }
+            var f = floatText(number.text())
+            if f.isEmpty() { return string.new() }
+            let single = text.endsWith(number.text(), "f") || text.endsWith(number.text(), "F")
+            return "{if single { "f32" } else { "f64" }} = {if negative { "-" } else { "" }}{f.text()}"
+        }
+        // an integer expression, worked out by the parser's rules
+        let mark = self.toks.len()
+        let savedPos = self.pos
+        // the last token is C_END: the expression goes before it, then its own end
+        let end = self.toks.at(mark - 1)
+        self.toks.truncate(mark - 1)
+        let start = self.toks.len()
+        self.toks.pushAll(toks.items())
+        self.toks.push(end)
+        self.pos = start
+        self.evalFailed = false
+        self.evalUnsigned = false
+        self.evalWide = false
+        var v = self.constant()
+        if !self.evalWide { v = truncate(v, 32, !self.evalUnsigned) }
+        let complete = self.atEnd()
+        let unsigned = self.evalUnsigned
+        let failed = self.evalFailed
+        self.toks.truncate(start)
+        self.toks.push(end)
+        self.pos = savedPos
+        if failed || !complete { return string.new() }
+        if unsigned {
+            if v >= 0 && v <= 4294967295 { return "u32 = {v}" }
+            return "u64 = {v as u64}"
+        }
+        if v >= -2147483648 && v <= 2147483647 { return "i32 = {intText(v)}" }
+        return "i64 = {intText(v)}"
+    }
+}

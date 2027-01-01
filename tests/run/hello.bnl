@@ -1,0 +1,14 @@
+// exit: 0
+// The first program that prints. `print`, `println` and `printInt` are written in
+// Bnlang (library/prelude.bnl) on top of the operating system's write function.
+
+function main(): i32 {
+    println("Hello, world!")
+    print("1 + 2 = ")
+    printInt(1 + 2)
+    println("")
+    printInt(-9223372036854775807 - 1)
+    println("")
+    println("tab:\t| quote: \" | unicode: \u{1F600}")
+    return 0
+}

@@ -1,0 +1,41 @@
+// Every kind of item.
+
+import app.geometry
+public import alloc.list { List, map as m }
+import "./util.bnl" as u
+
+const LIMIT: u32 = 10
+public const NAMES: [2]&str = ["a", "b"]
+
+@os("windows")
+@link("kernel32")
+extern "C" function ExitProcess(code: u32): never
+
+@intrinsic
+public function sizeOf[T](): usize
+
+public struct Pair[A, B: Ord + Copy] {
+    public first: A
+    second: B
+
+    function swap(mut self) { }
+    public function take(move self): A { return self.first }
+    function get(self, i: usize): &B? { return null }
+}
+
+enum Shape {
+    Circle(radius: f64)
+    Rect(f64, f64)
+    Empty
+}
+
+interface Area {
+    function area(self): f64
+}
+
+implement Area for Shape {
+    function area(self): f64 { return 0.0 }
+}
+
+function fail(): !Error { }
+function maybe(p: *const u8, q: *mut [4]i32, r: &mut []geometry.Point): i32!? { return 0 }

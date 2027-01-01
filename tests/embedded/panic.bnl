@@ -1,0 +1,6 @@
+// exit: 101
+// panic prints to standard error and ends the program with 101.
+function main() {
+    println("before")
+    panic("stopped on purpose")
+}

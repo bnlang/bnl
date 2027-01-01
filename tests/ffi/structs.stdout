@@ -1,0 +1,18 @@
+small 7 14 84 34
+pair 42949672960 -5 4995
+mixed 3 350 75 33575
+v2 150 300 1800
+v3 400 23400
+v4d 500 540125
+big 4 13 132853
+tiny 9 10 11 91011
+nested 6 -6 7 547
+spill 29979
+widen -439993 44 127
+callback small 21
+callback mixed 11 300 150
+callback big 8 26
+address 1002 true
+own address 10
+exports 16826
+direct 60 36

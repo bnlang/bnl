@@ -1,0 +1,476 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Running what was built: `bnl run` and `bnl test` here, in an emulator or WASI runtime, or
+// on a board (copied to its drive, flashed, or by the tool its chip file names).
+
+import std.process
+import std.fs
+import alloc.list { List }
+import app.basic.diagnostics { Diagnostics }
+import app.resolve.load { Program }
+import app.codegen.target { hostTarget, runsHere }
+import app.basic.path
+import std.env
+import std.io
+import core.text
+import app.package.packages { Packages, ToolInfo, NO_PACKAGE }
+import app.package.tools { toolProgram }
+import app.package.store { findProgram }
+import app.cli.options { Options, failed }
+
+// `test`: runs each test of the program built at `exe` (in test mode) on its own: the test
+// program runs test number BNL_TEST. Prints what failed; 1 if one did.
+public function runTests(o: &Options, exe: &str, tests: &[]string, diag: &mut Diagnostics): i32 {
+    var qemu = emulator(o)
+    if !runsHere(&o.target) && qemu.isEmpty() {
+        cannotRun(o, diag)
+        return 1
+    }
+    var args: List[&str] = List.new()
+    var runner = wasmRunner(o, qemu.text(), exe)
+    if !qemu.isEmpty() { emulated(&mut args, exe, runner.text()) }
+    args.pushAll(o.programArgs.items())
+    let program = if qemu.isEmpty() { exe } else { qemu.text() }
+    var chosen: List[usize] = List.new()
+    for k, t in tests {
+        if o.name.len() == 0 || text.contains(t.text(), o.name) { chosen.push(k) }
+    }
+    if tests.len() == 0 {
+        println("no tests: mark a function `@test` (`@test function addsNumbers() {{ assert(add(2, 3) == 5) }}`)")
+        return 0
+    }
+    println("running {chosen.len()} test{if chosen.len() == 1 { "" } else { "s" }}")
+    var passed = 0
+    var failed: List[usize] = List.new()
+    for k in chosen {
+        let name = tests[k].text()
+        var number = "{k}"
+        env.set("BNL_TEST", number.text()) or {}
+        var r = process.run(program, args.items()) or err {
+            diag.errorHere("could not start the tests")
+            diag.flush()
+            return 1
+        }
+        if r.code == 0 {
+            println("test {name} ... ok")
+            passed += 1
+            continue
+        }
+        println("test {name} ... FAILED")
+        failed.push(k)
+        for part in [r.out.text(), r.err.text()] {
+            let lines = text.split(part, "\n")
+            for line in lines {
+                if line.len() > 0 { println("    {line}") }
+            }
+        }
+        let trapped = if o.target.isWindows() { r.code as u32 == 0xC000001D } else if o.target.isWasm() { wasmTrapped(qemu.text(), r.code) } else { r.code == 132 || r.code == 133 }
+        if trapped {
+            println("    a runtime check failed (an index out of bounds, integer overflow, division by zero, or a too-large shift)")
+        } else if r.code == 1 && r.err.isEmpty() {
+            println("    it returned an error")
+        } else if r.code != 101 && r.code != 1 {
+            println("    exit code {r.code}")
+        }
+    }
+    let notRun = tests.len() - chosen.len()
+    var others = string.new()
+    if notRun > 0 { others = ", {notRun} not run (not matching `{o.name}`)" }
+    if !runner.isEmpty() && runner.text() != "wasmtime" { fs.remove(runner.text()) or {} }
+    println("")
+    println("{passed} passed, {failed.len()} failed{others.text()}")
+    return if failed.isEmpty() { 0 } else { 1 }
+}
+
+// `run`: runs the program built at `exe` on this console. Returns its exit code; 101 when a
+// runtime check stopped it.
+public function runProgram(o: &Options, exe: &str, packages: &Packages, diag: &mut Diagnostics): i32 {
+    if o.target.isNone() {
+        let how = o.target.run
+        if text.startsWith(how, "drive ") { return copyToBoard(text.trim(&how[6..]), exe, diag) }
+        if how == "stm32" { return flashStm32(o, exe, diag) }
+        if text.startsWith(how, "command ") { return runCommand(o, text.trim(&how[8..]), exe, diag) }
+        if text.startsWith(how, "tool ") { return runTool(o, text.trim(&how[5..]), exe, packages, diag) }
+        return runInQemu(o, exe, diag)
+    }
+    var qemu = emulator(o)
+    if !runsHere(&o.target) && qemu.isEmpty() {
+        cannotRun(o, diag)
+        return 1
+    }
+    var args: List[&str] = List.new()
+    var runner = wasmRunner(o, qemu.text(), exe)
+    if !qemu.isEmpty() { emulated(&mut args, exe, runner.text()) }
+    args.pushAll(o.programArgs.items())
+    let code = process.call(if qemu.isEmpty() { exe } else { qemu.text() }, args.items()) or err {
+        diag.errorHere("could not start the program")
+        diag.flush()
+        return 1
+    }
+    if !runner.isEmpty() && runner.text() != "wasmtime" { fs.remove(runner.text()) or {} }
+    let trapped = if o.target.isWindows() { code as u32 == 0xC000001D } // STATUS_ILLEGAL_INSTRUCTION
+                  else if o.target.isWasm() { wasmTrapped(qemu.text(), code) }
+                  else { code == 132 || code == 133 } // SIGILL (x86 ud2) or SIGTRAP (arm64 brk)
+    if trapped && o.target.isWasm() { // a WebAssembly trap: a failed check or no stack left
+        eprint("bnl: the program stopped: a runtime check failed (an index out of bounds, integer overflow, division by zero, or a too-large shift), or it ran out of stack\n")
+        return 101
+    }
+    if trapped { // a trap
+        eprint("bnl: the program stopped: a runtime check failed (an index out of bounds, integer overflow, division by zero, or a too-large shift)\n")
+        return 101
+    }
+    return code
+}
+
+// `run` for a microcontroller: in QEMU, on an emulated board of the processor's family
+// (ARM: the micro:bit, a Cortex-M0; MPS2 AN385, AN386, AN505: a Cortex-M3, M4, M33; RISC-V:
+// the `virt` board). The program prints and exits through semihosting.
+function runInQemu(o: &Options, exe: &str, diag: &mut Diagnostics): i32 {
+    if o.target.isAvr() { return runAvrInQemu(exe, diag) }
+    let riscv = o.target.isRiscv()
+    let name = if riscv { "qemu-system-riscv32" } else { "qemu-system-arm" }
+    var qemu = findQemu(name)
+    if qemu.isEmpty() {
+        diag.errorHere("cannot run a program for {o.target.name}: QEMU ({name}) is not installed")
+        diag.flush()
+        eprint("help: install QEMU (https://www.qemu.org/download/) and put {name} on the PATH, or build with `bnl build` and load the .elf onto the board\n")
+        return 1
+    }
+    let triple = o.target.triple
+    let board = if riscv { "virt" } else if o.target.isArmV6m() { "microbit" } else if text.startsWith(triple, "thumbv7m-") { "mps2-an385" }
+                else if text.startsWith(triple, "thumbv8m") { "mps2-an505" } else { "mps2-an386" }
+    var args: List[&str] = List.new()
+    args.pushAll(&["-M", board, "-nographic", "-monitor", "none", "-semihosting-config", "enable=on,target=native"])
+    if riscv { args.pushAll(&["-bios", "none"]) }
+    args.pushAll(&["-kernel", exe])
+    let code = process.call(qemu.text(), args.items()) or err {
+        diag.errorHere("could not start {qemu.text()}")
+        diag.flush()
+        return 1
+    }
+    if code == 132 {
+        eprint("bnl: the program stopped: a runtime check failed (an index out of bounds, integer overflow, division by zero, or a too-large shift), or a fault (a bad memory access)\n")
+        return 101
+    }
+    if code == 134 {
+        eprint("bnl: the program stopped: an interrupt came that it has no `@interrupt` function for\n")
+        return 101
+    }
+    return code
+}
+
+// AVR in QEMU's Arduino Mega (ATmega1280): its first serial port is QEMU's output, where the
+// start code ends the program with 0xFF and the exit code (0xFF 0xFF: one 0xFF of the
+// program's; 0xFF 0xFE ... 0xFF 0xFD: standard error's); QEMU itself cannot stop, so it is
+// stopped here.
+function runAvrInQemu(exe: &str, diag: &mut Diagnostics): i32 {
+    let name = "qemu-system-avr"
+    var qemu = findQemu(name)
+    if qemu.isEmpty() {
+        diag.errorHere("cannot run a program for avr-none: QEMU ({name}) is not installed")
+        diag.flush()
+        eprint("help: install QEMU (https://www.qemu.org/download/) and put {name} on the PATH, or build with `bnl build` and load the .elf onto the board\n")
+        return 1
+    }
+    var child = process.Command.new(qemu.text())
+        .args(&["-M", "mega", "-nographic", "-monitor", "none", "-bios", exe])
+        .stdout(process.Stdio.Piped).spawn() or err {
+        diag.errorHere("could not start {qemu.text()}")
+        diag.flush()
+        return 1
+    }
+    var out = io.stdout()
+    var errors = io.stderr()
+    var toError = false
+    var code: i32 = -1
+    if let taken = child.takeStdout() {
+        var pipe = taken
+        var buffer: [512]u8 = [0; 512]
+        var shown: List[u8] = List.new()
+        var marker = false
+        while code < 0 {
+            let n = pipe.read(&mut buffer[..]) or { 0 }
+            if n == 0 { break }
+            for b in buffer[0..n] {
+                if marker {
+                    marker = false
+                    if b == 0xFF {
+                        shown.push(b)
+                    } else if b == 0xFE || b == 0xFD {
+                        if toError { errors.write(shown.items()) or {} } else { out.write(shown.items()) or {} }
+                        shown.clear()
+                        toError = b == 0xFE
+                    } else {
+                        code = b as i32
+                        break
+                    }
+                } else if b == 0xFF {
+                    marker = true
+                } else {
+                    shown.push(b)
+                }
+            }
+            if toError { errors.write(shown.items()) or {} } else { out.write(shown.items()) or {} }
+            shown.clear()
+        }
+    }
+    child.kill()
+    child.wait() or {}
+    if code < 0 {
+        diag.errorHere("QEMU ended before the program did")
+        diag.flush()
+        return 1
+    }
+    if code == 132 {
+        eprint("bnl: the program stopped: a runtime check failed (an index out of bounds, integer overflow, division by zero, or a too-large shift)\n")
+        return 101
+    }
+    if code == 134 {
+        eprint("bnl: the program stopped: an interrupt came that it has no `@interrupt` function for\n")
+        return 101
+    }
+    return code
+}
+
+// `run` for a chip with `run = drive NAME` (a UF2 board: the RP2040's RPI-RP2): copies the
+// file onto the board's USB drive (the RP2040 and RP2350 show it when BOOTSEL is held as they
+// are plugged in), which writes it to flash and starts it.
+function copyToBoard(board: &str, exe: &str, diag: &mut Diagnostics): i32 {
+    var drive = findBoardDrive(board) // INFO_UF2.TXT: "Board-ID: RPI-RP2", or the drive's name
+    if drive.isEmpty() {
+        diag.errorHere("no board's drive named {board} found")
+        diag.flush()
+        eprint("help: put the board in its USB bootloader (a Pico: hold BOOTSEL while plugging it in; a drive named {board} appears), then run again;\n      or copy {exe} onto that drive yourself\n")
+        return 1
+    }
+    let data = fs.readBytes(exe) or err {
+        diag.errorHere("cannot read {exe}")
+        diag.flush()
+        return 1
+    }
+    var target = path.join(drive.text(), path.fileName(exe))
+    fs.writeBytes(target.text(), data.items()) or err {
+        diag.errorHere("cannot copy the program to {drive.text()}: {err}")
+        diag.flush()
+        return 1
+    }
+    eprint("bnl: copied {path.fileName(exe)} to the board ({drive.text()}); it starts the program now\n")
+    return 0
+}
+
+// `run` for an STM32: writes the .bin file to the chip's flash at 0x08000000 and starts it,
+// with ST's STM32CubeProgrammer (its USB bootloader, else an ST-Link) or dfu-util (the USB
+// bootloader: the board in DFU mode, BOOT0 held while it starts).
+function flashStm32(o: &Options, exe: &str, diag: &mut Diagnostics): i32 {
+    var cube = findProgram("STM32_Programmer_CLI")
+    let installed = "C:/Program Files/STMicroelectronics/STM32Cube/STM32CubeProgrammer/bin/STM32_Programmer_CLI.exe"
+    if cube.isEmpty() && hostTarget().isWindows() && fs.isFile(installed) { cube = string.from(installed) }
+    if !cube.isEmpty() {
+        for port in ["port=usb1", "port=SWD"] {
+            let code = process.call(cube.text(), &["-c", port, "-w", exe, "0x08000000", "-v", "-s", "0x08000000"]) or err { -1 }
+            if code == 0 {
+                eprint("bnl: wrote {path.fileName(exe)} to the board; it starts the program now\n")
+                return 0
+            }
+        }
+    } else {
+        let dfu = findProgram("dfu-util")
+        if !dfu.isEmpty() {
+            let code = process.call(dfu.text(), &["-a", "0", "-s", "0x08000000:leave", "-D", exe]) or err { -1 }
+            if code == 0 {
+                eprint("bnl: wrote {path.fileName(exe)} to the board; it starts the program now\n")
+                return 0
+            }
+        }
+    }
+    diag.errorHere("could not write the program to an STM32 board")
+    diag.flush()
+    eprint("help: put the board in its USB bootloader (hold BOOT0, press and release NRST, release BOOT0) and run\n      again; this needs STM32CubeProgrammer or dfu-util installed. Or write {exe} to 0x08000000\n      yourself (STM32CubeProgrammer: Erasing & Programming), then restart the board\n")
+    return 1
+}
+
+// The words of a chip file's `run` command, with {file} (the program built) and {port} (the
+// board's serial port) filled in.
+function commandWords(command: &str, exe: &str, port: &str): List[string] {
+    var words: List[string] = List.new()
+    for w in text.split(command, " ") {
+        if w.len() > 0 {
+            var withFile = text.replace(w, "{{file}}", exe)
+            words.push(text.replace(withFile.text(), "{{port}}", port))
+        }
+    }
+    return words
+}
+
+// `run` for a chip with `run = command PROGRAM ARGS`: runs that program ({file}: the program
+// built; {port}: --port), e.g. `esptool --chip esp32c3 write_flash 0x0 {file}`.
+function runCommand(o: &Options, command: &str, exe: &str, diag: &mut Diagnostics): i32 {
+    if text.contains(command, "{{port}}") && o.port.len() == 0 {
+        diag.errorHere("this board is written through a serial port: give it, e.g. --port COM5 (Windows) or --port /dev/ttyUSB0")
+        diag.flush()
+        return 1
+    }
+    var words = commandWords(command, exe, o.port)
+    if words.isEmpty() { return 0 }
+    var program = findProgram(words.items()[0].text())
+    if program.isEmpty() {
+        diag.errorHere("cannot write the program to the board: `{words.items()[0].text()}` is not installed (or not on the PATH)")
+        diag.flush()
+        return 1
+    }
+    var args: List[&str] = List.new()
+    for k in 1..words.len() { args.push(words.items()[k].text()) }
+    let code = process.call(program.text(), args.items()) or err {
+        diag.errorHere("could not start {program.text()}")
+        diag.flush()
+        return 1
+    }
+    return code
+}
+
+// `run` for a chip with `run = tool NAME ARGS`: runs the tool NAME, which the chip's package
+// (or the program) names in its bnl.toml's [tools] ({file}: the program built; {port}: --port,
+// else `auto`: the tool looks for the board), e.g. `flash write --chip esp32c3 {file}`.
+function runTool(o: &Options, command: &str, exe: &str, packages: &Packages, diag: &mut Diagnostics): i32 {
+    var words = commandWords(command, exe, if o.port.len() > 0 { o.port } else { "auto" })
+    if words.isEmpty() { return 0 }
+    let name = words.items()[0].text()
+    let t = packages.tool(name)
+    if t == NO_PACKAGE {
+        diag.errorHere("the chip is written by the tool `{name}`, but no bnl.toml names it: add it to [tools] in bnl.toml")
+        diag.flush()
+        return 1
+    }
+    var args: List[&str] = List.new()
+    for k in 1..words.len() { args.push(words.items()[k].text()) }
+    return startTool(o, &packages.tools.items()[t as usize], args.items(), diag)
+}
+
+// Runs `tool` (built first, if the cache does not have it) with `args`: its exit code.
+public function startTool(o: &Options, tool: &ToolInfo, args: &[]&str, diag: &mut Diagnostics): i32 {
+    var error = string.new()
+    var program = toolProgram(tool, o.offline, &mut error)
+    if !error.isEmpty() {
+        diag.errorHere(error.text())
+        diag.flush()
+        return 1
+    }
+    let code = process.call(program.text(), args) or err {
+        diag.errorHere("could not start {program.text()}")
+        diag.flush()
+        return 1
+    }
+    return code
+}
+
+// The folder of a UF2 board's USB drive: the one whose INFO_UF2.TXT names `board`, or "".
+function findBoardDrive(board: &str): string {
+    var places: List[string] = List.new()
+    if hostTarget().isWindows() {
+        for letter in 'D' as u8..('Z' as u8 + 1) { places.push("{letter as char}:/") }
+    } else if hostTarget().isMacos() {
+        places.push("/Volumes/{board}")
+    } else {
+        let user = env.get("USER") or { string.new() }
+        places.push("/media/{user}/{board}")
+        places.push("/run/media/{user}/{board}")
+        places.push("/media/{board}")
+    }
+    for p in places {
+        var info = path.join(p.text(), "INFO_UF2.TXT")
+        if !fs.isFile(info.text()) { continue }
+        let content = fs.readFile(info.text()) or err { continue }
+        if text.contains(content.text(), board) { return p.copy() }
+    }
+    return string.new()
+}
+
+// A Linux program for 64-bit ARM, on another Linux computer: QEMU's user mode runs it
+// (`qemu-aarch64 program args`). Its path, or "" (the program runs by itself, or cannot run).
+function emulator(o: &Options): string {
+    if o.target.isWasm() { // a WebAssembly runtime: wasmtime, else the script runtime
+        var wasmtime = findProgram("wasmtime")
+        return if wasmtime.isEmpty() { findProgram("node") } else { wasmtime }
+    }
+    if runsHere(&o.target) || !hostTarget().isLinux() || !o.target.isLinux() || o.target.arch != "arm64" { return string.new() }
+    return findProgram("qemu-aarch64")
+}
+
+// The emulator's or runtime's arguments before the program's: for QEMU, where the ARM64 C
+// library is, for programs that use it (Ubuntu's libc6-arm64-cross puts it in
+// /usr/aarch64-linux-gnu); for WebAssembly, the runtime's (see wasmRunner); then the
+// program.
+function emulated(args: &mut List[&str], exe: &str, runner: &str) {
+    if runner == "wasmtime" {
+        // the environment too (BNL_TEST for `bnl test`)
+        args.pushAll(&["run", "--dir=.", "-S", "inherit-env=y"])
+    } else if runner.len() > 0 { // the script that gives the program WASI
+        args.pushAll(&["--no-warnings", runner])
+    } else if fs.isDir(ARM64_LIBRARIES) {
+        args.pushAll(&["-L", ARM64_LIBRARIES])
+    }
+    args.push(exe)
+}
+
+// WebAssembly: "wasmtime", or the script that runs the program (written next to it),
+// for `emulated`; "" for other targets.
+function wasmRunner(o: &Options, runtime: &str, exe: &str): string {
+    if !o.target.isWasm() || runtime.len() == 0 { return string.new() }
+    if path.stem(runtime) == "wasmtime" { return string.from("wasmtime") }
+    var script = "{exe}.cjs"
+    fs.writeFile(script.text(), WASI_SCRIPT) or {}
+    return script
+}
+
+// A WebAssembly program stopped by a trap (a failed runtime check: `unreachable`): the
+// script ends with 132; wasmtime with 134 (or 3 on Windows).
+function wasmTrapped(runtime: &str, code: i32): bool {
+    if path.stem(runtime) == "wasmtime" { return code == 134 || code == 3 }
+    return code == 132
+}
+
+// The script that runs a WebAssembly program, with WASI (preview 1): the program's arguments, the
+// current folder, the exit code; after a trap, what the program printed but kept (bnl_flush, with
+// the stack reset).
+const WASI_SCRIPT: &str = "const {{ WASI }} = require('node:wasi');
+const fs = require('node:fs');
+const wasi = new WASI({{ version: 'preview1', args: process.argv.slice(2), env: process.env,
+                        preopens: {{ '.': '.' }}, returnOnExit: true }});
+const compiled = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const instance = new WebAssembly.Instance(compiled, {{ wasi_snapshot_preview1: wasi.wasiImport }});
+const stack = instance.exports.__stack_pointer;
+const top = stack ? stack.value : 0;
+try {{
+    process.exitCode = wasi.start(instance);
+}} catch (e) {{
+    if (!(e instanceof WebAssembly.RuntimeError) && !(e instanceof RangeError)) {{ throw e; }}
+    if (stack && instance.exports.bnl_flush) {{ // a trap: write what print kept
+        stack.value = top;
+        try {{ instance.exports.bnl_flush(); }} catch (_) {{}}
+    }}
+    process.exitCode = 132;
+}}
+"
+
+const ARM64_LIBRARIES: &str = "/usr/aarch64-linux-gnu"
+
+function cannotRun(o: &Options, diag: &mut Diagnostics) {
+    diag.errorHere("cannot run a program built for {o.target.name} on this computer")
+    diag.flush()
+    if o.target.isWasm() {
+        eprint("help: install wasmtime (https://wasmtime.dev) and put it on the PATH; or run the .wasm file in any WASI runtime\n")
+    }
+    if o.target.isLinux() && o.target.arch == "arm64" {
+        eprint("help: copy it to a 64-bit ARM Linux computer, or on Linux install QEMU's user mode (`sudo apt install qemu-user`: qemu-aarch64) and `bnl run` uses it\n")
+    }
+}
+
+// qemu-system-arm on the PATH; on Windows also where QEMU's installer puts it.
+function findQemu(name: &str): string {
+    var found = findProgram(name)
+    if !found.isEmpty() { return found }
+    var installed = "C:/Program Files/qemu/{name}.exe"
+    if hostTarget().isWindows() && fs.isFile(installed.text()) { return installed }
+    return string.new()
+}

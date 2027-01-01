@@ -1,0 +1,122 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Reading the command line: options (`--verbose`, `-v`, `--out file`, `--out=file`) and the
+// other arguments, in order.
+//
+//     import std.args
+//     var a = args.parse()
+//     let verbose = a.flag("verbose", "v")
+//     var out = string.from("a.txt")
+//     if let o = a.value("out", "o") { out = o }
+//     for file in a.rest().items() { ... }
+//     if let bad = a.unknown() { eprintln("unknown option {bad}") }
+//
+// `--` ends the options: what follows is in rest() even if it starts with `-`.
+
+import alloc.list { List }
+import std.process
+import core.text { isAt }
+
+public struct Args {
+    public program: string // the program's own name or path
+    items: List[string]    // the arguments after it
+    used: List[bool]      // per argument: taken by flag() or value()
+    end: usize            // the position of `--`, or items.len()
+
+    // Is the option there? `long` is its name after `--`, `short` after `-` ("" if none).
+    public function flag(mut self, long: &str, short: &str): bool {
+        var found = false
+        for i in 0..self.end {
+            if isOption(self.items.items()[i].text(), long, short) {
+                self.used.set(i, true)
+                found = true
+            }
+        }
+        return found
+    }
+
+    // The value of an option: `--name value`, `--name=value`, `-s value`; the last one given
+    // wins. Null if it is not there.
+    public function value(mut self, long: &str, short: &str): string? {
+        var found = string.new()
+        var any = false
+        var i: usize = 0
+        let eq = "--{long}="
+        while i < self.end {
+            let a = self.items.items()[i].text()
+            if long.len() > 0 && a.len() > eq.len() && isAt(a, 0, eq.text()) {
+                self.used.set(i, true)
+                found = string.from(&a[eq.len()..])
+                any = true
+            } else if isOption(a, long, short) && i + 1 < self.end {
+                self.used.set(i, true)
+                self.used.set(i + 1, true)
+                found = string.from(self.items.items()[i + 1].text())
+                any = true
+                i += 1
+            }
+            i += 1
+        }
+        if !any { return null }
+        return found
+    }
+
+    // The arguments that are not options or their values, in order.
+    public function rest(self): List[string] {
+        var out: List[string] = List.new()
+        for i, a in self.items {
+            if i == self.end { continue }
+            if i > self.end || (!self.used.at(i) && !isOptionLike(a.text())) { out.push(string.from(a.text())) }
+        }
+        return out
+    }
+
+    // The first option (before `--`) that flag() and value() did not take, or null: call it
+    // after them to report a mistyped option.
+    public function unknown(self): string? {
+        for i in 0..self.end {
+            let a = self.items.items()[i].text()
+            if !self.used.at(i) && isOptionLike(a) { return string.from(a) }
+        }
+        return null
+    }
+}
+
+function isOption(a: &str, long: &str, short: &str): bool {
+    if long.len() > 0 && a.len() == long.len() + 2 && isAt(a, 0, "--") && &a[2..] == long { return true }
+    return short.len() > 0 && a.len() == short.len() + 1 && isAt(a, 0, "-") && &a[1..] == short
+}
+
+// `-x`, `--name`: not `-` alone (often: standard input) and not a negative number.
+function isOptionLike(a: &str): bool {
+    if a.len() < 2 || a.bytes()[0] != '-' as u8 { return false }
+    let c = a.bytes()[1]
+    return !(c >= '0' as u8 && c <= '9' as u8) && c != '.' as u8
+}
+
+// This program's command line.
+public function parse(): Args {
+    let all = process.args()
+    return from(all.items())
+}
+
+// The command line `all` (the program first), for tests and for programs that make their own.
+public function from(all: &[]&str): Args {
+    var items: List[string] = List.new()
+    var used: List[bool] = List.new()
+    var end: usize = 0
+    var ended = false
+    for i, a in all {
+        if i == 0 { continue }
+        if a == "--" && !ended {
+            end = items.len()
+            ended = true
+        }
+        items.push(string.from(a))
+        used.push(false)
+    }
+    if !ended { end = items.len() }
+    let program = string.from(if all.len() > 0 { all[0] } else { "" })
+    return Args { program, items, used, end }
+}

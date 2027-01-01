@@ -1,0 +1,321 @@
+// exit: 0
+// A JSON parser without the heap: values live in a fixed pool of nodes,
+// linked by index (first child, next sibling). Then the tree is printed back, indented,
+// and queried. Uses a generic struct, enums with data, match, T? / T!E and recursion.
+
+// A fixed-capacity list (no allocation).
+struct Pool[T] {
+    items: [64]T
+    count: usize
+
+    function new(fill: T): Pool[T] {
+        return Pool { items: [fill; 64], count: 0 }
+    }
+
+    function push(mut self, item: T): usize!JsonError {
+        if self.count == 64 { return error(.TooLarge) }
+        self.items[self.count] = item
+        self.count += 1
+        return self.count - 1
+    }
+}
+
+enum Value {
+    Null
+    Bool(bool)
+    Number(i64)
+    Text(start: usize, end: usize) // the string's bytes in the input (escapes kept)
+    Array
+    Object
+}
+
+struct Node {
+    value: Value
+    key: Text?          // in an object: the member's name
+    first: usize?       // first child (arrays and objects)
+    next: usize?        // next sibling
+}
+
+struct Text { start: usize, end: usize }
+
+enum JsonError {
+    Unexpected(at: usize)
+    UnclosedString(at: usize)
+    TooDeep
+    TooLarge
+    Extra(at: usize)
+}
+
+struct Parser {
+    text: &[]u8
+    pos: usize
+    nodes: Pool[Node]
+    depth: u32
+
+    function skipSpace(mut self) {
+        while self.pos < self.text.len() {
+            let c = self.text[self.pos]
+            if c != ' ' as u8 && c != '\n' as u8 && c != '\t' as u8 && c != '\r' as u8 { return }
+            self.pos += 1
+        }
+    }
+
+    function peek(self): u8 {
+        if self.pos < self.text.len() { return self.text[self.pos] }
+        return 0
+    }
+
+    function word(mut self, w: &str): bool {
+        let b = w.bytes()
+        if self.pos + b.len() > self.text.len() { return false }
+        for i in 0..b.len() {
+            if self.text[self.pos + i] != b[i] { return false }
+        }
+        self.pos += b.len()
+        return true
+    }
+
+    function add(mut self, value: Value, key: Text?): usize!JsonError {
+        return self.nodes.push(Node { value, key, first: null, next: null })
+    }
+
+    function parseValue(mut self, key: Text?): usize!JsonError {
+        self.skipSpace()
+        let at = self.pos
+        let c = self.peek()
+        if c == '{' as u8 || c == '[' as u8 {
+            return self.parseList(key, c == '{' as u8)
+        }
+        if c == '"' as u8 {
+            let t = self.parseString()?
+            return self.add(.Text(t.start, t.end), key)
+        }
+        if c == '-' as u8 || (c >= '0' as u8 && c <= '9' as u8) {
+            var negative = false
+            if c == '-' as u8 {
+                negative = true
+                self.pos += 1
+            }
+            var n: i64 = 0
+            var digits = 0
+            while self.peek() >= '0' as u8 && self.peek() <= '9' as u8 {
+                n = n * 10 + (self.peek() - '0' as u8) as i64
+                self.pos += 1
+                digits += 1
+            }
+            if digits == 0 { return error(.Unexpected(self.pos)) }
+            return self.add(.Number(if negative { 0 - n } else { n }), key)
+        }
+        if self.word("true") { return self.add(.Bool(true), key) }
+        if self.word("false") { return self.add(.Bool(false), key) }
+        if self.word("null") { return self.add(.Null, key) }
+        return error(.Unexpected(at))
+    }
+
+    function parseString(mut self): Text!JsonError {
+        let open = self.pos
+        self.pos += 1 // "
+        let start = self.pos
+        for {
+            if self.pos >= self.text.len() { return error(.UnclosedString(open)) }
+            let c = self.text[self.pos]
+            if c == '"' as u8 { break }
+            if c == '\\' as u8 { self.pos += 1 }
+            self.pos += 1
+        }
+        let end = self.pos
+        self.pos += 1
+        return Text { start, end }
+    }
+
+    // `[a, b]` or `{"k": v, ...}`: children are linked in order.
+    function parseList(mut self, key: Text?, isObject: bool): usize!JsonError {
+        if self.depth == 16 { return error(.TooDeep) }
+        self.depth += 1
+        let close = if isObject { '}' as u8 } else { ']' as u8 }
+        let me = self.add(if isObject { Value.Object } else { Value.Array }, key)?
+        self.pos += 1
+        self.skipSpace()
+        var last: usize? = null
+        if self.peek() == close {
+            self.pos += 1
+            self.depth -= 1
+            return me
+        }
+        for {
+            self.skipSpace()
+            var childKey: Text? = null
+            if isObject {
+                if self.peek() != '"' as u8 { return error(.Unexpected(self.pos)) }
+                childKey = self.parseString()?
+                self.skipSpace()
+                if self.peek() != ':' as u8 { return error(.Unexpected(self.pos)) }
+                self.pos += 1
+            }
+            let child = self.parseValue(childKey)?
+            if let prev = last {
+                self.nodes.items[prev].next = child
+            } else {
+                self.nodes.items[me].first = child
+            }
+            last = child
+            self.skipSpace()
+            let c = self.peek()
+            self.pos += 1
+            if c == close { break }
+            if c != ',' as u8 { return error(.Unexpected(self.pos - 1)) }
+        }
+        self.depth -= 1
+        return me
+    }
+}
+
+function parse(text: &str, nodes: &mut Pool[Node]): usize!JsonError {
+    let empty = Node { value: .Null, key: null, first: null, next: null }
+    var p = Parser { text: text.bytes(), pos: 0, nodes: Pool.new(empty), depth: 0 }
+    let root = p.parseValue(null)?
+    p.skipSpace()
+    if p.pos != p.text.len() { return error(.Extra(p.pos)) }
+    *nodes = p.nodes
+    return root
+}
+
+// ---- printing ----------------------------------------------------------------
+
+function indent(level: u32) {
+    for _ in 0..level { print("  ") }
+}
+
+function show(nodes: &Pool[Node], i: usize, text: &str, level: u32) {
+    let n = nodes.items[i]
+    if let k = n.key {
+        print("\"")
+        print(&text[k.start..k.end])
+        print("\": ")
+    }
+    match n.value {
+        .Null => print("null")
+        .Bool(b) => print(if b { "true" } else { "false" })
+        .Number(v) => printInt(v)
+        .Text(s, e) => {
+            print("\"")
+            print(&text[s..e])
+            print("\"")
+        }
+        .Array | .Object => {
+            let isObject = match n.value { .Object => true, _ => false }
+            print(if isObject { "{{" } else { "[" })
+            var child = n.first
+            if child != null { println("") }
+            while child != null {
+                let c = child.or(0)
+                indent(level + 1)
+                show(nodes, c, text, level + 1)
+                child = nodes.items[c].next
+                if child != null { print(",") }
+                println("")
+            }
+            if n.first != null { indent(level) }
+            print(if isObject { "}}" } else { "]" })
+        }
+    }
+}
+
+// ---- queries -----------------------------------------------------------------
+
+// The member `name` of object node `i`.
+function member(nodes: &Pool[Node], i: usize, text: &str, name: &str): usize? {
+    var child = nodes.items[i].first
+    while child != null {
+        let c = child.or(0)
+        if let k = nodes.items[c].key {
+            if same(text.bytes(), k, name.bytes()) { return c }
+        }
+        child = nodes.items[c].next
+    }
+    return null
+}
+
+function same(text: &[]u8, k: Text, name: &[]u8): bool {
+    if k.end - k.start != name.len() { return false }
+    for i in 0..name.len() {
+        if text[k.start + i] != name[i] { return false }
+    }
+    return true
+}
+
+// Adds up every number in the tree.
+function total(nodes: &Pool[Node], i: usize): i64 {
+    let n = nodes.items[i]
+    var sum: i64 = match n.value {
+        .Number(v) => v
+        _ => 0
+    }
+    var child = n.first
+    while child != null {
+        let c = child.or(0)
+        sum += total(nodes, c)
+        child = nodes.items[c].next
+    }
+    return sum
+}
+
+function describe(err: JsonError) {
+    print("error: ")
+    match err {
+        .Unexpected(at) => {
+            print("unexpected character at ")
+            printInt(at as i64)
+        }
+        .UnclosedString(at) => {
+            print("the string at ")
+            printInt(at as i64)
+            print(" is not closed")
+        }
+        .TooDeep => print("nested too deeply")
+        .TooLarge => print("too many values")
+        .Extra(at) => {
+            print("extra text at ")
+            printInt(at as i64)
+        }
+    }
+    println("")
+}
+
+function main() {
+    let doc = "{{\"name\": \"bnl\", \"version\": 2, \"tags\": [\"fast\", \"safe\"],\n  \"limits\": {{\"min\": -5, \"max\": 40, \"empty\": [], \"none\": null}}, \"ok\": true}}"
+    let empty = Node { value: .Null, key: null, first: null, next: null }
+    var nodes = Pool.new(empty)
+    let root = parse(doc, &mut nodes) or err {
+        describe(err)
+        return
+    }
+    show(&nodes, root, doc, 0)
+    println("")
+    print("nodes: ")
+    printInt(nodes.count as i64)
+    print(", sum of numbers: ")
+    printInt(total(&nodes, root))
+    println("")
+    if let limits = member(&nodes, root, doc, "limits") {
+        if let max = member(&nodes, limits, doc, "max") {
+            print("limits.max = ")
+            show(&nodes, max, doc, 0)
+            println("")
+        }
+    }
+    if member(&nodes, root, doc, "missing") == null { println("no member `missing`") }
+
+    let bad = ["[1, 2,]", "{{\"a\" 1}}", "\"open", "[1] x", "[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]", "tru"]
+    for i in 0..bad.len() {
+        print(bad[i])
+        print("  -> ")
+        var scratch = Pool.new(empty)
+        let r = parse(bad[i], &mut scratch) or err {
+            describe(err)
+            continue
+        }
+        printInt(r as i64)
+        println("")
+    }
+}

@@ -1,0 +1,15 @@
+// arch: arm
+// exit: 101
+// IRQ1 comes, but only IRQ4 has an `@interrupt` function: the program stops.
+import core.cortexm
+
+@interrupt("IRQ4")
+function four() {}
+
+function main() {
+    println("triggering IRQ1")
+    cortexm.enableIrq(1)
+    cortexm.triggerIrq(1)
+    cortexm.barrier()
+    println("never printed")
+}

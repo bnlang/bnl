@@ -1,0 +1,157 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// Streaming over HTTP on this computer: a chunked response bigger than the client's
+// maxBodySize read as it comes (open, saveTo, download, and the async ones), server-sent
+// events arriving one by one, Content-Length bodies, HEAD, an HTTP/1.0 client (not chunked),
+// and uploads read as they come (bigger than the server's maxBodySize, chunked, read in part).
+
+import std.http { Request, Response, Router, Server, Client }
+import std.http
+import std.net { TcpStream }
+import std.thread
+import std.time
+import std.task
+import std.fs
+import std.process
+import core.io
+import core.text
+
+const BLOCKS: usize = 160 // of 64 KiB: 10 MiB
+
+function big(req: &Request): Response {
+    return Response.stream("application/octet-stream", (out) => {
+        var block: [65536]u8 = [7; 65536]
+        for i in 0..BLOCKS { io.writeAll(out, &block)? }
+    })
+}
+
+function ticks(req: &Request): Response {
+    return Response.events((events) => {
+        for i in 0..3 {
+            events.send("tick", "n {i}\nsecond line")?
+            time.sleep(100)
+        }
+    })
+}
+
+function routes(): Router {
+    var r = Router.new()
+    r.get("/big", big)
+    r.get("/ticks", ticks)
+    r.get("/hello", (req) => Response.plain(200, "hello there"))
+    r.upload("PUT", "/files/{{name}}", (req) => {
+        let path = process.temporaryFile(req.param("name"))
+        let size = req.saveBodyTo(path.text())?
+        let onDisk = fs.fileSize(path.text())?
+        fs.remove(path.text())?
+        return Response.plain(201, "streamed {req.isStreamed()}: {size} bytes, file {onDisk}")
+    })
+    r.upload("POST", "/peek", (req) => {
+        var first: [4]u8 = [0; 4]
+        let n = req.read(&mut first)?
+        var got: List[u8] = List.new()
+        got.pushAll(&first[0..n])
+        let t = string.fromBytes(got).or(string.new())
+        return Response.plain(200, "first {n} bytes: {t}")
+    })
+    r.post("/small", (req) => Response.plain(200, "{req.body.len()} bytes"))
+    r.get("/lines", (req) => Response.stream("text/plain", (out) => {
+        for i in 0..3 { io.writeText(out, "line {i}\n")? }
+    }))
+    return r
+}
+
+// A raw request over TCP: the response's bytes as text.
+function raw(port: u16, request: &str): string {
+    var c = TcpStream.connect("127.0.0.1:{port}") or err { return string.from("connect: {err}") }
+    io.writeAll(&mut c, request.bytes()) or {}
+    return io.readText(&mut c).or(string.new())
+}
+
+async function asyncPart(base: string): ! {
+    let file = process.temporaryFile("async")
+    let n = await http.downloadAsync("{base}/big", file.text())?
+    println("async download: {n} bytes")
+    fs.remove(file.text()) or {}
+    var res = await Client.new().openAsync(Request.new("GET", "{base}/lines")?)?
+    let t = await res.text(1000)?
+    println("async lines: {t.len()} bytes, {res.status}")
+}
+
+function main() {
+    var server = Server.bind("127.0.0.1:0") or err { println("bind: {err}"); return }
+    let port = (server.localAddress() or err { return }).port
+    server.maxBodySize = 1024 * 1024
+    let t = thread.spawn(move () => { server.serveThreads(() => routes()) or err {} })
+    run(port)
+    process.exit(0) // the server thread runs on
+}
+
+function run(port: u16) {
+    let base = "http://127.0.0.1:{port}"
+
+    // bigger than maxBodySize: `send` refuses it, `open` reads it as it comes
+    var small = Client.new()
+    small.maxBodySize = 1024 * 1024
+    match small.get("{base}/big") {
+        .Ok(r) => println("get: wrongly worked"),
+        .Error(e) => println("get with a 1 MiB limit: {e.kind}"),
+    }
+    var res = small.open(Request.new("GET", "{base}/big") or err { return }) or err { println("open: {err}"); return }
+    let file = process.temporaryFile("big")
+    let saved = res.saveTo(file.text()) or err { println("save: {err}"); return }
+    let size = fs.fileSize(file.text()).or(0)
+    println("open + saveTo: {res.status} {saved} bytes, file {size}")
+    fs.remove(file.text()) or {}
+    let n = http.download("{base}/big", file.text()) or err { println("download: {err}"); return }
+    println("download: {n} bytes")
+    fs.remove(file.text()) or {}
+
+    // events, read as they come
+    var ev = http.open("{base}/ticks") or err { println("open: {err}"); return }
+    let kind = ev.headers.get("Content-Type").or("?")
+    println("events: {ev.status} {kind}, length known: {ev.length() != null}")
+    let t0 = time.now()
+    var reader = io.BufferedReader.new(ev)
+    var line = string.new()
+    var firstAt: i64 = -1
+    while reader.readLine(&mut line).or(false) {
+        if line.len() == 0 { continue }
+        if firstAt < 0 { firstAt = t0.elapsedMillis() }
+        println("  {line}")
+    }
+    println("the first came before the last was sent: {firstAt < t0.elapsedMillis() - 100}")
+
+    // a Content-Length body
+    var h = http.open("{base}/hello") or err { println("open: {err}"); return }
+    let hl = h.length().or(0)
+    let ht = h.text(100).or(string.new())
+    println("hello: length {hl}, {ht}")
+
+    // HTTP/1.1 sees chunks; HTTP/1.0 gets the bytes, ended by closing
+    let chunked = raw(port, "GET /lines HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    println("HTTP/1.1 chunked: {text.contains(chunked.text(), "Transfer-Encoding: chunked")}, {text.contains(chunked.text(), "\r\n7\r\nline 0\n\r\n")}")
+    let plain = raw(port, "GET /lines HTTP/1.0\r\n\r\n")
+    println("HTTP/1.0 plain: {!text.contains(plain.text(), "chunked")}, {text.endsWith(plain.text(), "\r\n\r\nline 0\nline 1\nline 2\n")}")
+    let head = raw(port, "HEAD /lines HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    println("HEAD: {text.endsWith(head.text(), "\r\n\r\n")}")
+
+    // uploads: 10 MiB to a server whose maxBodySize is 1 MiB
+    var put = Request.new("PUT", "{base}/files/up.bin") or err { return }
+    for i in 0..10 * 1024 * 1024 { put.body.push((i % 251) as u8) }
+    let up = Client.new().send(put) or err { println("put: {err}"); return }
+    println("upload: {up.status} {up.text().or(string.new())}")
+    var post = Request.new("POST", "{base}/small") or err { return }
+    for i in 0..2 * 1024 * 1024 { post.body.push(1) }
+    let tooBig = Client.new().send(post) or err { println("post: {err}"); return }
+    println("a 2 MiB POST to a plain route: {tooBig.status}")
+    let chunkedUp = raw(port, "PUT /files/c.txt HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n there\r\n0\r\n\r\n")
+    println("chunked upload: {text.endsWith(chunkedUp.text(), "streamed true: 11 bytes, file 11")}")
+    // a handler that reads 4 bytes: the rest is read past and the connection kept
+    var c = TcpStream.connect("127.0.0.1:{port}") or err { return }
+    io.writeAll(&mut c, "POST /peek HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello thereGET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".bytes()) or {}
+    let both = io.readText(&mut c).or(string.new())
+    println("peek, then the next request: {text.contains(both.text(), "first 4 bytes: hell")} {text.endsWith(both.text(), "hello there")}")
+
+    task.block(asyncPart(string.from(base.text()))) or err { println("async: {err}") }
+}

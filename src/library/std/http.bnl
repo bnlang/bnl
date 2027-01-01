@@ -1,0 +1,40 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// HTTP/1.1: a client and a server, for http:// and https:// (through std.tls).
+//
+//     import std.http
+//     let res = http.get("http://example.com/")?
+//     if let kind = res.headers.get("Content-Type") { println("{res.status} {kind}") }
+//     println(res.text()?.text())
+//
+//     var req = http.Request.new("POST", "http://localhost:8080/notes")?
+//     req.setText("text/plain", "remember the milk")
+//     let answer = http.Client.new().send(req)?
+//
+// A server: a function from a request to a response.
+//
+//     function hello(req: &http.Request): http.Response {
+//         if req.path() == "/" { return http.Response.plain(200, "hello") }
+//         return http.Response.notFound()
+//     }
+//     var server = http.Server.bind("127.0.0.1:8080")?
+//     server.serve(hello)?                                      // one request at a time
+//     server.serveThreads(() => http.handlerOf(hello))?         // a thread per connection
+//
+// A handler may switch the connection to another protocol (WebSocket): Response.upgrade gives
+// the connection (a Connection: Reader and Writer) to a function after `101 Switching
+// Protocols`; Response.upgradeAsync does the same on the async server.
+//
+// Bodies are read whole into memory up to a limit (maxBodySize), or streamed: Client.open and
+// download, Response.stream and events, Router.upload. Content-Length, chunked bodies and
+// keep-alive (server) are understood; the client asks for one request per connection.
+//
+// The parts are in std/http/: headers, message, stream, client, server, router.
+
+public import std.http.headers { Header, Headers }
+public import std.http.message { Request, Response, reasonPhrase, Limits, readResponse, readRequestHead, readRequestBody, encodeRequest, encodeResponse }
+public import std.http.stream { BodyWriter, EventWriter, StreamedResponse, AsyncStreamedResponse }
+public import std.http.client { Client, get, post, getJson, open, download, downloadAsync, postJson, getAsync, getJsonAsync, postJsonAsync, fetch }
+public import std.http.server { Handler, FunctionHandler, handlerOf, answered, Server, Connection, contentTypeOf, serveAsync, serveTlsAsync, AsyncConnection }
+public import std.http.router { Router, Next, toHttps }

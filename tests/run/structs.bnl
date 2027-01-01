@@ -1,0 +1,56 @@
+// exit: 1
+// Structs with fields and methods. Returns 1 when every check passes.
+
+struct Point {
+    x: f64
+    y: f64
+
+    function new(x: f64, y: f64): Point {       // constructor = normal function
+        return Point { x, y }
+    }
+
+    function lengthSquared(self): f64 {         // reads the point
+        return self.x * self.x + self.y * self.y
+    }
+
+    function moveBy(mut self, dx: f64, dy: f64) {   // changes the point
+        self.x += dx
+        self.y += dy
+    }
+
+    function flipped(move self): Self {         // takes the point by value
+        return Self { x: self.y, y: self.x }
+    }
+}
+
+struct Rect {
+    topLeft: Point
+    size: Point
+
+    function area(self): f64 {
+        return self.size.x * self.size.y
+    }
+}
+
+function main(): i32 {
+    var p = Point.new(3.0, 4.0)
+    if p.lengthSquared() != 25.0 { return 10 }
+
+    p.moveBy(1.0, 1.0)
+    if p.x != 4.0 || p.y != 5.0 { return 11 }
+
+    let q = p.flipped()
+    if q.x != 5.0 || q.y != 4.0 { return 12 }
+
+    var r = Rect { topLeft: Point.new(0.0, 0.0), size: Point { x: 2.0, y: 3.0 } }
+    if r.area() != 6.0 { return 13 }
+    r.size.x = 10.0                             // nested field assignment
+    if r.area() != 30.0 { return 14 }
+
+    let copy = r                                // copies the whole struct
+    r.size.y = 1.0
+    if copy.size.y != 3.0 { return 15 }
+
+    if Point.new(1.0, 2.0).lengthSquared() != 5.0 { return 16 }   // method on a temporary
+    return 1
+}

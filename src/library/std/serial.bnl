@@ -1,0 +1,815 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Serial ports: the COM ports of Windows, /dev/tty* on Linux and macOS. Microcontroller boards
+// show up as one over USB, as do USB-serial adapters.
+//
+//     import std.serial
+//
+//     for p in serial.ports() { println("{p.name} {p.description}") }   // COM5 USB Serial Device
+//     var port = serial.open("COM5", 115200)?                           // 8 data bits, no parity, 1 stop bit
+//     port.setTimeout(500)                       // read waits at most 500 ms (TimedOut then)
+//     io.writeText(&mut port, "hello\n")?
+//     var buffer: [64]u8 = [0; 64]
+//     let n = port.read(&mut buffer[..])?
+//     port.setDtr(false)?                        // the lines that reset many boards
+//
+// A Port is a core.io Reader and Writer. It is closed when it goes away, or by `close()`.
+// When it opens, DTR and RTS are on.
+
+import alloc.list { List }
+import core.io { Reader, Writer }
+import core.bytes
+import core.text
+import std.fs
+import std.utf16 { toUtf16, pushUtf16 }
+import std.libc
+import std.linux
+
+// `setTimeout(FOREVER)`: read waits until something comes (as when the port opens).
+public const FOREVER: u32 = 0xFFFFFFFF
+
+// A serial port found by ports().
+public struct PortInfo {
+    public name: string         // what open() takes: "COM5", "/dev/ttyACM0", "/dev/cu.usbmodem101"
+    public vendor: u16          // a USB device's vendor and product IDs (0 when not known)
+    public product: u16
+    public description: string  // what the system calls it ("USB Serial Device"), or ""
+
+    // Whether it is a USB device whose IDs are known.
+    public function isUsb(self): bool { return self.vendor != 0 }
+}
+
+// The serial ports on this computer (sorted by name). macOS gives no USB IDs here.
+public function ports(): List[PortInfo] {
+    var list = systemPorts()
+    list.sortBy((a, b) => a.name.text() < b.name.text())
+    return list
+}
+
+// Opens the port `name` at `speed` bits per second (8 data bits, no parity, 1 stop bit, no
+// flow control), for this program only.
+public function open(name: &str, speed: u32): Port! {
+    if speed == 0 { return error(Error.of(ErrorKind.InvalidInput, "a serial port's speed cannot be 0")) }
+    var port = Port { handle: -1, portName: string.from(name), rate: speed, timeout: FOREVER, dtr: true, rts: true }
+    port.handle = systemOpen(name)
+    if port.handle < 0 {
+        let code = port.handle
+        port.handle = -1
+        return error(openError(name, code))
+    }
+    let e = systemConfigure(&port)
+    if e != 0 {
+        port.close()
+        return error(Error.of(ErrorKind.InvalidInput, "cannot set {name} to {speed} bits per second"))
+    }
+    return port
+}
+
+// An open serial port.
+public struct Port {
+    handle: isize // -1 once closed
+    portName: string
+    rate: u32 // bits per second
+    timeout: u32
+    dtr: bool
+    rts: bool
+
+    public function name(self): &str { return self.portName.text() }
+    public function speed(self): u32 { return self.rate }
+
+    // A new speed, in bits per second.
+    public function setSpeed(mut self, speed: u32): ! {
+        self.check()?
+        if speed == 0 { return error(Error.of(ErrorKind.InvalidInput, "a serial port's speed cannot be 0")) }
+        let before = self.rate
+        self.rate = speed
+        if systemConfigure(self) != 0 {
+            self.rate = before
+            return error(Error.of(ErrorKind.InvalidInput, "cannot set {self.portName.text()} to {speed} bits per second"))
+        }
+    }
+
+    // How long read waits for the first byte, in milliseconds: 0 not at all, FOREVER (as
+    // when the port opens) until something comes. When none comes, read fails with
+    // ErrorKind.TimedOut.
+    public function setTimeout(mut self, millis: u32) {
+        self.timeout = millis
+        if self.handle != -1 { systemTimeout(self) }
+    }
+
+    // The DTR and RTS lines: on (as when the port opens) or off. Many boards use them to
+    // restart, or to start their loader.
+    public function setDtr(mut self, on: bool): ! {
+        self.check()?
+        self.dtr = on
+        if !systemLines(self) { return error("cannot set DTR on {self.portName.text()}") }
+    }
+
+    public function setRts(mut self, on: bool): ! {
+        self.check()?
+        self.rts = on
+        if !systemLines(self) { return error("cannot set RTS on {self.portName.text()}") }
+    }
+
+    // Drops what has come in but was not read yet.
+    public function clearInput(mut self): ! {
+        self.check()?
+        if !systemClearInput(self.handle) { return error("cannot clear the input of {self.portName.text()}") }
+    }
+
+    // Closes it now (nothing happens if it is closed already).
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    function check(self): ! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.InvalidInput, "the port {self.portName.text()} is closed")) }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+implement Reader for Port {
+    // Waits (see setTimeout) for at least one byte, then gives what has come, up to
+    // `buffer.len()`.
+    function read(mut self, buffer: &mut []u8): usize! {
+        self.check()?
+        if buffer.len() == 0 { return 0 }
+        let n = systemRead(self, buffer)
+        if n == WAITED { return error(Error.of(ErrorKind.TimedOut, "nothing came from {self.portName.text()} in {self.timeout} ms")) }
+        if n < 0 { return error(Error.of(ErrorKind.BrokenPipe, "cannot read {self.portName.text()} (was the board unplugged?)")) }
+        return n as usize
+    }
+}
+
+implement Writer for Port {
+    function write(mut self, data: &[]u8): usize! {
+        self.check()?
+        if data.len() == 0 { return 0 }
+        let n = systemWrite(self.handle, data)
+        if n <= 0 { return error(Error.of(ErrorKind.BrokenPipe, "cannot write to {self.portName.text()} (was the board unplugged?)")) }
+        return n as usize
+    }
+
+    // Waits until everything written has been sent.
+    function flush(mut self): ! {
+        self.check()?
+        if !systemDrain(self.handle) { return error("cannot send what was written to {self.portName.text()}") }
+    }
+}
+
+const WAITED: isize = -1000000 // systemRead: the timeout passed
+
+function openError(name: &str, code: isize): Error {
+    let n = 0 - code
+    if n == NOT_FOUND || n == PATH_NOT_FOUND { return Error.of(ErrorKind.NotFound, "there is no serial port {name}") }
+    if n == IN_USE { return Error.of(ErrorKind.PermissionDenied, "{name} is in use by another program (or this user may not open it)") }
+    if n == NOT_A_PORT { return Error.of(ErrorKind.InvalidInput, "{name} is not a serial port") }
+    return Error.of(ErrorKind.Other, "cannot open {name}")
+}
+
+// The USB IDs in a text like "USB\VID_303A&PID_1001&MI_00\..." (Windows' device ID):
+// vendor << 16 | product, or 0.
+function usbIds(id: &str): u32 {
+    var upper = text.toUpper(id)
+    let t = upper.text()
+    if let v = text.find(t, "VID_") {
+        if let p = text.find(t, "PID_") {
+            let vendor = hex4(t, v + 4)
+            let product = hex4(t, p + 4)
+            if vendor != 0 { return vendor << 16 | product }
+        }
+    }
+    return 0
+}
+
+// Four hex digits at `at` in `t`, or 0.
+function hex4(t: &str, at: usize): u32 {
+    if at + 4 > t.len() { return 0 }
+    var n: u32 = 0
+    for b in t.bytes()[at..at + 4] {
+        var d: u32 = 0
+        if b >= '0' as u8 && b <= '9' as u8 {
+            d = (b - '0' as u8) as u32
+        } else if b >= 'A' as u8 && b <= 'F' as u8 {
+            d = (b - 'A' as u8 + 10) as u32
+        } else {
+            return 0
+        }
+        n = n << 4 | d
+    }
+    return n
+}
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+const NOT_FOUND: isize = 2 // ERROR_FILE_NOT_FOUND
+@os("windows")
+const PATH_NOT_FOUND: isize = 3
+@os("windows")
+const IN_USE: isize = 5 // ERROR_ACCESS_DENIED: another program has it
+@os("windows")
+const NOT_A_PORT: isize = 87
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateFileW(name: *const u16, access: u32, share: u32, security: *mut u8,
+                                disposition: u32, flags: u32, template: *mut u8): isize
+
+@os("windows")
+@link("kernel32")
+extern "C" function ReadFile(file: isize, data: *mut u8, length: u32, read: *mut u32, overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteFile(file: isize, data: *const u8, length: u32, written: *mut u32, overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CloseHandle(file: isize): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetLastError(): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetCommState(file: isize, dcb: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetCommState(file: isize, dcb: *const u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetCommTimeouts(file: isize, timeouts: *const u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function EscapeCommFunction(file: isize, action: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function PurgeComm(file: isize, flags: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function FlushFileBuffers(file: isize): i32
+
+@os("windows")
+function systemOpen(name: &str): isize {
+    // \\.\COM5: the device's own name (COM10 and above need it)
+    var full = if text.startsWith(name, "\\\\") { string.from(name) } else { "\\\\.\\{name}" }
+    var wide = toUtf16(full.text())
+    var h: isize = 0
+    unsafe {
+        h = CreateFileW(wide.items().ptr(), 0xC0000000, 0, 0 as *mut u8, 3, 0, 0 as *mut u8) // read and write, OPEN_EXISTING
+        if h == -1 { return 0 - GetLastError() as isize }
+    }
+    return h
+}
+
+@os("windows")
+function systemClose(handle: isize) {
+    unsafe { CloseHandle(handle) }
+}
+
+// DCB: DCBlength, BaudRate, the flags (fBinary 0, fDtrControl 4-5, fRtsControl 12-13), ...,
+// ByteSize at 18, Parity at 19, StopBits at 20; 28 bytes.
+@os("windows")
+function systemConfigure(port: &Port): i32 {
+    var dcb: [28]u8 = [0; 28]
+    bytes.putU32Le(&mut dcb[..], 0, 28)
+    unsafe {
+        if GetCommState(port.handle, dcb.ptr() as *mut u8) == 0 { return 1 }
+    }
+    bytes.putU32Le(&mut dcb[..], 0, 28)
+    bytes.putU32Le(&mut dcb[..], 4, port.rate)
+    bytes.putU32Le(&mut dcb[..], 8, 1 | (if port.dtr { 1u32 } else { 0 }) << 4 | (if port.rts { 1u32 } else { 0 }) << 12)
+    dcb[18] = 8
+    dcb[19] = 0 // no parity
+    dcb[20] = 0 // one stop bit
+    unsafe {
+        if SetCommState(port.handle, dcb.ptr()) == 0 { return 1 }
+    }
+    systemTimeout(port)
+    return 0
+}
+
+// COMMTIMEOUTS: ReadIntervalTimeout, ReadTotalTimeoutMultiplier, ReadTotalTimeoutConstant,
+// then the two for writing (0: no limit). MAXDWORD, MAXDWORD, N: a read ends as soon as a
+// byte has come, or after N ms; MAXDWORD, 0, 0: at once, with what has come.
+@os("windows")
+function systemTimeout(port: &Port) {
+    var t: [5]u32 = [0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0]
+    if port.timeout == 0 {
+        t[1] = 0
+    } else {
+        t[2] = if port.timeout == FOREVER { 1000 } else { port.timeout } // FOREVER: rounds of 1 s (systemRead)
+    }
+    unsafe { SetCommTimeouts(port.handle, t.ptr()) }
+}
+
+// RTS first: Windows' own USB serial driver (usbser.sys) sends a change of RTS on to the
+// device only with the next change of DTR.
+@os("windows")
+function systemLines(port: &Port): bool {
+    unsafe {
+        let a = EscapeCommFunction(port.handle, if port.rts { 3 } else { 4 }) // SETRTS, CLRRTS
+        let b = EscapeCommFunction(port.handle, if port.dtr { 5 } else { 6 }) // SETDTR, CLRDTR
+        return a != 0 && b != 0
+    }
+}
+
+@os("windows")
+function systemClearInput(handle: isize): bool {
+    unsafe { return PurgeComm(handle, 8) != 0 } // PURGE_RXCLEAR
+}
+
+@os("windows")
+function systemDrain(handle: isize): bool {
+    unsafe { return FlushFileBuffers(handle) != 0 }
+}
+
+@os("windows")
+function systemRead(port: &Port, buffer: &mut []u8): isize {
+    var n: u32 = 0
+    let size: u32 = if buffer.len() > 0x40000000 { 0x40000000 } else { buffer.len() as u32 }
+    for {
+        unsafe {
+            if ReadFile(port.handle, buffer.ptr() as *mut u8, size, &mut n as *mut u32, 0 as *mut u8) == 0 { return -1 }
+        }
+        if n > 0 { return n as isize }
+        if port.timeout != FOREVER { return WAITED }
+        // Some drivers end a very long wait at once, so FOREVER waits a second at a time.
+    }
+}
+
+@os("windows")
+function systemWrite(handle: isize, data: &[]u8): isize {
+    var n: u32 = 0
+    let size: u32 = if data.len() > 0x40000000 { 0x40000000 } else { data.len() as u32 }
+    unsafe {
+        if WriteFile(handle, data.ptr(), size, &mut n as *mut u32, 0 as *mut u8) == 0 { return -1 }
+    }
+    return n as isize
+}
+
+// The ports: the devices of the class Ports (COM and LPT) that are there now, from SetupAPI.
+
+@os("windows")
+@link("setupapi")
+extern "C" function SetupDiGetClassDevsW(class: *const u8, enumerator: *const u16, parent: isize, flags: u32): isize
+
+@os("windows")
+@link("setupapi")
+extern "C" function SetupDiEnumDeviceInfo(set: isize, index: u32, data: *mut u8): i32
+
+@os("windows")
+@link("setupapi")
+extern "C" function SetupDiGetDeviceInstanceIdW(set: isize, data: *mut u8, id: *mut u16, size: u32, needed: *mut u32): i32
+
+@os("windows")
+@link("setupapi")
+extern "C" function SetupDiGetDeviceRegistryPropertyW(set: isize, data: *mut u8, property: u32, kind: *mut u32,
+                                                      buffer: *mut u8, size: u32, needed: *mut u32): i32
+
+@os("windows")
+@link("setupapi")
+extern "C" function SetupDiOpenDevRegKey(set: isize, data: *mut u8, scope: u32, profile: u32, which: u32, access: u32): isize
+
+@os("windows")
+@link("setupapi")
+extern "C" function SetupDiDestroyDeviceInfoList(set: isize): i32
+
+@os("windows")
+@link("advapi32")
+extern "C" function RegQueryValueExW(key: isize, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32): i32
+
+@os("windows")
+@link("advapi32")
+extern "C" function RegCloseKey(key: isize): i32
+
+// SP_DEVINFO_DATA: cbSize, the class GUID, DevInst, a pointer-sized Reserved.
+@os("windows")
+@arch("x86_64")
+const DEVINFO_SIZE: u32 = 32
+
+@os("windows")
+@arch("x86")
+const DEVINFO_SIZE: u32 = 28
+
+// {4D36E978-E325-11CE-BFC1-08002BE10318}: the class Ports, as a GUID in memory.
+@os("windows")
+const PORTS_CLASS: [16]u8 = [0x78, 0xE9, 0x36, 0x4D, 0x25, 0xE3, 0xCE, 0x11, 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18]
+
+@os("windows")
+function systemPorts(): List[PortInfo] {
+    var list: List[PortInfo] = List.new()
+    var set: isize = 0
+    unsafe { set = SetupDiGetClassDevsW(PORTS_CLASS.ptr(), 0 as *const u16, 0, 2) } // DIGCF_PRESENT
+    if set == -1 { return list }
+    var index: u32 = 0
+    for {
+        var data: [32]u8 = [0; 32]
+        bytes.putU32Le(&mut data[..], 0, DEVINFO_SIZE)
+        unsafe {
+            if SetupDiEnumDeviceInfo(set, index, data.ptr() as *mut u8) == 0 { break }
+        }
+        index += 1
+        var name = string.new()
+        unsafe {
+            let key = SetupDiOpenDevRegKey(set, data.ptr() as *mut u8, 1, 0, 1, 0x20019) // DICS_FLAG_GLOBAL, DIREG_DEV, KEY_READ
+            if key != -1 {
+                var value: [64]u16 = [0; 64]
+                var size: u32 = 126
+                var kind: u32 = 0
+                var portName = toUtf16("PortName")
+                if RegQueryValueExW(key, portName.items().ptr(), 0 as *mut u32, &mut kind as *mut u32, value.ptr() as *mut u8, &mut size as *mut u32) == 0 {
+                    pushUtf16(&mut name, &value[0..unitsBefore0(&value[..])])
+                }
+                RegCloseKey(key)
+            }
+        }
+        if !text.startsWith(name.text(), "COM") { continue } // printer ports (LPT) are in the class too
+        var id = string.new()
+        var description = string.new()
+        unsafe {
+            var buffer: [512]u16 = [0; 512]
+            var needed: u32 = 0
+            if SetupDiGetDeviceInstanceIdW(set, data.ptr() as *mut u8, buffer.ptr() as *mut u16, 512, &mut needed as *mut u32) != 0 {
+                pushUtf16(&mut id, &buffer[0..unitsBefore0(&buffer[..])])
+            }
+            var friendly: [512]u16 = [0; 512]
+            var kind: u32 = 0
+            if SetupDiGetDeviceRegistryPropertyW(set, data.ptr() as *mut u8, 12, &mut kind as *mut u32, friendly.ptr() as *mut u8, 1022, &mut needed as *mut u32) != 0 { // SPDRP_FRIENDLYNAME
+                pushUtf16(&mut description, &friendly[0..unitsBefore0(&friendly[..])])
+            }
+        }
+        // "USB Serial Device (COM5)": the name without the port, which is shown anyway
+        var suffix = " ({name.text()})"
+        if text.endsWith(description.text(), suffix.text()) {
+            let shorter = string.from(&description.text()[0..description.len() - suffix.len()])
+            description = shorter
+        }
+        let ids = usbIds(id.text())
+        list.push(PortInfo { name, vendor: (ids >> 16) as u16, product: ids as u16, description })
+    }
+    unsafe { SetupDiDestroyDeviceInfoList(set) }
+    return list
+}
+
+@os("windows")
+function unitsBefore0(units: &[]u16): usize {
+    for i, u in units {
+        if u == 0 { return i }
+    }
+    return units.len()
+}
+
+// ---- Linux and macOS ----------------------------------------------------------
+
+@os("linux")
+const NOT_FOUND: isize = 2 // ENOENT
+@os("linux")
+const PATH_NOT_FOUND: isize = 20 // ENOTDIR
+@os("linux")
+const IN_USE: isize = 16 // EBUSY (TIOCEXCL: another program has it)
+@os("linux")
+const NOT_A_PORT: isize = 25 // ENOTTY
+
+@os("macos")
+const NOT_FOUND: isize = 2
+@os("macos")
+const PATH_NOT_FOUND: isize = 20
+@os("macos")
+const IN_USE: isize = 16
+@os("macos")
+const NOT_A_PORT: isize = 25
+
+// Waits (poll) until the port has something to read; WAITED after the timeout.
+@os("linux")
+function systemRead(port: &Port, buffer: &mut []u8): isize {
+    for {
+        var fd: [8]u8 = [0; 8] // struct pollfd: fd, events, revents
+        bytes.putU32Le(&mut fd[..], 0, port.handle as u32)
+        bytes.putU16Le(&mut fd[..], 4, 1) // POLLIN
+        let wait: isize = if port.timeout == FOREVER { -1 } else { port.timeout as isize }
+        var ready: isize = 0
+        unsafe { ready = linux.poll(fd.ptr() as isize, 1, wait) }
+        if ready == -4 { continue } // EINTR
+        if ready < 0 { return -1 }
+        if ready == 0 { return WAITED }
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.READ, port.handle, buffer.ptr() as isize, buffer.len() as isize) }
+        if n == -4 || n == -11 { continue } // EINTR, EAGAIN
+        if n == 0 { return -1 } // ready but nothing: the device is gone
+        return n
+    }
+}
+
+@os("linux")
+function systemWrite(handle: isize, data: &[]u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.WRITE, handle, data.ptr() as isize, data.len() as isize) }
+        if n != -4 { return n }
+    }
+}
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+function ioctl(fd: isize, request: u32, argument: isize): isize {
+    unsafe { return bnl_syscall3(linux.IOCTL, fd, request as isize, argument) }
+}
+
+// O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC (not waiting for the modem's "carrier"), then
+// waiting again for writes; TIOCEXCL keeps other programs out.
+@os("linux")
+function systemOpen(name: &str): isize {
+    var path: List[u8] = List.withCapacity(name.len() + 1)
+    path.pushAll(name.bytes())
+    path.push(0)
+    var fd: isize = 0
+    unsafe { fd = linux.open(path.items().ptr() as isize, 0x80902, 0) }
+    if fd < 0 { return fd }
+    unsafe { bnl_syscall3(linux.FCNTL, fd, 4, 2) } // F_SETFL: O_RDWR
+    if ioctl(fd, 0x540C, 0) != 0 { // TIOCEXCL: it fails for a file that is not a terminal
+        unsafe { bnl_syscall3(linux.CLOSE, fd, 0, 0) }
+        return 0 - NOT_A_PORT
+    }
+    return fd
+}
+
+@os("linux")
+function systemClose(handle: isize) {
+    unsafe { bnl_syscall3(linux.CLOSE, handle, 0, 0) }
+}
+
+// struct termios2 (TCGETS2, TCSETS2): c_iflag, c_oflag, c_cflag, c_lflag, c_line, c_cc[19],
+// c_ispeed, c_ospeed; 44 bytes. BOTHER in c_cflag: the speed is c_ospeed, any number.
+@os("linux")
+function systemConfigure(port: &Port): i32 {
+    var t: [44]u8 = [0; 44]
+    if ioctl(port.handle, 0x802C542A, t.ptr() as isize) != 0 { return 1 } // TCGETS2
+    var cflag = bytes.u32Le(&t[..], 8)
+    cflag = cflag & !(0x100F | 0x30 | 0x100 | 0x40 | 0x80000000 | 0x100F0000) // CBAUD, CSIZE, PARENB, CSTOPB, CRTSCTS, CIBAUD
+    cflag = cflag | 0x1000 | 0x30 | 0x80 | 0x800 // BOTHER, CS8, CREAD, CLOCAL
+    bytes.putU32Le(&mut t[..], 0, 0) // raw: no changes to what comes in or goes out
+    bytes.putU32Le(&mut t[..], 4, 0)
+    bytes.putU32Le(&mut t[..], 8, cflag)
+    bytes.putU32Le(&mut t[..], 12, 0)
+    t[17 + 5] = 0 // VTIME, VMIN: read gives what is there (poll does the waiting)
+    t[17 + 6] = 0
+    bytes.putU32Le(&mut t[..], 36, port.rate)
+    bytes.putU32Le(&mut t[..], 40, port.rate)
+    if ioctl(port.handle, 0x402C542B, t.ptr() as isize) != 0 { return 1 } // TCSETS2
+    if !systemLines(port) { return 1 }
+    return 0
+}
+
+@os("linux")
+function systemTimeout(port: &Port) {} // poll in systemRead
+
+@os("linux")
+function systemLines(port: &Port): bool {
+    var dtr: u32 = 2 // TIOCM_DTR
+    var rts: u32 = 4 // TIOCM_RTS
+    let a = ioctl(port.handle, if port.dtr { 0x5416 } else { 0x5417 }, &mut dtr as *mut u32 as isize) // TIOCMBIS, TIOCMBIC
+    let b = ioctl(port.handle, if port.rts { 0x5416 } else { 0x5417 }, &mut rts as *mut u32 as isize)
+    return a == 0 && b == 0
+}
+
+@os("linux")
+function systemClearInput(handle: isize): bool { return ioctl(handle, 0x540B, 0) == 0 } // TCFLSH, TCIFLUSH
+
+@os("linux")
+function systemDrain(handle: isize): bool { return ioctl(handle, 0x5409, 1) == 0 } // TCSBRK 1: tcdrain
+
+// USB serial ports (ttyUSB: adapters; ttyACM: boards with their own USB) and the boards'
+// UARTs (ttyAMA, ttyTHS). /sys/class/tty/NAME/device leads to the USB interface, whose
+// device folder (one or two up) has idVendor, idProduct and product.
+@os("linux")
+function systemPorts(): List[PortInfo] {
+    var list: List[PortInfo] = List.new()
+    var names = fs.listDir("/sys/class/tty") or err { return list }
+    for n in names {
+        let t = n.text()
+        if !text.startsWith(t, "ttyUSB") && !text.startsWith(t, "ttyACM") && !text.startsWith(t, "ttyAMA") && !text.startsWith(t, "ttyTHS") { continue }
+        var info = PortInfo { name: "/dev/{t}", vendor: 0, product: 0, description: string.new() }
+        for up in ["/..", "/../..", "/../../.."] {
+            var base = "/sys/class/tty/{t}/device{up}"
+            var vendorFile = "{base.text()}/idVendor"
+            let vendor = fs.readFile(vendorFile.text()) or err { continue }
+            var productFile = "{base.text()}/idProduct"
+            let product = fs.readFile(productFile.text()) or err { string.new() }
+            var vendorText = text.toUpper(text.trim(vendor.text()))
+            var productText = text.toUpper(text.trim(product.text()))
+            info.vendor = hex4(vendorText.text(), 0) as u16
+            info.product = hex4(productText.text(), 0) as u16
+            var nameFile = "{base.text()}/product"
+            let described = fs.readFile(nameFile.text()) or err { string.new() }
+            info.description = string.from(text.trim(described.text()))
+            break
+        }
+        list.push(info)
+    }
+    return list
+}
+
+@os("macos")
+extern "C" function tcgetattr(fd: i32, termios: *mut u8): i32
+
+@os("macos")
+extern "C" function tcsetattr(fd: i32, when: i32, termios: *const u8): i32
+
+@os("macos")
+extern "C" function cfmakeraw(termios: *mut u8)
+
+@os("macos")
+extern "C" function cfsetspeed(termios: *mut u8, speed: u64): i32
+
+@os("macos")
+extern "C" function tcflush(fd: i32, which: i32): i32
+
+@os("macos")
+extern "C" function tcdrain(fd: i32): i32
+
+@os("macos")
+@variadic("2")
+extern "C" function ioctl(fd: i32, request: u64, data: *mut u8): i32
+
+@os("macos")
+function systemRead(port: &Port, buffer: &mut []u8): isize {
+    for {
+        var fd: [8]u8 = [0; 8]
+        bytes.putU32Le(&mut fd[..], 0, port.handle as u32)
+        bytes.putU16Le(&mut fd[..], 4, 1) // POLLIN
+        let wait: i32 = if port.timeout == FOREVER { -1 } else if port.timeout > 0x7FFFFFFF { 0x7FFFFFFF } else { port.timeout as i32 }
+        var ready: i32 = 0
+        unsafe { ready = libc.poll(fd.ptr() as *mut u8, 1, wait) }
+        if ready < 0 {
+            if errnoNow() == 4 { continue } // EINTR
+            return -1
+        }
+        if ready == 0 { return WAITED }
+        var n: isize = 0
+        unsafe { n = libc.read(port.handle as i32, buffer.ptr() as *mut u8, buffer.len()) }
+        if n < 0 && (errnoNow() == 4 || errnoNow() == 35) { continue } // EINTR, EAGAIN
+        if n <= 0 { return -1 }
+        return n
+    }
+}
+
+@os("macos")
+function systemWrite(handle: isize, data: &[]u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = libc.write(handle as i32, data.ptr(), data.len()) }
+        if n >= 0 || errnoNow() != 4 { return n }
+    }
+}
+
+@os("macos")
+function errnoNow(): isize {
+    unsafe { return *libc.errnoAddress() as isize }
+}
+
+@os("macos")
+function systemOpen(name: &str): isize {
+    var path: List[u8] = List.withCapacity(name.len() + 1)
+    path.pushAll(name.bytes())
+    path.push(0)
+    var fd: i32 = 0
+    unsafe { fd = libc.open(path.items().ptr(), 0x20006, 0) } // O_RDWR | O_NONBLOCK | O_NOCTTY
+    if fd < 0 { return 0 - errnoNow() }
+    unsafe {
+        libc.fcntl(fd, 4, 2) // F_SETFL: O_RDWR, waiting again
+        if ioctl(fd, 0x2000740D, 0 as *mut u8) != 0 { // TIOCEXCL
+            libc.close(fd)
+            return 0 - NOT_A_PORT
+        }
+    }
+    return fd as isize
+}
+
+@os("macos")
+function systemClose(handle: isize) {
+    unsafe { libc.close(handle as i32) }
+}
+
+// struct termios: c_iflag, c_oflag, c_cflag, c_lflag (8 bytes each), c_cc[20] at 32 (VMIN 16,
+// VTIME 17), the two speeds; 72 bytes. A speed the system has no constant for is set after,
+// with IOSSIOSPEED.
+@os("macos")
+function systemConfigure(port: &Port): i32 {
+    var t: [72]u8 = [0; 72]
+    let fd = port.handle as i32
+    unsafe {
+        if tcgetattr(fd, t.ptr() as *mut u8) != 0 { return 1 }
+        cfmakeraw(t.ptr() as *mut u8)
+    }
+    var cflag = bytes.u64Le(&t[..], 16)
+    cflag = cflag & !(0x300 | 0x1000 | 0x400 | 0x30000) // CSIZE, PARENB, CSTOPB, CCTS_OFLOW | CRTS_IFLOW
+    cflag = cflag | 0x300 | 0x800 | 0x8000 // CS8, CREAD, CLOCAL
+    bytes.putU64Le(&mut t[..], 16, cflag)
+    t[32 + 16] = 0
+    t[32 + 17] = 0
+    let usual = isUsualSpeed(port.rate)
+    unsafe {
+        cfsetspeed(t.ptr() as *mut u8, if usual { port.rate as u64 } else { 9600 })
+        if tcsetattr(fd, 0, t.ptr()) != 0 { return 1 } // TCSANOW
+        if !usual {
+            var speed: u64 = port.rate as u64
+            if ioctl(fd, 0x80085402, &mut speed as *mut u64 as *mut u8) != 0 { return 1 } // IOSSIOSPEED
+        }
+    }
+    if !systemLines(port) { return 1 }
+    return 0
+}
+
+@os("macos")
+function isUsualSpeed(speed: u32): bool {
+    for s in [50u32, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400] {
+        if s == speed { return true }
+    }
+    return false
+}
+
+@os("macos")
+function systemTimeout(port: &Port) {}
+
+@os("macos")
+function systemLines(port: &Port): bool {
+    var dtr: i32 = 2 // TIOCM_DTR
+    var rts: i32 = 4 // TIOCM_RTS
+    unsafe {
+        let a = ioctl(port.handle as i32, if port.dtr { 0x8004746C } else { 0x8004746B }, &mut dtr as *mut i32 as *mut u8) // TIOCMBIS, TIOCMBIC
+        let b = ioctl(port.handle as i32, if port.rts { 0x8004746C } else { 0x8004746B }, &mut rts as *mut i32 as *mut u8)
+        return a == 0 && b == 0
+    }
+}
+
+@os("macos")
+function systemClearInput(handle: isize): bool {
+    unsafe { return tcflush(handle as i32, 1) == 0 } // TCIFLUSH
+}
+
+@os("macos")
+function systemDrain(handle: isize): bool {
+    unsafe { return tcdrain(handle as i32) == 0 }
+}
+
+// The callout devices (/dev/cu.*: opening one does not wait for a modem), without the two
+// every Mac has.
+@os("macos")
+function systemPorts(): List[PortInfo] {
+    var list: List[PortInfo] = List.new()
+    var names = fs.listDir("/dev") or err { return list }
+    for n in names {
+        let t = n.text()
+        if !text.startsWith(t, "cu.") || t == "cu.Bluetooth-Incoming-Port" || t == "cu.debug-console" { continue }
+        list.push(PortInfo { name: "/dev/{t}", vendor: 0, product: 0, description: string.new() })
+    }
+    return list
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// No serial ports.
+
+@os("wasi")
+const NOT_FOUND: isize = 2
+@os("wasi")
+const PATH_NOT_FOUND: isize = 2
+@os("wasi")
+const IN_USE: isize = 2
+@os("wasi")
+const NOT_A_PORT: isize = 2
+
+@os("wasi")
+function systemOpen(name: &str): isize { return -2 }
+@os("wasi")
+function systemClose(handle: isize) {}
+@os("wasi")
+function systemConfigure(port: &Port): i32 { return 1 }
+@os("wasi")
+function systemTimeout(port: &Port) {}
+@os("wasi")
+function systemLines(port: &Port): bool { return false }
+@os("wasi")
+function systemClearInput(handle: isize): bool { return false }
+@os("wasi")
+function systemDrain(handle: isize): bool { return false }
+@os("wasi")
+function systemRead(port: &Port, buffer: &mut []u8): isize { return -1 }
+@os("wasi")
+function systemWrite(handle: isize, data: &[]u8): isize { return -1 }
+@os("wasi")
+function systemPorts(): List[PortInfo] { return List.new() }

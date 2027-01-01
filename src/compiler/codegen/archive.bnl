@@ -1,0 +1,220 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Static libraries (`bnl build --emit lib`) for Linux and macOS: an `ar` archive holding the
+// library's object file, with the index of its symbols that linkers read to find what a
+// program needs (GNU format for ELF, BSD format for Mach-O, as `ar` and `libtool` write
+// them). On Windows LLD makes the .lib (see link.bnl).
+
+import alloc.list { List }
+import std.fs
+
+// Writes `out`: an archive with the object file `object` as member `member` (a short file name).
+// Returns an error message, or "".
+public function writeArchive(object: &str, member: &str, out: &str, darwin: bool): string {
+    var data = fs.readBytes(object) or err { return "cannot read {object}" }
+    var names: List[string] = List.new()
+    let found = if darwin { machoSymbols(data.items(), &mut names) } else { elfSymbols(data.items(), &mut names) }
+    if !found { return "{object}: not an object file bnl can read the symbols of" }
+    var a: List[u8] = List.new()
+    pushText(&mut a, "!<arch>\n")
+    if darwin {
+        bsdArchive(&mut a, data.items(), member, names.items())
+    } else {
+        gnuArchive(&mut a, data.items(), member, names.items())
+    }
+    fs.writeBytes(out, a.items()) or err { return "cannot write {out}" }
+    return string.new()
+}
+
+// GNU: the index is member "/" (big-endian: the count, each symbol's member offset, the
+// names ending with 0), then the object as "NAME/".
+function gnuArchive(a: &mut List[u8], data: &[]u8, member: &str, names: &[]string) {
+    var table: List[u8] = List.new()
+    var strings: List[u8] = List.new()
+    for n in names {
+        pushText(&mut strings, n.text())
+        strings.push(0)
+    }
+    let tableSize = 4 + 4 * names.len() + strings.len()
+    let objectAt = 8 + 60 + tableSize + tableSize % 2
+    pushBig32(&mut table, names.len() as u32)
+    for i in 0..names.len() { pushBig32(&mut table, objectAt as u32) }
+    table.pushAll(strings.items())
+    header(a, "/", table.len())
+    a.pushAll(table.items())
+    if a.len() % 2 == 1 { a.push('\n' as u8) }
+    var name = string.from(shortName(member, 15))
+    name.push("/")
+    header(a, name.text(), data.len())
+    a.pushAll(data)
+    if a.len() % 2 == 1 { a.push('\n' as u8) }
+}
+
+// BSD (macOS): member "__.SYMDEF" (little-endian: the size of the entries, each entry's name
+// offset and member offset, the size of the names, the names), then the object. Names go
+// after the header ("#1/LENGTH"), padded with zeros so the contents start 8-aligned, which
+// Apple's linker wants.
+function bsdArchive(a: &mut List[u8], data: &[]u8, member: &str, names: &[]string) {
+    var strings: List[u8] = List.new()
+    var offsets: List[u32] = List.new()
+    for n in names {
+        offsets.push(strings.len() as u32)
+        pushText(&mut strings, n.text())
+        strings.push(0)
+    }
+    while strings.len() % 8 != 0 { strings.push(0) }
+    let symdefName = "__.SYMDEF"
+    let symdefPad = paddedLength(a.len(), symdefName.len())
+    let tableSize = 4 + 8 * names.len() + 4 + strings.len()
+    let objectAt = a.len() + 60 + symdefPad + tableSize
+    var table: List[u8] = List.new()
+    pushLittle32(&mut table, (8 * names.len()) as u32)
+    for i in 0..names.len() {
+        pushLittle32(&mut table, offsets.at(i))
+        pushLittle32(&mut table, objectAt as u32)
+    }
+    pushLittle32(&mut table, strings.len() as u32)
+    table.pushAll(strings.items())
+    longHeader(a, symdefName, symdefPad, table.len())
+    a.pushAll(table.items())
+    let name = shortName(member, 255)
+    longHeader(a, name, paddedLength(a.len(), name.len()), data.len())
+    a.pushAll(data)
+    while a.len() % 8 != 0 { a.push('\n' as u8) }
+}
+
+// The length of a BSD member name (with its padding zeros) for a header at `at`, so the
+// contents start at a multiple of 8.
+function paddedLength(at: usize, length: usize): usize {
+    var n = length + 1
+    while (at + 60 + n) % 8 != 0 { n += 1 }
+    return n
+}
+
+function longHeader(a: &mut List[u8], name: &str, padded: usize, size: usize) {
+    var field = "#1/{padded}"
+    header(a, field.text(), size + padded)
+    pushText(a, name)
+    for i in name.len()..padded { a.push(0) }
+}
+
+// A member header: name, date, owner, group, mode, size, "`\n" (fixed values, so the same
+// library gives the same file).
+function header(a: &mut List[u8], name: &str, size: usize) {
+    field(a, name, 16)
+    field(a, "0", 12)
+    field(a, "0", 6)
+    field(a, "0", 6)
+    field(a, "644", 8)
+    var s = "{size}"
+    field(a, s.text(), 10)
+    pushText(a, "`\n")
+}
+
+function field(a: &mut List[u8], value: &str, width: usize) {
+    pushText(a, value)
+    for i in value.len()..width { a.push(' ' as u8) }
+}
+
+function shortName(name: &str, most: usize): &str {
+    return if name.len() > most { &name[0..most] } else { name }
+}
+
+// ---- the symbols an object defines for others ------------------------------------------------
+
+// ELF (32 or 64 bit, little-endian): global and weak symbols with a section.
+function elfSymbols(d: &[]u8, names: &mut List[string]): bool {
+    if d.len() < 52 || d[0] != 0x7f || d[1] != 'E' as u8 || d[2] != 'L' as u8 || d[3] != 'F' as u8 || d[5] != 1 { return false }
+    let wide = d[4] == 2
+    let shoff = if wide { read64(d, 0x28) } else { read32(d, 0x20) as u64 }
+    let shentsize = read16(d, if wide { 0x3A } else { 0x2E }) as u64
+    let shnum = read16(d, if wide { 0x3C } else { 0x30 }) as u64
+    for i in 0..shnum {
+        let sh = (shoff + i * shentsize) as usize
+        if sh + shentsize as usize > d.len() { return false }
+        if read32(d, sh + 4) != 2 { continue } // SHT_SYMTAB
+        let offset = if wide { read64(d, sh + 0x18) } else { read32(d, sh + 0x10) as u64 } as usize
+        let size = if wide { read64(d, sh + 0x20) } else { read32(d, sh + 0x14) as u64 } as usize
+        let link = read32(d, sh + if wide { 0x28 } else { 0x18 }) as u64
+        let entsize: usize = if wide { 24 } else { 16 }
+        let strSh = (shoff + link * shentsize) as usize
+        let strOffset = if wide { read64(d, strSh + 0x18) } else { read32(d, strSh + 0x10) as u64 } as usize
+        var at = offset
+        while at + entsize <= offset + size {
+            let nameAt = read32(d, at) as usize
+            let info = d[at + if wide { 4 } else { 12 }]
+            let shndx = read16(d, at + if wide { 6 } else { 14 })
+            let bind = info >> 4
+            let kind = info & 15
+            // not SECTION, FILE
+            if (bind == 1 || bind == 2) && shndx != 0 && kind != 3 && kind != 4 {
+                names.push(cText(d, strOffset + nameAt))
+            }
+            at += entsize
+        }
+    }
+    return true
+}
+
+// Mach-O (64 bit): external symbols defined in a section.
+function machoSymbols(d: &[]u8, names: &mut List[string]): bool {
+    if d.len() < 32 || read32(d, 0) != 0xfeedfacf { return false }
+    let commands = read32(d, 16)
+    var at: usize = 32
+    for i in 0..commands {
+        if at + 8 > d.len() { return false }
+        let cmd = read32(d, at)
+        let size = read32(d, at + 4) as usize
+        if cmd == 2 { // LC_SYMTAB
+            let symoff = read32(d, at + 8) as usize
+            let nsyms = read32(d, at + 12) as usize
+            let stroff = read32(d, at + 16) as usize
+            for k in 0..nsyms {
+                let s = symoff + k * 16
+                let kind = d[s + 4]
+                if (kind & 0xe0) == 0 && (kind & 1) == 1 && (kind & 0x0e) == 0x0e {
+                    names.push(cText(d, stroff + read32(d, s) as usize))
+                }
+            }
+        }
+        at += size
+    }
+    return true
+}
+
+function cText(d: &[]u8, at: usize): string {
+    var s = string.new()
+    var i = at
+    while i < d.len() && d[i] != 0 {
+        s.pushByte(d[i])
+        i += 1
+    }
+    return s
+}
+
+function read16(d: &[]u8, at: usize): u32 { return d[at] as u32 | (d[at + 1] as u32 << 8) }
+
+function read32(d: &[]u8, at: usize): u32 {
+    return d[at] as u32 | (d[at + 1] as u32 << 8) | (d[at + 2] as u32 << 16) | (d[at + 3] as u32 << 24)
+}
+
+function read64(d: &[]u8, at: usize): u64 { return read32(d, at) as u64 | (read32(d, at + 4) as u64 << 32) }
+
+function pushText(a: &mut List[u8], s: &str) {
+    for b in s.bytes() { a.push(b) }
+}
+
+function pushBig32(a: &mut List[u8], v: u32) {
+    a.push((v >> 24) as u8)
+    a.push(((v >> 16) & 255) as u8)
+    a.push(((v >> 8) & 255) as u8)
+    a.push((v & 255) as u8)
+}
+
+function pushLittle32(a: &mut List[u8], v: u32) {
+    a.push((v & 255) as u8)
+    a.push(((v >> 8) & 255) as u8)
+    a.push(((v >> 16) & 255) as u8)
+    a.push((v >> 24) as u8)
+}

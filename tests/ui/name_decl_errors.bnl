@@ -1,0 +1,57 @@
+// Declarations whose names clash, and `import` mistakes (found by name lookup alone).
+
+import app.modules.shapes
+import app.modules.shapes { Square, Missing, helper, LIMIT }
+import app.modules.shapes as s { twice }
+import app.modules.names { twice }
+import app.modules.names { Square }
+import app.modules.names { PI }
+import app.modules.selfish
+
+struct i32 { v: u8 }
+
+struct Twice { a: u8, a: u8, swap: u8
+
+    function swap(self) { }
+    function swap(self) { }
+}
+
+enum Tag { One, One, Two }
+
+function ping() { }
+function ping() { }
+
+const PI = 3
+
+interface Named {
+    function name(self)
+    function name(self)
+}
+
+interface Bare { function bare() }
+
+implement Named for Twice {
+    function name(self) { }
+    function other(self) { }
+}
+
+implement Eq for Twice { }
+
+implement Named for &Twice { }
+
+extern "C" function puts[T](text: *const u8): i32
+
+function main() {
+    let a = shapes
+    shapes()
+    let b = shapes.twice
+    let c = shapes.Square
+    shapes.Square(1)
+    shapes.Area()
+    let d: shapes.Area = 1
+    let e: shapes.twice = 1
+    let f: nothere.Thing = 1
+    let g = shapes.Internal.v
+    let sq = shapes.Square.new(1)
+    shapes.Square.hidden(&sq)
+}

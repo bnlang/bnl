@@ -1,0 +1,15 @@
+// exit: 101
+// release-exit: 101
+// Running out of stack stops the program as a panic does ("panic: stack overflow ..."),
+// in debug and release builds; what was printed before it is still written.
+
+function depth(n: i64): i64 {
+    if n == 0 { return 0 }
+    var pad: [64]i64 = [n; 64]
+    return depth(n - 1) + pad[n as usize % 64]
+}
+
+function main() {
+    println("before")
+    println("{depth(100000000)}")
+}

@@ -1,0 +1,67 @@
+error: functions in an interface must take `self` (for now)
+ --> tests/ui/interface_errors.bnl:5:14
+  |
+5 |     function count(): i32
+  |              ^^^^^
+  = help: write `function count(self, ...)`
+
+error: `name` of interface `Named` is missing here
+  --> tests/ui/interface_errors.bnl:11:1
+   |
+11 | implement Named for Cell {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: add `function name(self): &str { ... }`
+
+error: `count` of interface `Named` is missing here
+  --> tests/ui/interface_errors.bnl:11:1
+   |
+11 | implement Named for Cell {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: add `function count(): i32 { ... }`
+
+error: `Ord` is built in: numbers and `char` have it
+  --> tests/ui/interface_errors.bnl:14:11
+   |
+14 | implement Ord for Cell {}
+   |           ^^^
+   = note: other types cannot implement it yet (operator overloading comes later)
+
+error: an interface can only be implemented for a named type, like a struct, an enum or `i32`
+  --> tests/ui/interface_errors.bnl:16:21
+   |
+16 | implement Named for &Cell {}
+   |                     ^^^^^
+
+error: `Cell` does not implement `Ord`, which `T` needs in `Sorted`
+  --> tests/ui/interface_errors.bnl:24:19
+   |
+24 |     let a: Sorted[Cell] = Sorted { first: Cell { v: 1 } }
+   |                   ^^^^
+
+error: `id` takes 1 type argument, but 2 were given
+  --> tests/ui/interface_errors.bnl:25:13
+   |
+25 |     let b = id[Cell, i32](Cell { v: 1 })
+   |             ^^
+
+error: an integer has no field `v`
+  --> tests/ui/interface_errors.bnl:26:19
+   |
+26 |     let c = id(5).v
+   |                   ^
+
+error: an integer has no method `name`
+  --> tests/ui/interface_errors.bnl:29:15
+   |
+29 |     let f = 5.name()
+   |               ^^^^
+   = help: integers have `wrappingAdd`, `wrappingSub` and `wrappingMul`
+
+error: the type of this number is not known yet, so `show` cannot be found
+  --> tests/ui/interface_errors.bnl:31:5
+   |
+31 |     n.show()
+   |     ^
+   = help: give it a type, e.g. `let n: i32 = ...` or `(n as i32).show()`
+
+bnl0: 10 errors

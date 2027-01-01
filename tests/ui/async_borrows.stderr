@@ -1,0 +1,25 @@
+error: `s` does not live long enough
+  --> tests/ui/async_borrows.bnl:12:18
+   |
+12 |     return count(s.text())
+   |                  ^ borrowed here
+   = note: a reference to it is returned, but `s` belongs to this function and goes away when it returns
+   = help: return an owned value instead (for text: a `string`)
+
+error: cannot move `s`, because it is borrowed
+  --> tests/ui/async_borrows.bnl:18:13
+   |
+17 |     let f = count(s.text())
+   |                   - `s` is borrowed here
+18 |     let t = s
+   |             ^ moved here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: a task cannot borrow `s`: it may run after this function has returned
+  --> tests/ui/async_borrows.bnl:24:26
+   |
+24 |     task.spawn(borrowing(s.text()))
+   |                          ^ borrowed here
+   = help: give the task its own copy (move the value in), or `await` the future here instead of starting a task
+
+bnl0: 3 errors

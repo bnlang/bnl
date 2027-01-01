@@ -1,0 +1,27 @@
+// exit: 7
+// Integer types, inference from use, bitwise operators, shifts, unsigned math.
+
+function low_bits(x: u64): u64 {
+    return x & 0xF
+}
+
+function is_even(n: int): bool {
+    return n % 2 == 0
+}
+
+function main(): i32 {
+    let big: i64 = 1 << 40
+    let small = big >> 38                   // 4, an i64
+    var total: i32 = 0
+    if small == 4 && is_even(10) && !false {
+        total += 4
+    }
+    if low_bits(0b1011_0011) == 3 {         // 3 is a u64 here
+        total += 3
+    }
+    let x = -5
+    if x < 0 || x / 0 == 1 {                // `||` never evaluates the division
+        return total
+    }
+    return 0
+}

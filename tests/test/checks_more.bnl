@@ -1,0 +1,6 @@
+public function half(x: i32): i32 { return x / 2 }
+
+@test
+function halves() {
+    assert(half(7) == 3)
+}

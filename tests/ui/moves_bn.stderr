@@ -1,0 +1,37 @@
+error: `name` is used after it was moved
+  --> tests/ui/moves_bn.bnl:12:13
+   |
+11 |     ধরি other = name
+   |                 ---- moved here
+12 |     println(name.text())
+   |             ^^^^ used here after the move
+   = note: `string` is not Copy, so using it moves it
+   = help: to keep using `name`, move a copy of it: `name.copy()`
+
+error: `u` is used after `u.name` was moved
+  --> tests/ui/moves_bn.bnl:17:13
+   |
+15 |     ধরি n = u.name
+   |             ------ moved here
+17 |     ধরি v = u
+   |             ^ used here after the move
+   = note: `string` is not Copy, so using it moves it
+   = help: to keep using `u.name`, move a copy of it: `u.name.copy()`
+
+error: `s` is used after it was moved
+  --> tests/ui/moves_bn.bnl:21:14
+   |
+21 |         take(s)
+   |              ^ moved here in the previous pass of the loop
+   = note: `string` is not Copy, so using it moves it
+   = help: to keep using `s`, move a copy of it: `s.copy()`
+
+error: cannot move `names[0]` out of an array or list
+  --> tests/ui/moves_bn.bnl:25:17
+   |
+25 |     ধরি first = names[0]
+   |                 ^^^^^^^^ moved here
+   = note: `string` is not Copy, so using it moves it
+   = help: borrow it instead: `&names[0]`
+
+bnl0: 4 errors

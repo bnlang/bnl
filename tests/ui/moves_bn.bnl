@@ -1,0 +1,29 @@
+// moves.bnl with Bangla keywords.
+গঠন User {
+    name: string
+    age: i32
+}
+
+ফাংশন take(s: string) {}
+
+ফাংশন main() {
+    ধরি name = string.from("Rahim")
+    ধরি other = name
+    println(name.text())
+
+    ধরি u = User { name: string.from("Karim"), age: 5 }
+    ধরি n = u.name
+    println("{u.age}")
+    ধরি v = u
+
+    ধরি s = string.from("x")
+    প্রতি i মধ্যে 0..3 {
+        take(s)
+    }
+
+    ধরি names: [2]string = [string.from("a"), string.from("b")]
+    ধরি first = names[0]
+    প্রতি x মধ্যে names {
+        println(x.text())
+    }
+}

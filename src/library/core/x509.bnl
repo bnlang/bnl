@@ -1,0 +1,911 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// X.509 certificates (RFC 5280): reading them, and checking that a server's certificate is
+// for the name asked for and is signed, through intermediates, by a trusted root.
+//
+//     import core.x509 { Certificate, Pool, Options }
+//     import core.x509
+//     let leaf = Certificate.fromDer(der)?
+//     var roots = Pool.new()
+//     let added = roots.addPem(pemText)?       // (std.certs.roots() gives the system's)
+//     x509.verify(&leaf, &intermediates, &roots, &Options.server("example.com", now))?
+//
+// Signatures: RSA PKCS #1 v1.5 and PSS with SHA-256/384/512, ECDSA P-256/P-384/P-521. SHA-1 and
+// MD5 signatures are refused (the self-signatures of roots are not checked: roots are
+// trusted as they are). Names are checked against the subject alternative names only, as
+// browsers do (the common name is not used). Revocation (OCSP, CRLs) is not checked.
+
+import alloc.list { List }
+import core.text
+import core.bytes
+import core.asn1 { Element }
+import core.asn1
+import core.pem
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.sha256
+import core.crypto.rsa
+import core.crypto.ecdsa { Curve }
+import core.crypto.ecdsa
+
+// What a certificate's key is.
+public enum KeyKind { Rsa, EcP256, EcP384, EcP521, Ed25519, Other }
+
+// How a certificate was signed.
+public enum SignatureKind { RsaPkcs1, RsaPss, Ecdsa, Ed25519, Weak, Other }
+
+// What the certificate is to be used for (extended key usage).
+public enum Purpose { ServerAuth, ClientAuth, Any }
+
+// KeyUsage bits
+public const DIGITAL_SIGNATURE: u16 = 1
+public const KEY_ENCIPHERMENT: u16 = 4
+public const KEY_CERT_SIGN: u16 = 32
+
+const EKU_SERVER: u8 = 1
+const EKU_CLIENT: u8 = 2
+const EKU_ANY: u8 = 4
+
+// One part of a name: "CN" = "example.com".
+public struct Attribute {
+    public kind: string  // a short name (CN, O, OU, C, L, ST, ...) or the dotted OID
+    public value: string
+}
+
+// A distinguished name.
+public struct Name {
+    public attributes: List[Attribute]
+
+    // The (last) common name, if there is one.
+    public function commonName(self): &str? {
+        var found: &str? = null
+        for a in self.attributes.iter() {
+            if a.kind == "CN" { found = a.value.text() }
+        }
+        return found
+    }
+}
+
+implement Display for Name {
+    function format(self, out: &mut string) {
+        var first = true
+        var i = self.attributes.len()
+        while i > 0 { // most specific first, as usually shown
+            i -= 1
+            let a = &self.attributes.items()[i]
+            if !first { out.push(", ") }
+            out.push("{a.kind}={a.value}")
+            first = false
+        }
+    }
+}
+
+// An IP address (4 or 16 bytes), or a range from name constraints (address and mask).
+struct IpBytes {
+    bytes: List[u8]
+}
+
+public struct Certificate {
+    raw: List[u8]
+    tbsStart: usize
+    tbsEnd: usize
+    public version: i32
+    public serial: List[u8]
+    public issuer: Name
+    public subject: Name
+    issuerDer: List[u8]
+    subjectDer: List[u8]
+    public notBefore: i64 // seconds since 1970, UTC
+    public notAfter: i64
+    public keyKind: KeyKind
+    keyData: List[u8]     // RSA: the modulus; EC: the point (04 || x || y)
+    keyExponent: List[u8] // RSA: the exponent
+    signatureKind: SignatureKind
+    signatureHash: Algorithm
+    pssSalt: usize
+    signature: List[u8]
+    public isCa: bool
+    hasBasicConstraints: bool
+    public pathLength: i32 // -1: no limit
+    keyUsage: u16
+    hasKeyUsage: bool
+    extKeyUsage: u8
+    hasExtKeyUsage: bool
+    public dnsNames: List[string]
+    ipAddresses: List[IpBytes]
+    permittedDns: List[string]
+    excludedDns: List[string]
+    permittedIp: List[IpBytes]
+    excludedIp: List[IpBytes]
+    otherConstraints: bool       // name constraints on other kinds of names
+    unknownCritical: string      // the OID of a critical extension not understood
+
+    // Reads a certificate from DER.
+    public function fromDer(der: &[]u8): Certificate! {
+        var c = Certificate {
+            raw: List.new(), tbsStart: 0, tbsEnd: 0, version: 1, serial: List.new(),
+            issuer: Name { attributes: List.new() }, subject: Name { attributes: List.new() },
+            issuerDer: List.new(), subjectDer: List.new(), notBefore: 0, notAfter: 0,
+            keyKind: KeyKind.Other, keyData: List.new(), keyExponent: List.new(),
+            signatureKind: SignatureKind.Other, signatureHash: Algorithm.Sha256, pssSalt: 0, signature: List.new(),
+            isCa: false, hasBasicConstraints: false, pathLength: -1, keyUsage: 0, hasKeyUsage: false,
+            extKeyUsage: 0, hasExtKeyUsage: false, dnsNames: List.new(), ipAddresses: List.new(),
+            permittedDns: List.new(), excludedDns: List.new(), permittedIp: List.new(), excludedIp: List.new(),
+            otherConstraints: false, unknownCritical: string.new(),
+        }
+        c.raw.pushAll(der)
+        c.parse()?
+        return c
+    }
+
+    // Reads the first CERTIFICATE block of a PEM text.
+    public function fromPem(input: &str): Certificate! {
+        for b in (pem.decode(input)?) {
+            if b.label == "CERTIFICATE" { return Certificate.fromDer(b.data.items())? }
+        }
+        return error(Error.of(ErrorKind.InvalidData, "no CERTIFICATE in the PEM text"))
+    }
+
+    // The certificate as DER.
+    public function der(self): &[]u8 { return self.raw.items() }
+
+    // The SHA-256 of the DER: how certificates are usually told apart.
+    public function fingerprint(self): [32]u8 { return sha256.hash(self.raw.items()) }
+
+    // The key's bytes: RSA: the modulus (and keyExponentBytes); EC: the point 04 || x || y.
+    public function keyBytes(self): &[]u8 { return self.keyData.items() }
+    public function keyExponentBytes(self): &[]u8 { return self.keyExponent.items() }
+
+    // Whether issuer and subject are the same name (a root, or a re-keyed CA).
+    public function isSelfIssued(self): bool { return bytes.equal(self.issuerDer.items(), self.subjectDer.items()) }
+
+    // Whether the certificate is valid at `now` (seconds since 1970).
+    public function isValidAt(self, now: i64): bool { return now >= self.notBefore && now <= self.notAfter }
+
+    // Whether `host` (a DNS name or an IP address) is one this certificate is for.
+    public function matchesHost(self, host: &str): bool {
+        var ip: List[u8] = List.new()
+        if parseIp(host, &mut ip) {
+            for a in self.ipAddresses.iter() {
+                if bytes.equal(a.bytes.items(), ip.items()) { return true }
+            }
+            return false
+        }
+        let h = normalizeHost(host)
+        for name in self.dnsNames.iter() {
+            if matchesPattern(name.text(), h.text()) { return true }
+        }
+        return false
+    }
+
+    // Whether `issuer`'s key made this certificate's signature.
+    public function isSignedBy(self, issuer: &Certificate): bool {
+        let signed = &self.raw.items()[self.tbsStart..self.tbsEnd]
+        return checkSignature(issuer.keyKind, issuer.keyData.items(), issuer.keyExponent.items(), self.signatureKind,
+                              self.signatureHash, self.pssSalt, signed, self.signature.items())
+    }
+
+    // Checks `signature` over `message` with this certificate's key, by a TLS 1.3 signature
+    // scheme (0x0804 rsa_pss_rsae_sha256, 0x0403 ecdsa_secp256r1_sha256, ...).
+    // TLS 1.2's form: ECDSA schemes name only the hash (0x0403 is SHA-256 with any curve),
+    // and PKCS#1 v1.5 (0x0401...) is allowed.
+    public function checkTls12Signature(self, scheme: u16, message: &[]u8, signature: &[]u8): bool {
+        let ec = self.keyKind == KeyKind.EcP256 || self.keyKind == KeyKind.EcP384 || self.keyKind == KeyKind.EcP521
+        if ec && (scheme == 0x0403 || scheme == 0x0503 || scheme == 0x0603) {
+            let alg = if scheme == 0x0403 { Algorithm.Sha256 } else if scheme == 0x0503 { Algorithm.Sha384 } else { Algorithm.Sha512 }
+            return checkSignature(self.keyKind, self.keyData.items(), self.keyExponent.items(), SignatureKind.Ecdsa, alg, 0, message, signature)
+        }
+        return self.checkTlsSignature(scheme, message, signature)
+    }
+
+    // Whether the key is an RSA key (else an EC key).
+    public function hasRsaKey(self): bool { return self.keyKind == KeyKind.Rsa }
+
+    public function checkTlsSignature(self, scheme: u16, message: &[]u8, signature: &[]u8): bool {
+        let k = self.keyData.items()
+        let e = self.keyExponent.items()
+        if scheme == 0x0804 || scheme == 0x0805 || scheme == 0x0806 {
+            let alg = if scheme == 0x0804 { Algorithm.Sha256 } else if scheme == 0x0805 { Algorithm.Sha384 } else { Algorithm.Sha512 }
+            return checkSignature(self.keyKind, k, e, SignatureKind.RsaPss, alg, hash.size(alg), message, signature)
+        }
+        if scheme == 0x0401 || scheme == 0x0501 || scheme == 0x0601 {
+            let alg = if scheme == 0x0401 { Algorithm.Sha256 } else if scheme == 0x0501 { Algorithm.Sha384 } else { Algorithm.Sha512 }
+            return checkSignature(self.keyKind, k, e, SignatureKind.RsaPkcs1, alg, 0, message, signature)
+        }
+        if scheme == 0x0403 {
+            return self.keyKind == KeyKind.EcP256 && checkSignature(self.keyKind, k, e, SignatureKind.Ecdsa, Algorithm.Sha256, 0, message, signature)
+        }
+        if scheme == 0x0503 {
+            return self.keyKind == KeyKind.EcP384 && checkSignature(self.keyKind, k, e, SignatureKind.Ecdsa, Algorithm.Sha384, 0, message, signature)
+        }
+        if scheme == 0x0603 {
+            return self.keyKind == KeyKind.EcP521 && checkSignature(self.keyKind, k, e, SignatureKind.Ecdsa, Algorithm.Sha512, 0, message, signature)
+        }
+        return false
+    }
+
+    function parse(mut self): ! {
+        let d = self.raw.items()
+        let top = asn1.expect(d, 0, d.len(), asn1.SEQUENCE)?
+        if top.next != d.len() { return error(bad("data after the certificate")) }
+        let tbs = asn1.expect(d, top.start, top.end, asn1.SEQUENCE)?
+        let outerAlg = asn1.expect(d, tbs.next, top.end, asn1.SEQUENCE)?
+        let sig = asn1.expect(d, outerAlg.next, top.end, asn1.BIT_STRING)?
+        if sig.next != top.end { return error(bad("more after the signature")) }
+        var signature: List[u8] = List.new()
+        signature.pushAll(asn1.bitBytes(d, &sig)?)
+
+        var version: i32 = 1
+        var at = tbs.start
+        if asn1.peek(d, at, tbs.end, asn1.context(0)) {
+            let v = asn1.read(d, at, tbs.end)?
+            let n = asn1.expect(d, v.start, v.end, asn1.INTEGER)?
+            version = (asn1.small(d, &n)?) as i32 + 1
+            if version < 1 || version > 3 { return error(bad("version {version}")) }
+            at = v.next
+        }
+        let serial = asn1.expect(d, at, tbs.end, asn1.INTEGER)?
+        let innerAlg = asn1.expect(d, serial.next, tbs.end, asn1.SEQUENCE)?
+        if !bytes.equal(&d[innerAlg.start..innerAlg.end], &d[outerAlg.start..outerAlg.end]) {
+            return error(bad("the two signature algorithms differ"))
+        }
+        let issuer = asn1.expect(d, innerAlg.next, tbs.end, asn1.SEQUENCE)?
+        let validity = asn1.expect(d, issuer.next, tbs.end, asn1.SEQUENCE)?
+        let from = asn1.read(d, validity.start, validity.end)?
+        let until = asn1.read(d, from.next, validity.end)?
+        let subject = asn1.expect(d, validity.next, tbs.end, asn1.SEQUENCE)?
+        let spki = asn1.expect(d, subject.next, tbs.end, asn1.SEQUENCE)?
+
+        self.tbsStart = top.start
+        self.tbsEnd = tbs.next
+        self.signature = signature
+        self.version = version
+        self.serial.pushAll(&d[serial.start..serial.end])
+        self.readSignatureAlgorithm(outerAlg)?
+        self.issuerDer.pushAll(&self.raw.items()[issuer.start..issuer.end])
+        self.issuer = readName(self.raw.items(), &issuer)?
+        self.notBefore = asn1.time(self.raw.items(), &from)?
+        self.notAfter = asn1.time(self.raw.items(), &until)?
+        self.subjectDer.pushAll(&self.raw.items()[subject.start..subject.end])
+        self.subject = readName(self.raw.items(), &subject)?
+        self.readKey(spki)?
+
+        let e = self.raw.items()
+        at = spki.next
+        // issuerUniqueID [1], subjectUniqueID [2]: skipped
+        while at < tbs.end && (e[at] == 0x81 || e[at] == 0xA1 || e[at] == 0x82 || e[at] == 0xA2) {
+            at = (asn1.read(e, at, tbs.end)?).next
+        }
+        if asn1.peek(e, at, tbs.end, asn1.context(3)) {
+            if self.version != 3 { return error(bad("extensions in a version {self.version} certificate")) }
+            let wrap = asn1.read(e, at, tbs.end)?
+            let list = asn1.expect(e, wrap.start, wrap.end, asn1.SEQUENCE)?
+            var x = list.start
+            while x < list.end {
+                let ext = asn1.expect(self.raw.items(), x, list.end, asn1.SEQUENCE)?
+                self.readExtension(ext)?
+                x = ext.next
+            }
+            at = wrap.next
+        }
+        if at != tbs.end { return error(bad("unexpected data in the certificate")) }
+    }
+
+    function readSignatureAlgorithm(mut self, alg: Element): ! {
+        let d = self.raw.items()
+        let o = asn1.expect(d, alg.start, alg.end, asn1.OID)?
+        let id = asn1.oid(d, &o)?
+        let t = id.text()
+        if t == "1.2.840.113549.1.1.11" {
+            self.setSignature(SignatureKind.RsaPkcs1, Algorithm.Sha256)
+        } else if t == "1.2.840.113549.1.1.12" {
+            self.setSignature(SignatureKind.RsaPkcs1, Algorithm.Sha384)
+        } else if t == "1.2.840.113549.1.1.13" {
+            self.setSignature(SignatureKind.RsaPkcs1, Algorithm.Sha512)
+        } else if t == "1.2.840.10045.4.3.2" {
+            self.setSignature(SignatureKind.Ecdsa, Algorithm.Sha256)
+        } else if t == "1.2.840.10045.4.3.3" {
+            self.setSignature(SignatureKind.Ecdsa, Algorithm.Sha384)
+        } else if t == "1.2.840.10045.4.3.4" {
+            self.setSignature(SignatureKind.Ecdsa, Algorithm.Sha512)
+        } else if t == "1.3.101.112" {
+            self.signatureKind = SignatureKind.Ed25519
+        } else if t == "1.2.840.113549.1.1.5" || t == "1.2.840.113549.1.1.4" || t == "1.2.840.10045.4.1" || t == "1.2.840.113549.1.1.14" {
+            self.signatureKind = SignatureKind.Weak // SHA-1, MD5, SHA-224
+        } else if t == "1.2.840.113549.1.1.10" {
+            self.readPss(alg, o.next)?
+        }
+    }
+
+    function setSignature(mut self, kind: SignatureKind, a: Algorithm) {
+        self.signatureKind = kind
+        self.signatureHash = a
+    }
+
+    // RSASSA-PSS-params: hash, MGF1 with the same hash, salt length, trailer 1.
+    function readPss(mut self, alg: Element, at: usize): ! {
+        let d = self.raw.items()
+        let params = asn1.expect(d, at, alg.end, asn1.SEQUENCE)?
+        var hashOid = string.from("1.3.14.3.2.26") // SHA-1 when left out
+        var mgfHash = string.from("1.3.14.3.2.26")
+        var salt: i64 = 20
+        var i = params.start
+        while i < params.end {
+            let field = asn1.read(d, i, params.end)?
+            if field.tag == asn1.context(0) {
+                let s = asn1.expect(d, field.start, field.end, asn1.SEQUENCE)?
+                let o = asn1.expect(d, s.start, s.end, asn1.OID)?
+                hashOid = asn1.oid(d, &o)?
+            } else if field.tag == asn1.context(1) {
+                let s = asn1.expect(d, field.start, field.end, asn1.SEQUENCE)?
+                let o = asn1.expect(d, s.start, s.end, asn1.OID)?
+                if (asn1.oid(d, &o)?).text() != "1.2.840.113549.1.1.8" { return error(bad("a PSS mask that is not MGF1")) }
+                let inner = asn1.expect(d, o.next, s.end, asn1.SEQUENCE)?
+                let o2 = asn1.expect(d, inner.start, inner.end, asn1.OID)?
+                mgfHash = asn1.oid(d, &o2)?
+            } else if field.tag == asn1.context(2) {
+                let n = asn1.expect(d, field.start, field.end, asn1.INTEGER)?
+                salt = asn1.small(d, &n)?
+            } else if field.tag == asn1.context(3) {
+                let n = asn1.expect(d, field.start, field.end, asn1.INTEGER)?
+                if (asn1.small(d, &n)?) != 1 { return error(bad("a PSS trailer that is not 1")) }
+            }
+            i = field.next
+        }
+        if hashOid.text() != mgfHash.text() || salt < 0 || salt > 1024 {
+            self.signatureKind = SignatureKind.Other
+            return
+        }
+        self.signatureKind = SignatureKind.RsaPss
+        self.pssSalt = salt as usize
+        let h = hashOid.text()
+        if h == "2.16.840.1.101.3.4.2.1" {
+            self.signatureHash = Algorithm.Sha256
+        } else if h == "2.16.840.1.101.3.4.2.2" {
+            self.signatureHash = Algorithm.Sha384
+        } else if h == "2.16.840.1.101.3.4.2.3" {
+            self.signatureHash = Algorithm.Sha512
+        } else {
+            self.signatureKind = SignatureKind.Weak
+        }
+    }
+
+    function readKey(mut self, spki: Element): ! {
+        let d = self.raw.items()
+        let alg = asn1.expect(d, spki.start, spki.end, asn1.SEQUENCE)?
+        let o = asn1.expect(d, alg.start, alg.end, asn1.OID)?
+        let id = asn1.oid(d, &o)?
+        let keyBits = asn1.expect(d, alg.next, spki.end, asn1.BIT_STRING)?
+        let key = asn1.bitBytes(d, &keyBits)?
+        var data: List[u8] = List.new()
+        var exponent: List[u8] = List.new()
+        var kind = KeyKind.Other
+        if id.text() == "1.2.840.113549.1.1.1" {
+            let s = asn1.expect(key, 0, key.len(), asn1.SEQUENCE)?
+            let n = asn1.expect(key, s.start, s.end, asn1.INTEGER)?
+            let e = asn1.expect(key, n.next, s.end, asn1.INTEGER)?
+            data.pushAll(asn1.unsigned(key, &n)?)
+            exponent.pushAll(asn1.unsigned(key, &e)?)
+            kind = KeyKind.Rsa
+        } else if id.text() == "1.2.840.10045.2.1" {
+            data.pushAll(key)
+            if asn1.peek(d, o.next, alg.end, asn1.OID) {
+                let c = asn1.read(d, o.next, alg.end)?
+                let curve = asn1.oid(d, &c)?
+                if curve.text() == "1.2.840.10045.3.1.7" {
+                    kind = KeyKind.EcP256
+                } else if curve.text() == "1.3.132.0.34" {
+                    kind = KeyKind.EcP384
+                } else if curve.text() == "1.3.132.0.35" {
+                    kind = KeyKind.EcP521
+                }
+            }
+        } else if id.text() == "1.3.101.112" {
+            data.pushAll(key)
+            kind = KeyKind.Ed25519
+        }
+        self.keyData = data
+        self.keyExponent = exponent
+        self.keyKind = kind
+    }
+
+    function readExtension(mut self, ext: Element): ! {
+        var value: List[u8] = List.new()
+        var id = string.new()
+        var critical = false
+        {
+            let d = self.raw.items()
+            let o = asn1.expect(d, ext.start, ext.end, asn1.OID)?
+            id = asn1.oid(d, &o)?
+            var at = o.next
+            if asn1.peek(d, at, ext.end, asn1.BOOLEAN) {
+                let b = asn1.read(d, at, ext.end)?
+                critical = asn1.boolean(d, &b)?
+                at = b.next
+            }
+            let octets = asn1.expect(d, at, ext.end, asn1.OCTET_STRING)?
+            value.pushAll(&d[octets.start..octets.end])
+        }
+        let v = value.items()
+        let t = id.text()
+        if t == "2.5.29.19" { // basic constraints
+            self.hasBasicConstraints = true
+            let s = asn1.expect(v, 0, v.len(), asn1.SEQUENCE)?
+            var i = s.start
+            if asn1.peek(v, i, s.end, asn1.BOOLEAN) {
+                let b = asn1.read(v, i, s.end)?
+                self.isCa = asn1.boolean(v, &b)?
+                i = b.next
+            }
+            if asn1.peek(v, i, s.end, asn1.INTEGER) {
+                let n = asn1.read(v, i, s.end)?
+                let p = asn1.small(v, &n)?
+                if p < 0 || p > 1000 { return error(bad("a path length of {p}")) }
+                self.pathLength = p as i32
+            }
+        } else if t == "2.5.29.15" { // key usage
+            let b = asn1.read(v, 0, v.len())?
+            self.keyUsage = asn1.bits(v, &b)?
+            self.hasKeyUsage = true
+        } else if t == "2.5.29.37" { // extended key usage
+            self.hasExtKeyUsage = true
+            let s = asn1.expect(v, 0, v.len(), asn1.SEQUENCE)?
+            var i = s.start
+            while i < s.end {
+                let u = asn1.expect(v, i, s.end, asn1.OID)?
+                let name = asn1.oid(v, &u)?
+                if name.text() == "1.3.6.1.5.5.7.3.1" {
+                    self.extKeyUsage = self.extKeyUsage | EKU_SERVER
+                } else if name.text() == "1.3.6.1.5.5.7.3.2" {
+                    self.extKeyUsage = self.extKeyUsage | EKU_CLIENT
+                } else if name.text() == "2.5.29.37.0" {
+                    self.extKeyUsage = self.extKeyUsage | EKU_ANY
+                }
+                i = u.next
+            }
+        } else if t == "2.5.29.17" { // subject alternative names
+            let s = asn1.expect(v, 0, v.len(), asn1.SEQUENCE)?
+            var i = s.start
+            while i < s.end {
+                let g = asn1.read(v, i, s.end)?
+                if g.tag == asn1.contextPrimitive(2) {
+                    var name = string.new()
+                    for k in g.start..g.end { name.pushByte(toLowerAscii(v[k])) }
+                    self.dnsNames.push(name)
+                } else if g.tag == asn1.contextPrimitive(7) {
+                    if g.len() != 4 && g.len() != 16 { return error(bad("an IP address of {g.len()} bytes")) }
+                    var ip: List[u8] = List.new()
+                    ip.pushAll(&v[g.start..g.end])
+                    self.ipAddresses.push(IpBytes { bytes: ip })
+                }
+                i = g.next
+            }
+        } else if t == "2.5.29.30" { // name constraints
+            let s = asn1.expect(v, 0, v.len(), asn1.SEQUENCE)?
+            var i = s.start
+            while i < s.end {
+                let part = asn1.read(v, i, s.end)?
+                let permitted = part.tag == asn1.context(0)
+                var k = part.start
+                while k < part.end {
+                    let subtree = asn1.expect(v, k, part.end, asn1.SEQUENCE)?
+                    let g = asn1.read(v, subtree.start, subtree.end)?
+                    if g.tag == asn1.contextPrimitive(2) {
+                        var name = string.new()
+                        for x in g.start..g.end { name.pushByte(toLowerAscii(v[x])) }
+                        if permitted { self.permittedDns.push(name) } else { self.excludedDns.push(name) }
+                    } else if g.tag == asn1.contextPrimitive(7) {
+                        if g.len() != 8 && g.len() != 32 { return error(bad("an IP range of {g.len()} bytes")) }
+                        var range: List[u8] = List.new()
+                        range.pushAll(&v[g.start..g.end])
+                        if permitted { self.permittedIp.push(IpBytes { bytes: range }) } else { self.excludedIp.push(IpBytes { bytes: range }) }
+                    } else {
+                        self.otherConstraints = true
+                    }
+                    k = subtree.next
+                }
+                i = part.next
+            }
+        } else if t == "2.5.29.14" || t == "2.5.29.35" || t == "2.5.29.32" || t == "2.5.29.31" ||
+                  t == "1.3.6.1.5.5.7.1.1" || t == "1.3.6.1.4.1.11129.2.4.2" || t == "2.5.29.36" || t == "2.5.29.54" {
+            // key ids, policies, CRL points, authority info, SCTs, policy constraints,
+            // inhibit any policy: not needed to check a chain
+        } else if critical {
+            self.unknownCritical = string.from(t)
+        }
+    }
+}
+
+// Certificates to look in: trusted roots, or the intermediates a server sent.
+public struct Pool {
+    certificates: List[Certificate]
+
+    public function new(): Pool { return Pool { certificates: List.new() } }
+
+    // Adds a certificate (one already there is not added again).
+    public function add(mut self, c: Certificate) {
+        if self.contains(&c) { return }
+        self.certificates.push(c)
+    }
+
+    // Adds the CERTIFICATE blocks of a PEM text; the number added. Blocks that cannot be
+    // read are skipped (bundles have the odd one).
+    public function addPem(mut self, input: &str): usize! {
+        var n: usize = 0
+        for b in (pem.decode(input)?) {
+            if b.label != "CERTIFICATE" { continue }
+            let c = Certificate.fromDer(b.data.items()) or err { continue }
+            self.add(c)
+            n += 1
+        }
+        return n
+    }
+
+    public function len(self): usize { return self.certificates.len() }
+    public function isEmpty(self): bool { return self.certificates.len() == 0 }
+    public function items(self): &[]Certificate { return self.certificates.items() }
+
+    public function contains(self, c: &Certificate): bool {
+        for have in self.certificates.iter() {
+            if bytes.equal(have.raw.items(), c.raw.items()) { return true }
+        }
+        return false
+    }
+}
+
+// What verify checks.
+public struct Options {
+    public host: string    // the DNS name or IP address the certificate must be for ("": no check)
+    public now: i64        // seconds since 1970
+    public purpose: Purpose
+
+    // For a TLS client checking a server.
+    public function server(host: &str, now: i64): Options {
+        return Options { host: string.from(host), now: now, purpose: Purpose.ServerAuth }
+    }
+}
+
+const MAX_DEPTH: usize = 8
+
+// Checks that `leaf` is for `options.host`, valid at `options.now`, for the purpose, and
+// signed through `intermediates` by one of `roots`. Fails with InvalidData and a message
+// that says what is wrong.
+public function verify(leaf: &Certificate, intermediates: &Pool, roots: &Pool, options: &Options): ! {
+    checkCertificate(leaf, options, "the certificate")?
+    if !eku(leaf, options.purpose) { return error(failed("the certificate is not for {purposeName(options.purpose)}")) }
+    if options.host.len() > 0 && !leaf.matchesHost(options.host.text()) {
+        var names = string.new()
+        for i, n in leaf.dnsNames.iter() {
+            if i > 0 { names.push(", ") }
+            names.push(n.text())
+            if i == 4 {
+                names.push(", ...")
+                break
+            }
+        }
+        if names.len() == 0 { names.push("no names") }
+        return error(failed("the certificate is for {names}, not {options.host}"))
+    }
+    if roots.contains(leaf) { return }
+    var path: List[usize] = List.new()
+    var problem = string.new()
+    if search(leaf, leaf, 0, intermediates, roots, options, &mut path, &mut problem) { return }
+    if problem.len() == 0 { problem.push("the certificate's issuer ({leaf.issuer}) is not trusted") }
+    return error(failed(problem.text()))
+}
+
+// Looks for an issuer of `c` (`depth` CAs above the leaf) that leads to a root.
+function search(c: &Certificate, leaf: &Certificate, depth: usize, intermediates: &Pool, roots: &Pool, options: &Options,
+                path: &mut List[usize], problem: &mut string): bool {
+    if depth >= MAX_DEPTH {
+        if problem.len() == 0 { problem.push("the chain of certificates is too long") }
+        return false
+    }
+    for r in roots {
+        if !bytes.equal(r.subjectDer.items(), c.issuerDer.items()) { continue }
+        if !c.isSignedBy(r) {
+            if problem.len() == 0 && c.signatureKind != SignatureKind.Weak && c.signatureKind != SignatureKind.Other &&
+               c.signatureKind != SignatureKind.Ed25519 {
+                problem.push("the certificate's issuer ({c.issuer}) is not trusted (a trusted certificate has its name, but another key)")
+            }
+            noteSignature(c, problem)
+            continue
+        }
+        if checkIssuer(r, leaf, depth, options, true, problem) { return true }
+    }
+    for i, m in intermediates {
+        if !bytes.equal(m.subjectDer.items(), c.issuerDer.items()) { continue }
+        var used = false
+        for k in path {
+            if k == i { used = true }
+        }
+        if used { continue }
+        if !c.isSignedBy(m) {
+            noteSignature(c, problem)
+            continue
+        }
+        if !checkIssuer(m, leaf, depth, options, false, problem) { continue }
+        path.push(i)
+        if search(m, leaf, depth + 1, intermediates, roots, options, path, problem) { return true }
+        let _ = path.pop()
+    }
+    return false
+}
+
+function noteSignature(c: &Certificate, problem: &mut string) {
+    if problem.len() > 0 { return }
+    if c.signatureKind == SignatureKind.Weak {
+        problem.push("a certificate ({c.subject}) is signed with a weak hash (SHA-1 or MD5)")
+    } else if c.signatureKind == SignatureKind.Ed25519 || c.signatureKind == SignatureKind.Other {
+        problem.push("a certificate ({c.subject}) is signed in a way Bnlang does not check yet")
+    } else {
+        problem.push("the signature on a certificate ({c.subject}) is not valid")
+    }
+}
+
+// Whether `c` may sign the certificates below it (`below` of them are CAs).
+function checkIssuer(c: &Certificate, leaf: &Certificate, below: usize, options: &Options, isRoot: bool, problem: &mut string): bool {
+    let what = if isRoot { "the root" } else { "an intermediate" }
+    let label = "{what} certificate ({c.subject})"
+    checkCertificate(c, options, label.text()) or err {
+        if problem.len() == 0 { problem.push(err.message.text()) }
+        return false
+    }
+    var reason = string.new()
+    if isRoot {
+        if c.hasBasicConstraints && !c.isCa { reason.push("is not a CA") }
+    } else if !c.hasBasicConstraints || !c.isCa {
+        reason.push("is not a CA")
+    }
+    if reason.len() == 0 && c.pathLength >= 0 && below as i32 > c.pathLength { reason.push("allows fewer CAs below it") }
+    if reason.len() == 0 && c.hasKeyUsage && (c.keyUsage & KEY_CERT_SIGN) == 0 { reason.push("may not sign certificates") }
+    if reason.len() == 0 && !eku(c, options.purpose) { reason.push("is not for {purposeName(options.purpose)}") }
+    if reason.len() == 0 && !withinConstraints(c, leaf) { reason.push("does not allow the names of the certificate") }
+    if reason.len() > 0 {
+        if problem.len() == 0 { problem.push("{label} {reason}") }
+        return false
+    }
+    return true
+}
+
+function checkCertificate(c: &Certificate, options: &Options, what: &str): ! {
+    if options.now < c.notBefore { return error(failed("{what} is not valid until {dateText(c.notBefore)}")) }
+    if options.now > c.notAfter { return error(failed("{what} expired on {dateText(c.notAfter)}")) }
+    if c.unknownCritical.len() > 0 { return error(failed("{what} has a critical extension Bnlang does not know ({c.unknownCritical})")) }
+}
+
+function eku(c: &Certificate, purpose: Purpose): bool {
+    if !c.hasExtKeyUsage || purpose == Purpose.Any || (c.extKeyUsage & EKU_ANY) != 0 { return true }
+    if purpose == Purpose.ServerAuth { return (c.extKeyUsage & EKU_SERVER) != 0 }
+    return (c.extKeyUsage & EKU_CLIENT) != 0
+}
+
+function purposeName(p: Purpose): &str {
+    if p == Purpose.ServerAuth { return "servers" }
+    if p == Purpose.ClientAuth { return "clients" }
+    return "any use"
+}
+
+// Whether the leaf's names are inside `ca`'s name constraints.
+function withinConstraints(ca: &Certificate, leaf: &Certificate): bool {
+    let none = ca.permittedDns.len() == 0 && ca.excludedDns.len() == 0 && ca.permittedIp.len() == 0 && ca.excludedIp.len() == 0
+    if none && !ca.otherConstraints { return true }
+    if ca.otherConstraints { return false } // constraints on names Bnlang does not check: refuse
+    for n in leaf.dnsNames.iter() {
+        let name = n.text()
+        for x in ca.excludedDns.iter() {
+            if inDomain(name, x.text()) { return false }
+        }
+        if ca.permittedDns.len() > 0 {
+            var ok = false
+            for p in ca.permittedDns.iter() {
+                if inDomain(name, p.text()) { ok = true }
+            }
+            if !ok { return false }
+        }
+    }
+    for a in leaf.ipAddresses.iter() {
+        for x in ca.excludedIp.iter() {
+            if inRange(a.bytes.items(), x.bytes.items()) { return false }
+        }
+        if ca.permittedIp.len() > 0 {
+            var ok = false
+            for p in ca.permittedIp.iter() {
+                if inRange(a.bytes.items(), p.bytes.items()) { ok = true }
+            }
+            if !ok { return false }
+        }
+    }
+    return true
+}
+
+// A DNS name constraint: "example.com" covers it and its subdomains, ".example.com" only
+// the subdomains. (A wildcard name "*.x.com" is checked as its subdomains.)
+function inDomain(name: &str, constraint: &str): bool {
+    var n = name
+    if text.startsWith(n, "*.") { n = &n[1..] }
+    if constraint.len() == 0 { return true }
+    if text.startsWith(constraint, ".") { return text.endsWith(n, constraint) && n.len() > constraint.len() }
+    if n == constraint { return true }
+    return n.len() > constraint.len() && text.endsWith(n, constraint) && n.bytes()[n.len() - constraint.len() - 1] == '.' as u8
+}
+
+function inRange(ip: &[]u8, range: &[]u8): bool {
+    if range.len() != 2 * ip.len() { return false }
+    for i in 0..ip.len() {
+        let mask = range[ip.len() + i]
+        if (ip[i] & mask) != (range[i] & mask) { return false }
+    }
+    return true
+}
+
+function checkSignature(keyKind: KeyKind, key: &[]u8, exponent: &[]u8, kind: SignatureKind, alg: Algorithm, salt: usize,
+                        message: &[]u8, signature: &[]u8): bool {
+    if kind == SignatureKind.RsaPkcs1 || kind == SignatureKind.RsaPss {
+        if keyKind != KeyKind.Rsa { return false }
+        let k = rsa.PublicKey.new(key, exponent) or err { return false }
+        let digest = hash.digest(alg, message)
+        if kind == SignatureKind.RsaPkcs1 { return k.verifyPkcs1(alg, digest.items(), signature) }
+        return k.verifyPssSalt(alg, digest.items(), signature, salt)
+    }
+    if kind == SignatureKind.Ecdsa {
+        let digest = hash.digest(alg, message)
+        if keyKind == KeyKind.EcP256 { return ecdsa.verifyDer(Curve.P256, key, digest.items(), signature) }
+        if keyKind == KeyKind.EcP384 { return ecdsa.verifyDer(Curve.P384, key, digest.items(), signature) }
+        if keyKind == KeyKind.EcP521 { return ecdsa.verifyDer(Curve.P521, key, digest.items(), signature) }
+    }
+    return false
+}
+
+function readName(d: &[]u8, seq: &Element): Name! {
+    var name = Name { attributes: List.new() }
+    var i = seq.start
+    while i < seq.end {
+        let set = asn1.expect(d, i, seq.end, asn1.SET)?
+        var k = set.start
+        while k < set.end {
+            let pair = asn1.expect(d, k, set.end, asn1.SEQUENCE)?
+            let o = asn1.expect(d, pair.start, pair.end, asn1.OID)?
+            let id = asn1.oid(d, &o)?
+            let v = asn1.read(d, o.next, pair.end)?
+            let value = asn1.text(d, &v) or err { string.from("?") }
+            name.attributes.push(Attribute { kind: shortName(id.text()), value: value })
+            k = pair.next
+        }
+        i = set.next
+    }
+    return name
+}
+
+function shortName(oid: &str): string {
+    if oid == "2.5.4.3" { return string.from("CN") }
+    if oid == "2.5.4.10" { return string.from("O") }
+    if oid == "2.5.4.11" { return string.from("OU") }
+    if oid == "2.5.4.6" { return string.from("C") }
+    if oid == "2.5.4.7" { return string.from("L") }
+    if oid == "2.5.4.8" { return string.from("ST") }
+    if oid == "2.5.4.5" { return string.from("SERIALNUMBER") }
+    if oid == "0.9.2342.19200300.100.1.25" { return string.from("DC") }
+    if oid == "1.2.840.113549.1.9.1" { return string.from("emailAddress") }
+    return string.from(oid)
+}
+
+// A certificate name pattern against a host (both lower case): exact, or "*.rest" for one
+// more label on the left.
+function matchesPattern(pattern: &str, host: &str): bool {
+    var p = pattern
+    if text.endsWith(p, ".") { p = &p[0..p.len() - 1] }
+    if p == host { return true }
+    if !text.startsWith(p, "*.") { return false }
+    let rest = &p[1..] // ".example.com"
+    if rest.len() < 4 || !text.contains(&rest[1..], ".") { return false } // not "*.com"
+    if let dot = text.find(host, ".") {
+        return dot > 0 && &host[dot..] == rest
+    }
+    return false
+}
+
+function normalizeHost(host: &str): string {
+    var h = host
+    if text.endsWith(h, ".") { h = &h[0..h.len() - 1] }
+    var out = string.new()
+    for b in h.bytes() { out.pushByte(toLowerAscii(b)) }
+    return out
+}
+
+function toLowerAscii(b: u8): u8 {
+    if b >= 'A' as u8 && b <= 'Z' as u8 { return b + 32 }
+    return b
+}
+
+// An IPv4 ("1.2.3.4") or IPv6 ("::1", "[::1]") address into `out`.
+function parseIp(host: &str, out: &mut List[u8]): bool {
+    var h = host
+    if text.startsWith(h, "[") && text.endsWith(h, "]") { h = &h[1..h.len() - 1] }
+    if text.contains(h, ":") { return parseV6(h, out) }
+    let parts = text.split(h, ".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 { return false }
+        var v: u32 = 0
+        for c in p.bytes() {
+            if c < '0' as u8 || c > '9' as u8 { return false }
+            v = v * 10 + (c - '0' as u8) as u32
+        }
+        if v > 255 { return false }
+        out.push(v as u8)
+    }
+    return true
+}
+
+function parseV6(h: &str, out: &mut List[u8]): bool {
+    var head: List[u16] = List.new()
+    var tail: List[u16] = List.new()
+    var gap = false
+    if let at = text.find(h, "::") {
+        gap = true
+        if !groups(&h[0..at], &mut head) || !groups(&h[at + 2..], &mut tail) { return false }
+    } else if !groups(h, &mut head) {
+        return false
+    }
+    let total = head.len() + tail.len()
+    if (gap && total > 7) || (!gap && total != 8) { return false }
+    for g in head {
+        out.push((g >> 8) as u8)
+        out.push(g as u8)
+    }
+    for i in 0..8 - total {
+        out.push(0)
+        out.push(0)
+    }
+    for g in tail {
+        out.push((g >> 8) as u8)
+        out.push(g as u8)
+    }
+    return true
+}
+
+function groups(part: &str, out: &mut List[u16]): bool {
+    if part.len() == 0 { return true }
+    for g in text.split(part, ":") {
+        if g.len() == 0 || g.len() > 4 { return false }
+        var v: u16 = 0
+        for c in g.bytes() {
+            var d: u8 = 0
+            if c >= '0' as u8 && c <= '9' as u8 {
+                d = c - '0' as u8
+            } else if c >= 'a' as u8 && c <= 'f' as u8 {
+                d = c - 'a' as u8 + 10
+            } else if c >= 'A' as u8 && c <= 'F' as u8 {
+                d = c - 'A' as u8 + 10
+            } else {
+                return false
+            }
+            v = v * 16 + d as u16
+        }
+        out.push(v)
+    }
+    return true
+}
+
+// "2026-12-18" for messages.
+function dateText(t: i64): string {
+    let days = (if t >= 0 { t } else { t - 86399 }) / 86400
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let mm = if m < 10 { "0" } else { "" }
+    let dd = if d < 10 { "0" } else { "" }
+    return "{y}-{mm}{m}-{dd}{d}"
+}
+
+function bad(what: &str): Error { return Error.of(ErrorKind.InvalidData, "certificate: {what}") }
+
+function failed(what: &str): Error { return Error.of(ErrorKind.InvalidData, what) }

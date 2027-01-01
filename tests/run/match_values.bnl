@@ -1,0 +1,86 @@
+// exit: 0
+// `match` on integers, `char` and `bool`: literals, ranges, `|`, constants and guards;
+// nested enum patterns; `match` as a value.
+
+const LIMIT = 100
+
+enum Token {
+    Number(i64)
+    Op(char)
+    End
+}
+
+enum Expr {
+    Value(Token)
+    Pair(Token, Token)
+}
+
+function classify(n: i32): &str {
+    return match n {
+        0 => "zero"
+        1 | 2 | 3 => "small"
+        -9..=-1 => "negative digit"
+        LIMIT => "the limit"
+        x if x < 0 => "negative"
+        4..LIMIT => "medium"
+        _ => "large"
+    }
+}
+
+function kind(c: char): &str {
+    return match c {
+        'a'..='z' | 'A'..='Z' => "letter"
+        '0'..='9' => "digit"
+        ' ' | '\t' | '\n' => "space"
+        _ => "other"
+    }
+}
+
+function byteName(b: u8): i32 {
+    // Every u8 value is covered, so no `_` is needed.
+    return match b {
+        0..=127 => 1
+        128..=255 => 2
+    }
+}
+
+function describe(e: &Expr): i64 {
+    return match e {
+        .Value(.Number(n)) => n
+        .Value(.Op(_)) => -1
+        .Value(.End) => 0
+        .Pair(.Number(a), .Number(b)) => a + b
+        .Pair(.Op(c), _) | .Pair(_, .Op(c)) => c as i64
+        .Pair(_, _) => -2
+    }
+}
+
+function main(): i32 {
+    let tests = [0, 2, -5, 100, -50, 42, 1000]
+    for i in 0..tests.len() {
+        println(classify(tests[i]))
+    }
+    println(kind('q'))
+    println(kind('7'))
+    println(kind('\t'))
+    println(kind('#'))
+    printInt((byteName(5) * 10 + byteName(200)) as i64)
+    println("")
+
+    let flag = true
+    let text = match flag {
+        true => "yes"
+        false => "no"
+    }
+    println(text)
+
+    printInt(describe(&Expr.Value(.Number(7))))
+    println("")
+    printInt(describe(&Expr.Pair(.Number(40), .Number(2))))
+    println("")
+    printInt(describe(&Expr.Pair(.End, .Op('+'))))
+    println("")
+    printInt(describe(&Expr.Pair(.End, .End)))
+    println("")
+    return 0
+}

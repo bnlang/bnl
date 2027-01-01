@@ -1,0 +1,59 @@
+1:1     KwLet           let
+1:5     Ident           a
+1:7     Eq              =
+1:9     IntLit          4২  = 42
+1:11    Newline         \n
+2:1     KwLet           let
+2:5     Ident           b
+2:7     Eq              =
+2:9     IntLit          42abc
+2:14    Newline         \n
+3:1     KwLet           let
+3:5     Ident           c
+3:7     Eq              =
+3:9     IntLit          0x
+3:11    Newline         \n
+4:1     KwLet           let
+4:5     Ident           d
+4:7     Eq              =
+5:1     KwLet           let
+5:5     Ident           e
+5:7     Eq              =
+5:9     CharLit         'কি'
+5:13    Newline         \n
+6:1     KwLet           let
+6:5     Ident           f
+6:7     Eq              =
+6:9     CharLit         ''
+6:11    Newline         \n
+7:1     KwLet           let
+7:5     Ident           g
+7:7     Eq              =
+7:9     StringLit       "bad \q escape"
+7:24    Newline         \n
+8:1     KwLet           let
+8:5     Ident           h
+8:7     Eq              =
+8:9     StringLit       "empty {} braces"  (interpolated)
+8:26    Newline         \n
+9:1     KwLet           let
+9:5     Ident           i
+9:7     Eq              =
+9:9     StringLit       "stray } brace"
+9:24    Newline         \n
+10:1    KwLet           let
+10:5    Ident           j
+10:7    Eq              =
+10:9    IntLit          0b102  = 0b10
+10:14   Newline         \n
+11:1    KwLet           let
+11:5    Ident           k
+11:7    Eq              =
+11:9    FloatLit        1.5u8
+11:14   Newline         \n
+12:1    KwLet           let
+12:5    Ident           l
+12:7    Eq              =
+12:9    StringLit       "unterminated\n
+13:1    Newline         \n
+13:1    Eof             

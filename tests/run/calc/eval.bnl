@@ -1,0 +1,187 @@
+// Parses and evaluates one line, by recursive descent:
+//   line   = name "=" expr | expr
+//   expr   = term (("+" | "-") term)*
+//   term   = power (("*" | "/" | "%") power)*
+//   power  = unary ("^" power)?          (right to left: 2^3^2 = 2^9)
+//   unary  = "-" unary | atom
+//   atom   = number | name | "(" expr ")"
+
+import "./lexer.bnl" { Lexer, Token, Kind, CalcError }
+
+const MAX_NAMES = 8
+
+// Variables kept between lines: names (slices of the lines) and values.
+public struct Memory {
+    names: [MAX_NAMES]&[]u8
+    values: [MAX_NAMES]i64
+    count: usize
+
+    public function new(): Memory {
+        let none: &[]u8 = "".bytes()
+        return Memory { names: [none; MAX_NAMES], values: [0; MAX_NAMES], count: 0 }
+    }
+
+    function find(self, name: &[]u8): usize? {
+        for i in 0..self.count {
+            if sameBytes(self.names[i], name) { return i }
+        }
+        return null
+    }
+
+    function get(self, name: &[]u8): i64? {
+        if let i = self.find(name) { return self.values[i] }
+        return null
+    }
+
+    function set(mut self, name: &[]u8, value: i64): !CalcError {
+        if let i = self.find(name) {
+            self.values[i] = value
+            return
+        }
+        if self.count == MAX_NAMES { return error(.TooManyNames) }
+        self.names[self.count] = name
+        self.values[self.count] = value
+        self.count += 1
+    }
+}
+
+function sameBytes(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// The result of a line: a value, and the name it was stored in (if any).
+public struct Outcome {
+    public value: i64
+    public stored: bool
+}
+
+public function run(line: &str, memory: &mut Memory): Outcome!CalcError {
+    var p = Parser { lexer: Lexer.new(line), text: line.bytes(), memory, tok: Token { kind: .End, value: 0, start: 0, end: 0 } }
+    p.advance()?
+    // `name = expr`: look one token further.
+    if p.tok.kind == .Name {
+        let saved = p.lexer
+        let name = p.tok
+        p.advance()?
+        if p.tok.kind == .Equals {
+            p.advance()?
+            let value = p.expr()?
+            p.expectEnd()?
+            p.memory.set(&p.text[name.start..name.end], value)?
+            return Outcome { value, stored: true }
+        }
+        p.lexer = saved // not an assignment: start again after the name
+        p.tok = name
+    }
+    let value = p.expr()?
+    p.expectEnd()?
+    return Outcome { value, stored: false }
+}
+
+struct Parser {
+    lexer: Lexer
+    text: &[]u8
+    memory: &mut Memory
+    tok: Token
+
+    function advance(mut self): !CalcError {
+        self.tok = self.lexer.next()?
+    }
+
+    function expectEnd(self): !CalcError {
+        if self.tok.kind != .End { return error(.Expected("an operator or the end of the line", self.tok.start)) }
+    }
+
+    function expr(mut self): i64!CalcError {
+        var value = self.term()?
+        for {
+            let kind = self.tok.kind
+            if kind != .Plus && kind != .Minus { return value }
+            self.advance()?
+            let right = self.term()?
+            value = checked(if kind == .Plus { value + right } else { value - right })?
+        }
+    }
+
+    function term(mut self): i64!CalcError {
+        var value = self.power()?
+        for {
+            let kind = self.tok.kind
+            if kind != .Star && kind != .Slash && kind != .Percent { return value }
+            self.advance()?
+            let right = self.power()?
+            value = match kind {
+                .Star => multiply(value, right)?
+                .Slash => divide(value, right, false)?
+                _ => divide(value, right, true)?
+            }
+        }
+    }
+
+    function power(mut self): i64!CalcError {
+        let base = self.unary()?
+        if self.tok.kind != .Caret { return base }
+        self.advance()?
+        let exp = self.power()?
+        if exp < 0 { return error(.Expected("a power that is not negative", self.tok.start)) }
+        var result: i64 = 1
+        for _ in 0..exp { result = multiply(result, base)? }
+        return result
+    }
+
+    function unary(mut self): i64!CalcError {
+        if self.tok.kind == .Minus {
+            self.advance()?
+            return 0 - (self.unary()?)
+        }
+        return self.atom()
+    }
+
+    function atom(mut self): i64!CalcError {
+        let t = self.tok
+        match t.kind {
+            .Number => {
+                self.advance()?
+                return t.value
+            }
+            .Name => {
+                self.advance()?
+                return self.memory.get(&self.text[t.start..t.end]) or { return error(.Unknown(t.start, t.end)) }
+            }
+            .LParen => {
+                self.advance()?
+                let value = self.expr()?
+                if self.tok.kind != .RParen { return error(.Expected("`)`", self.tok.start)) }
+                self.advance()?
+                return value
+            }
+            _ => return error(.Expected("a number, a name or `(`", t.start))
+        }
+    }
+}
+
+// Values stay within ±10^15, so the arithmetic itself never overflows.
+const LIMIT: i64 = 1000000000000000
+
+function checked(v: i64): i64!CalcError {
+    if v > LIMIT || v < 0 - LIMIT { return error(.TooBig) }
+    return v
+}
+
+function multiply(a: i64, b: i64): i64!CalcError {
+    if a != 0 && (abs(b) > LIMIT / abs(a)) { return error(.TooBig) }
+    return checked(a * b)
+}
+
+function divide(a: i64, b: i64, remainder: bool): i64!CalcError {
+    if b == 0 { return error(.DivideByZero) }
+    return if remainder { a % b } else { a / b }
+}
+
+function abs(v: i64): i64 {
+    return if v < 0 { 0 - v } else { v }
+}

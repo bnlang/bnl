@@ -1,0 +1,14 @@
+// exit: 101
+// release-exit: 101
+// Text is UTF-8: a range of text must start and end between characters (else a panic).
+// Searching byte by byte (text.find, text.isAt) works anywhere.
+import core.text
+
+function main() {
+    let s = "বাংলা ok"
+    println("{&s[0..3]}|{&s[3..15]}|{&s[16..]}")
+    println("{text.find(s, "ok")} {text.isAt(s, 1, "x")} {text.contains(s, "লা")}")
+    println("{text.replace(s, "বা", "BA")}")
+    let cut = 2
+    println("{&s[0..cut]}")
+}

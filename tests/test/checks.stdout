@@ -1,0 +1,18 @@
+running 8 tests
+test checks.addsNumbers ... ok
+test checks.failsAssert ... FAILED
+    printed before failing
+    panic: assert failed: tests/test/checks.bnl:25: total == 5
+test checks.returnsError ... FAILED
+    error: divide by zero
+      failed at tests/test/checks.bnl:7
+      passed up at tests/test/checks.bnl:30
+test checks.dividesWell ... ok
+test checks.outOfBounds ... FAILED
+    panic: index out of bounds at tests/test/checks.bnl:45:15
+test checks.panics ... FAILED
+    panic: stopped on purpose at tests/test/checks.bnl:50:5
+test checks.বাংলায় ... ok
+test checks_more.halves ... ok
+
+4 passed, 4 failed

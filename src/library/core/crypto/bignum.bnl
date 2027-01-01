@@ -1,0 +1,366 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Big natural numbers and arithmetic modulo an odd number (Montgomery form), for RSA and
+// ECDSA.
+//
+// Modulus.add, sub, mul and powSecret take the same time whatever the numbers are (no
+// branches or memory accesses that depend on them), so they may work on secrets. Natural's
+// functions and Modulus.pow (whose exponent is public) are not constant time.
+
+import alloc.list { List }
+
+// A natural number: 32-bit limbs, the lowest first, no zero limbs at the top.
+public struct Natural {
+    limbs: List[u32]
+
+    public function zero(): Natural { return Natural { limbs: List.new() } }
+
+    public function of(value: u64): Natural {
+        var n = Natural.zero()
+        n.limbs.push(value as u32)
+        n.limbs.push((value >> 32) as u32)
+        n.trim()
+        return n
+    }
+
+    // From big-endian bytes (leading zeros are fine).
+    public function fromBytes(data: &[]u8): Natural {
+        var n = Natural.zero()
+        var i = data.len()
+        while i > 0 {
+            var limb: u32 = 0
+            var shift: u32 = 0
+            while shift < 32 && i > 0 {
+                i -= 1
+                limb = limb | ((data[i] as u32) << shift)
+                shift += 8
+            }
+            n.limbs.push(limb)
+        }
+        n.trim()
+        return n
+    }
+
+    // Big-endian in exactly `size` bytes into `out`; false if it does not fit.
+    public function toBytes(self, size: usize, out: &mut List[u8]): bool {
+        if (self.bitLength() + 7) / 8 > size { return false }
+        var i = size
+        while i > 0 {
+            i -= 1
+            let limb = i / 4
+            let value = if limb < self.limbs.len() { self.limbs.items()[limb] } else { 0 }
+            out.push((value >> (8 * (i % 4)) as u32) as u8)
+        }
+        return true
+    }
+
+    public function copy(self): Natural {
+        var n = Natural.zero()
+        n.limbs.pushAll(self.limbs.items())
+        return n
+    }
+
+    public function isZero(self): bool { return self.limbs.len() == 0 }
+
+    public function isOdd(self): bool { return self.limbs.len() > 0 && (self.limbs.items()[0] & 1) == 1 }
+
+    public function bitLength(self): usize {
+        let n = self.limbs.len()
+        if n == 0 { return 0 }
+        var top = self.limbs.items()[n - 1]
+        var bits = 32 * (n - 1)
+        while top != 0 {
+            bits += 1
+            top = top >> 1
+        }
+        return bits
+    }
+
+    // Bit `i` (0 the lowest).
+    public function bit(self, i: usize): bool {
+        let limb = i / 32
+        if limb >= self.limbs.len() { return false }
+        return ((self.limbs.items()[limb] >> (i % 32) as u32) & 1) == 1
+    }
+
+    // Bit `i` as 0 or 1, without a branch on the number (for secret scalars).
+    public function bitValue(self, i: usize): u32 {
+        let limb = i / 32
+        if limb >= self.limbs.len() { return 0 } // (the length is not secret)
+        return (self.limbs.items()[limb] >> (i % 32) as u32) & 1
+    }
+
+    // -1, 0 or 1 as self is less than, equal to or more than `other`.
+    public function compare(self, other: &Natural): i32 {
+        let a = self.limbs.items()
+        let b = other.limbs.items()
+        if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+        var i = a.len()
+        while i > 0 {
+            i -= 1
+            if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+        }
+        return 0
+    }
+
+    // self - other (other must not be bigger).
+    public function minus(self, other: &Natural): Natural {
+        var n = Natural.zero()
+        var borrow: u64 = 0
+        let b = other.limbs.items()
+        for i in 0..self.limbs.len() {
+            let x = self.limbs.items()[i] as u64
+            let y = (if i < b.len() { b[i] } else { 0 }) as u64 + borrow
+            if x >= y {
+                n.limbs.push((x - y) as u32)
+                borrow = 0
+            } else {
+                n.limbs.push((x + (1 << 32) - y) as u32)
+                borrow = 1
+            }
+        }
+        n.trim()
+        return n
+    }
+
+    // self shifted right by `bits`.
+    public function shiftRight(self, bits: usize): Natural {
+        var n = Natural.zero()
+        let words = bits / 32
+        let rest = (bits % 32) as u32
+        let a = self.limbs.items()
+        var i = words
+        while i < a.len() {
+            var v = a[i] >> rest
+            if rest > 0 && i + 1 < a.len() { v = v | (a[i + 1] << (32 - rest)) }
+            n.limbs.push(v)
+            i += 1
+        }
+        n.trim()
+        return n
+    }
+
+    function trim(mut self) {
+        while self.limbs.len() > 0 && self.limbs.items()[self.limbs.len() - 1] == 0 { let _ = self.limbs.pop() }
+    }
+}
+
+// Arithmetic modulo an odd number m. Numbers in it ("residues") are lists of exactly
+// `size()` limbs, below m, in Montgomery form (x R mod m, R = 2^(32 size)).
+public struct Modulus {
+    m: List[u32]
+    inverse: u32   // -1/m mod 2^32
+    rr: List[u32]  // R^2 mod m
+    number: Natural
+
+    public function new(modulus: &Natural): Modulus! {
+        if !modulus.isOdd() || modulus.bitLength() < 2 {
+            return error(Error.of(ErrorKind.InvalidInput, "the modulus must be odd and more than 1"))
+        }
+        var m: List[u32] = List.new()
+        m.pushAll(modulus.limbs.items())
+        let m0 = m.items()[0]
+        var x = m0 // Newton: x = 1/m0 mod 2^32, doubling the correct bits each time
+        for i in 0..5 { x = x.wrappingMul(2u32.wrappingSub(m0.wrappingMul(x))) }
+        var made = Modulus { m: m, inverse: 0u32.wrappingSub(x), rr: List.new(), number: modulus.copy() }
+        // R^2 mod m: double 1 (2 * 32 * size) times, reducing each time
+        var r: List[u32] = List.new()
+        r.push(1)
+        for i in 1..made.size() { r.push(0) }
+        for i in 0..64 * made.size() { r = made.add(&r, &r) }
+        made.rr = r
+        return made
+    }
+
+    public function size(self): usize { return self.m.len() }
+
+    public function value(self): &Natural { return &self.number }
+
+    // `n` (below m) into Montgomery form.
+    public function enter(self, n: &Natural): List[u32] {
+        var a: List[u32] = List.new()
+        for i in 0..self.size() { a.push(if i < n.limbs.len() { n.limbs.items()[i] } else { 0 }) }
+        return self.mul(&a, &self.rr)
+    }
+
+    // Back out of Montgomery form.
+    public function leave(self, a: &List[u32]): Natural {
+        var one: List[u32] = List.new()
+        one.push(1)
+        for i in 1..self.size() { one.push(0) }
+        let plain = self.mul(a, &one)
+        var n = Natural.zero()
+        n.limbs.pushAll(plain.items())
+        n.trim()
+        return n
+    }
+
+    // `x` (up to twice m's size; e.g. a number mod p q, for mod p) into Montgomery form:
+    // with x = hi R + lo, enter(lo) + enter(hi) R.
+    public function enterWide(self, x: &Natural): List[u32] {
+        let k = self.size()
+        if x.limbs.len() <= k { return self.enter(x) }
+        if x.limbs.len() > 2 * k { panic("enterWide: the number is too large") }
+        var lo = Natural.zero()
+        lo.limbs.pushAll(&x.limbs.items()[0..k])
+        lo.trim()
+        var hi = Natural.zero()
+        hi.limbs.pushAll(&x.limbs.items()[k..])
+        hi.trim()
+        return self.add(&self.enter(&lo), &self.mul(&self.enter(&hi), &self.rr))
+    }
+
+    // 1 in Montgomery form.
+    public function one(self): List[u32] { return self.enter(&Natural.of(1)) }
+
+    public function isZero(self, a: &List[u32]): bool {
+        for v in a { if v != 0 { return false } }
+        return true
+    }
+
+    public function equal(self, a: &List[u32], b: &List[u32]): bool {
+        for i in 0..self.size() { if a.items()[i] != b.items()[i] { return false } }
+        return true
+    }
+
+    public function add(self, a: &List[u32], b: &List[u32]): List[u32] {
+        var out: List[u32] = List.withCapacity(self.size())
+        var carry: u64 = 0
+        for i in 0..self.size() {
+            let s = a.items()[i] as u64 + b.items()[i] as u64 + carry
+            out.push(s as u32)
+            carry = s >> 32
+        }
+        self.reduce(&mut out, carry as u32)
+        return out
+    }
+
+    public function sub(self, a: &List[u32], b: &List[u32]): List[u32] {
+        var out: List[u32] = List.withCapacity(self.size())
+        var borrow: u64 = 0
+        for i in 0..self.size() {
+            let d = (a.items()[i] as u64).wrappingSub(b.items()[i] as u64).wrappingSub(borrow)
+            out.push(d as u32)
+            borrow = d >> 63
+        }
+        // went below zero: add m back (masked, no branch)
+        let mask = 0u32.wrappingSub(borrow as u32)
+        var carry: u64 = 0
+        for i in 0..self.size() {
+            let s = out.items()[i] as u64 + (self.m.items()[i] & mask) as u64 + carry
+            out.set(i, s as u32)
+            carry = s >> 32
+        }
+        return out
+    }
+
+    // a b / R mod m (CIOS Montgomery multiplication).
+    public function mul(self, a: &List[u32], b: &List[u32]): List[u32] {
+        let n = self.size()
+        let x = a.items()
+        let y = b.items()
+        let m = self.m.items()
+        var t: List[u32] = List.withCapacity(n + 2)
+        for i in 0..n + 2 { t.push(0) }
+        let tt = t.itemsMut()
+        for i in 0..n {
+            var c: u64 = 0
+            let yi = y[i] as u64
+            for j in 0..n {
+                let s = tt[j] as u64 + x[j] as u64 * yi + c
+                tt[j] = s as u32
+                c = s >> 32
+            }
+            let s = tt[n] as u64 + c
+            tt[n] = s as u32
+            tt[n + 1] = (s >> 32) as u32
+            let q = tt[0].wrappingMul(self.inverse) as u64
+            var k = (tt[0] as u64 + q * m[0] as u64) >> 32
+            for j in 1..n {
+                let s2 = tt[j] as u64 + q * m[j] as u64 + k
+                tt[j - 1] = s2 as u32
+                k = s2 >> 32
+            }
+            let s3 = tt[n] as u64 + k
+            tt[n - 1] = s3 as u32
+            tt[n] = tt[n + 1] + (s3 >> 32) as u32
+        }
+        let overflow = tt[n]
+        t.truncate(n)
+        self.reduce(&mut t, overflow)
+        return t
+    }
+
+    // a^e (a in Montgomery form; so is the result).
+    public function pow(self, a: &List[u32], e: &Natural): List[u32] {
+        var result = self.one()
+        var i = e.bitLength()
+        while i > 0 {
+            i -= 1
+            result = self.mul(&result, &result)
+            if e.bit(i) { result = self.mul(&result, a) }
+        }
+        return result
+    }
+
+    // a^e for a secret exponent e (at most `bits` bits): a fixed 4-bit window, the table entry
+    // picked by masks, so the time does not depend on e.
+    public function powSecret(self, a: &List[u32], e: &Natural, bits: usize): List[u32] {
+        var table: List[List[u32]] = List.new()
+        table.push(self.one())
+        for i in 1..16 { table.push(self.mul(&table.items()[i - 1], a)) }
+        var result = self.one()
+        let windows = (bits + 3) / 4
+        var w = windows
+        while w > 0 {
+            w -= 1
+            for k in 0..4 { result = self.mul(&result, &result) }
+            // the 4 bits of e at 4w, without a branch on them
+            let bit = 4 * w
+            let limb = bit / 32
+            var value: u32 = 0
+            if limb < e.limbs.len() { value = (e.limbs.items()[limb] >> (bit % 32) as u32) & 15 }
+            var pick: List[u32] = List.new()
+            for i in 0..self.size() { pick.push(0) }
+            for t in 0..16 {
+                let same = 0u32.wrappingSub(((t as u32 ^ value).wrappingSub(1)) >> 31) // all ones when t == value
+                let entry = table.items()[t].items()
+                for i in 0..self.size() { pick.set(i, pick.items()[i] | (entry[i] & same)) }
+            }
+            result = self.mul(&result, &pick)
+        }
+        return result
+    }
+
+    // Swaps a and b when `swap` is 1 (0: leaves them), without a branch.
+    public function swap(self, a: &mut List[u32], b: &mut List[u32], swap: u32) {
+        let mask = 0u32.wrappingSub(swap)
+        for i in 0..self.size() {
+            let t = (a.items()[i] ^ b.items()[i]) & mask
+            a.set(i, a.items()[i] ^ t)
+            b.set(i, b.items()[i] ^ t)
+        }
+    }
+
+    // 1/a, when m is prime (Fermat: a^(m-2)).
+    public function invert(self, a: &List[u32]): List[u32] {
+        return self.pow(a, &self.number.minus(&Natural.of(2)))
+    }
+
+    // a (with a carry above it, 0 or 1, and below 2m) less m if it is not below m, chosen by
+    // a mask.
+    function reduce(self, a: &mut List[u32], carry: u32) {
+        var d: List[u32] = List.withCapacity(self.size())
+        var borrow: u64 = 0
+        for i in 0..self.size() {
+            let x = (a.items()[i] as u64).wrappingSub(self.m.items()[i] as u64).wrappingSub(borrow)
+            d.push(x as u32)
+            borrow = x >> 63
+        }
+        // keep d when the subtraction did not go below zero, or a carry covered it
+        let useD = (carry as u64 | (borrow ^ 1)) as u32
+        let mask = 0u32.wrappingSub(useD)
+        for i in 0..self.size() { a.set(i, (d.items()[i] & mask) | (a.items()[i] & !mask)) }
+    }
+}

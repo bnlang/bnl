@@ -1,0 +1,54 @@
+no answer / timed out / true false
+other
+01bb010203048877665544332211
+443 16909060 true 67305985
+0102030405060708 true
+true false true true
+headers end at 14
+true
+00000000
+line: [first line]
+line: [সেকেন্ড]
+line: [no end]
+61626364 left 2
+readExact: the input ended early (unexpected end)
+limit: invalid data
+14 bytes: copied through!
+to stdout as a stream
+[][Zg==][Zm8=][Zm9v][Zm9vYg==][Zm9vYmE=][Zm9vYmFy]
++/+/AD4= -_-_AD4
+fbffbf003e
+Hello World
+deadbeef
+hex: hex text must have an even number of digits
+hex: invalid data
+base64: not a base64 character
+base64: base64 text goes on after the = at the end
+3 true true 5 3
+16 64 31 64 3 32
+true 7 9 1 0 1
+random: 16 true
+in range: true
+shuffled sum 55
+1.5s 250ms 12µs 800ns -2s 123s
+3000 3600 1
+slept: true
+0: 1970-01-01T00:00:00Z Thursday | Thu, 01 Jan 1970 00:00:00 GMT | back true
+-1: 1969-12-31T23:59:59Z Wednesday | Wed, 31 Dec 1969 23:59:59 GMT | back true
+1766000000: 2025-12-17T19:33:20Z Wednesday | Wed, 17 Dec 2025 19:33:20 GMT | back true
+951782400: 2000-02-29T00:00:00Z Tuesday | Tue, 29 Feb 2000 00:00:00 GMT | back true
+4102444800: 2100-01-01T00:00:00Z Friday | Fri, 01 Jan 2100 00:00:00 GMT | back true
+-62135596800: 0001-01-01T00:00:00Z Monday | Mon, 01 Jan 0001 00:00:00 GMT | back true
+2026-12-17T08:30:00.25Z 1797496200 December
+2026-12-17T00:00:00Z 30600.25s
+2026-12-17T08:30:00Z -1 1
+2000-03-01T00:00:00Z
+parse: no such date and time (invalid data)
+parse: invalid data
+parse: the day of the week does not fit the date
+new: invalid input
+true false 29 now ok: true
+lines read: 3
+28
+open: cannot open build/groundwork_test.txt: file not found (not found) true
+readFile: not found

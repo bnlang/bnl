@@ -1,0 +1,17 @@
+// exit: 101
+// release-exit: 101
+// Integer overflow stops the program, in debug and release builds alike.
+
+function grow(x: u8): u8 {
+    return x * 2
+}
+
+function main(): i32 {
+    var x: u8 = 1
+    var i = 0
+    while i < 8 {
+        x = grow(x)          // 128 * 2 does not fit in u8
+        i += 1
+    }
+    return 0
+}

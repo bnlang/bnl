@@ -1,0 +1,28 @@
+// arch: riscv32
+// exit: 0
+// The machine software interrupt, made to happen by the program itself through QEMU's CLINT
+// (the `virt` board's timer and interrupt switch, at 0x02000000): the handler runs before
+// the program goes on. It switches the interrupt off and leaves its mark in a variable.
+import core.riscv
+import core.mem { volatileRead, volatileWrite }
+
+const MSIP: usize = 0x02000000
+
+static MARK: u32 = 0
+
+@interrupt("MachineSoftware")
+function software() {
+    unsafe {
+        volatileWrite(MSIP as *mut u32, 0)
+        volatileWrite(&mut MARK as *mut u32, 2)
+    }
+}
+
+function main() {
+    riscv.enableMachineInterrupt(riscv.MACHINE_SOFTWARE)
+    unsafe { volatileWrite(MSIP as *mut u32, 1) }
+    riscv.barrier()
+    let mark = unsafe { volatileRead(&MARK as *const u32) }
+    println("after the software interrupt: {mark}")
+    riscv.disableMachineInterrupt(riscv.MACHINE_SOFTWARE)
+}

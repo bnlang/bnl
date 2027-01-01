@@ -1,0 +1,41 @@
+1:1     IntLit          42
+1:4     IntLit          ৪২  = 42
+1:7     IntLit          1_000_000  = 1000000
+1:17    IntLit          ১০_০০_০০০  = 1000000
+1:26    Newline         \n
+2:1     FloatLit        3.14
+2:6     FloatLit        ৩.১৪  = 3.14
+2:11    FloatLit        1e9
+2:15    FloatLit        2.5e-3
+2:22    FloatLit        ১e৩  = 1e3
+2:25    Newline         \n
+3:1     IntLit          0xFF  = 0xff
+3:6     IntLit          0o17
+3:11    IntLit          0b1010_1010  = 0b10101010
+3:22    Newline         \n
+4:1     IntLit          42u8
+4:6     IntLit          ৪২u8  = 42u8
+4:11    IntLit          255_u8  = 255u8
+4:18    FloatLit        1.5f32
+4:25    FloatLit        7f64
+4:29    Newline         \n
+5:1     IntLit          0
+5:2     DotDot          ..
+5:4     IntLit          10
+5:7     IntLit          ০  = 0
+5:8     DotDot          ..
+5:10    IntLit          ১০  = 10
+5:13    IntLit          1
+5:14    DotDotEq        ..=
+5:17    IntLit          5
+5:18    Newline         \n
+6:1     Ident           x
+6:2     Dot             .
+6:3     IntLit          0
+6:5     IntLit          1
+6:6     Dot             .
+6:7     Ident           max
+6:10    LParen          (
+6:11    RParen          )
+6:12    Newline         \n
+7:1     Eof             

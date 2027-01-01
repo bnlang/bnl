@@ -1,0 +1,25 @@
+1:1     StringLit       "hello"
+1:8     Newline         \n
+2:1     StringLit       "নমস্কার, বিশ্ব"
+2:17    Newline         \n
+3:1     StringLit       "Hello {name}, you are {age + 1}"  (interpolated)
+3:34    Newline         \n
+4:1     StringLit       "literal {{braces}}"
+4:21    Newline         \n
+5:1     StringLit       "nested {map["key"]} works"  (interpolated)
+5:28    Newline         \n
+6:1     StringLit       "escapes \n \t \\ \" \{ \u{0985}"
+6:34    Newline         \n
+7:1     RawStringLit    r"raw {not interpolated} \n"
+7:29    Newline         \n
+8:1     RawStringLit    r#"raw with "quotes""#
+8:23    Newline         \n
+9:1     CharLit         'a'
+9:4     Newline         \n
+10:1    CharLit         'অ'
+10:4    Newline         \n
+11:1    CharLit         '\n'
+11:5    Newline         \n
+12:1    CharLit         '\u{09E6}'
+12:11   Newline         \n
+13:1    Eof             

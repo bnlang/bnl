@@ -1,0 +1,8 @@
+// Changing a list by position needs `var` (or `&mut`).
+function main() {
+    var l: List[i64] = List.new()
+    l.push(1)
+    let k: List[i64] = List.new()
+    k[0] = 1
+}
+function f(l: &List[i64]) { l[0] = 2 }

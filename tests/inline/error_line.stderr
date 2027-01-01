@@ -1,0 +1,7 @@
+error: mismatched types: expected `bool`, found an integer
+ --> -e:2:15
+  |
+2 | let b: bool = a
+  |               ^ this is an integer
+
+bnl0: 1 error

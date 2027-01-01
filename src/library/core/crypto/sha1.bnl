@@ -1,0 +1,119 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// SHA-1 (FIPS 180-4): a 20-byte digest. Broken for signatures and certificates: use it only
+// where an old protocol requires it (database logins, WebSocket handshakes, git object names).
+//
+//     import core.crypto.sha1
+//     let digest = sha1.hash("abc".bytes())          // [20]u8
+//     var h = sha1.Sha1.new()                         // in pieces
+//     h.update(part1)
+//     let d = h.finish()
+
+import core.bits { rotateLeft32 }
+
+// The digest of `data`.
+public function hash(data: &[]u8): [20]u8 {
+    var h = Sha1.new()
+    h.update(data)
+    return h.finish()
+}
+
+// SHA-1 computed in pieces.
+public struct Sha1 {
+    state: [5]u32
+    block: [64]u8   // bytes not yet hashed: block[0..used]
+    used: usize
+    total: u64      // bytes given so far
+
+    public function new(): Sha1 {
+        return Sha1 { state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0], block: [0; 64], used: 0, total: 0 }
+    }
+
+    // Adds `data` to what is hashed.
+    public function update(mut self, data: &[]u8) {
+        self.total += data.len() as u64
+        var i: usize = 0
+        if self.used > 0 {
+            while i < data.len() && self.used < 64 {
+                self.block[self.used] = data[i]
+                self.used += 1
+                i += 1
+            }
+            if self.used < 64 { return }
+            let b = self.block
+            compress(&mut self.state, &b, 0)
+            self.used = 0
+        }
+        while i + 64 <= data.len() {
+            compress(&mut self.state, data, i)
+            i += 64
+        }
+        while i < data.len() {
+            self.block[self.used] = data[i]
+            self.used += 1
+            i += 1
+        }
+    }
+
+    // The digest of everything given (the hasher is used up).
+    public function finish(mut self): [20]u8 {
+        let bits = self.total * 8
+        var pad: [72]u8 = [0; 72]
+        pad[0] = 0x80
+        let n = if self.used < 56 { 56 - self.used } else { 120 - self.used }
+        for k in 0..8 { pad[n + k] = (bits >> (56 - 8 * k) as u64) as u8 }
+        self.update(&pad[0..n + 8])
+        var out: [20]u8 = [0; 20]
+        for k in 0..5 {
+            let w = self.state[k]
+            out[4 * k] = (w >> 24) as u8
+            out[4 * k + 1] = (w >> 16) as u8
+            out[4 * k + 2] = (w >> 8) as u8
+            out[4 * k + 3] = w as u8
+        }
+        return out
+    }
+}
+
+function compress(state: &mut [5]u32, data: &[]u8, at: usize) {
+    var w: [80]u32 = [0; 80]
+    for t in 0..16 {
+        let p = at + 4 * t
+        w[t] = (data[p] as u32 << 24) | (data[p + 1] as u32 << 16) | (data[p + 2] as u32 << 8) | data[p + 3] as u32
+    }
+    for t in 16..80 { w[t] = rotateLeft32(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1) }
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    for t in 0..80 {
+        var f: u32 = 0
+        var k: u32 = 0
+        if t < 20 {
+            f = (b & c) | (!b & d)
+            k = 0x5A827999
+        } else if t < 40 {
+            f = b ^ c ^ d
+            k = 0x6ED9EBA1
+        } else if t < 60 {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8F1BBCDC
+        } else {
+            f = b ^ c ^ d
+            k = 0xCA62C1D6
+        }
+        let x = rotateLeft32(a, 5).wrappingAdd(f).wrappingAdd(e).wrappingAdd(k).wrappingAdd(w[t])
+        e = d
+        d = c
+        c = rotateLeft32(b, 30)
+        b = a
+        a = x
+    }
+    state[0] = state[0].wrappingAdd(a)
+    state[1] = state[1].wrappingAdd(b)
+    state[2] = state[2].wrappingAdd(c)
+    state[3] = state[3].wrappingAdd(d)
+    state[4] = state[4].wrappingAdd(e)
+}

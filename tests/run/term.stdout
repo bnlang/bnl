@@ -1,0 +1,5 @@
+terminal: false, size known: false
+auto: plain
+[32mgreen[0m|[1m[31mbold red[0m[0m|[38;2;255;128;0morange[0m
+[1;4;35mcustom[0m
+off: cyan

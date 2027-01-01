@@ -1,0 +1,17 @@
+error: this text does not live long enough
+ --> tests/ui/text_lifetime.bnl:5:17
+  |
+5 |     return same("value {x}")
+  |                 ^^^^^^^^^^^ made here, for this call
+  = note: what the call returns still uses the text, which goes away at the end of the block
+  = help: make it a variable where it lives long enough: `let text = "..."`, then pass `text.text()`; or keep an owned `string`
+
+error: this text does not live long enough
+  --> tests/ui/text_lifetime.bnl:11:21
+   |
+11 |         keep = same("inner {x}")
+   |                     ^^^^^^^^^^^ made here, for this call
+   = note: what the call returns still uses the text, which goes away at the end of the block
+   = help: make it a variable where it lives long enough: `let text = "..."`, then pass `text.text()`; or keep an owned `string`
+
+bnl0: 2 errors

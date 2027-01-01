@@ -1,0 +1,263 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// List[T]: a growable list of values, stored on the heap.
+//
+//     import alloc.list { List }
+//     var names = List.new()
+//     names.push("Ada")
+//     names.push("Grace")
+//     for name in names { println(name) }
+//
+// A list owns its items: when it goes away, they are cleaned up with it (`drop`), and
+// `free()` does that earlier. `at`, `get`, `first`, `last` and `pushAll` give copies, so
+// they need items that are Copy; borrow other items with `&list.items()[i]`, or take them
+// out with `remove` or `pop`.
+
+import core.mem { sizeOf, alignOf, sliceOf, sliceOfMut, copyBytes }
+import alloc.heap
+import alloc.iter { Iter }
+import alloc.sort
+
+@alias("তালিকা")
+public struct List[T] {
+    data: *mut T
+    count: usize
+    capacity: usize
+
+    @alias("নতুন")
+    public function new(): List[T] {
+        return List { data: 0 as *mut T, count: 0, capacity: 0 }
+    }
+
+    public function withCapacity(capacity: usize): List[T] {
+        var list: List[T] = List.new()
+        list.reserve(capacity)
+        return list
+    }
+
+    @alias("দৈর্ঘ্য")
+    public function len(self): usize { return self.count }
+    @alias("খালি")
+    public function isEmpty(self): bool { return self.count == 0 }
+
+    // Adds `item` at the end.
+    @alias("যোগ")
+    public function push(mut self, item: T) {
+        if self.count == self.capacity { self.reserve(1) }
+        unsafe { *self.data.add(self.count) = item }
+        self.count = self.count.wrappingAdd(1) // below capacity: no overflow check needed
+    }
+
+    // Removes and returns the last item, or null if the list is empty.
+    @alias("শেষগ্রহণ")
+    public function pop(mut self): T? {
+        if self.count == 0 { return null }
+        self.count = self.count.wrappingSub(1)
+        unsafe { return *self.data.add(self.count) }
+    }
+
+    // Adds copies of all `items` at the end.
+    @needsCopy("T")
+    public function pushAll(mut self, items: &[]T) {
+        if items.len() == 0 { return }
+        self.reserve(items.len())
+        unsafe {
+            copyBytes(self.data.add(self.count) as *mut u8, items.ptr() as *const u8,
+                      items.len() * sizeOf[T]())
+        }
+        self.count += items.len()
+    }
+
+    // The item at `index`, or null if there is none.
+    @needsCopy("T")
+    @alias("গ্রহণ")
+    public function get(self, index: usize): T? {
+        if index >= self.count { return null }
+        unsafe { return *self.data.add(index) }
+    }
+
+    // The item at `index`; stops the program if there is none.
+    @needsCopy("T")
+    @alias("ঘরে")
+    public function at(self, index: usize): T {
+        if index >= self.count { panic("List.at: index out of bounds") }
+        unsafe { return *self.data.add(index) }
+    }
+
+    // The first and last items, or null.
+    @needsCopy("T")
+    public function first(self): T? { return self.get(0) }
+    @needsCopy("T")
+    public function last(self): T? {
+        if self.count == 0 { return null }
+        return self.get(self.count - 1)
+    }
+
+    // Replaces the item at `index` (the old one is cleaned up); stops the program if there
+    // is none.
+    @alias("রাখুন")
+    public function set(mut self, index: usize, item: T) {
+        if index >= self.count { panic("List.set: index out of bounds") }
+        unsafe {
+            let p = self.data.add(index)
+            let old = *p // taken out: cleaned up at the end of this block
+            *p = item
+        }
+    }
+
+    // Puts `item` at `index`, moving the items after it one place on.
+    @alias("সংযোজন")
+    public function insert(mut self, index: usize, item: T) {
+        if index > self.count { panic("List.insert: index out of bounds") }
+        if self.count == self.capacity { self.reserve(1) }
+        unsafe {
+            let at = self.data.add(index)
+            copyBytes(at.add(1) as *mut u8, at as *const u8, (self.count - index) * sizeOf[T]())
+            *at = item
+        }
+        self.count += 1
+    }
+
+    // Removes and returns the item at `index`, moving the items after it one place back.
+    @alias("মুছুন")
+    public function remove(mut self, index: usize): T {
+        if index >= self.count { panic("List.remove: index out of bounds") }
+        unsafe {
+            let at = self.data.add(index)
+            let item = *at
+            copyBytes(at as *mut u8, at.add(1) as *const u8, (self.count - index - 1) * sizeOf[T]())
+            self.count -= 1
+            return item
+        }
+    }
+
+    // Removes all items, cleaning them up (keeps the memory for reuse).
+    @alias("পরিষ্কার")
+    public function clear(mut self) { self.truncate(0) }
+
+    // Keeps the first `n` items; the others are cleaned up.
+    public function truncate(mut self, n: usize) {
+        if n >= self.count { return }
+        let end = self.count
+        self.count = n
+        for i in n..end {
+            unsafe { let item = *self.data.add(i) } // taken out: cleaned up here
+        }
+    }
+
+    // The items as a slice: `list.items()[i]`, `list.items().len()`.
+    @alias("উপাদান")
+    public function items(self): &[]T {
+        if self.count == 0 { return emptySlice() }
+        unsafe { return sliceOf(self.data as *const T, self.count) }
+    }
+
+    // The items one at a time (as references): `list.iter().map((x) => ...).collect()`.
+    public function iter(self): Iter[&T] {
+        let items = self.items()
+        var i: usize = 0
+        let next: function(): &T? = move () => {
+            if i == items.len() { return null }
+            i += 1
+            return &items[i - 1]
+        }
+        return Iter.new(next)
+    }
+
+    public function itemsMut(mut self): &mut []T {
+        if self.count == 0 { return emptySliceMut() }
+        unsafe { return sliceOfMut(self.data, self.count) }
+    }
+
+    // Puts the items in order, smallest first (`sortBy` for another order).
+    @alias("সাজান")
+    @needs("T: Ord")
+    public function sort(mut self) { sort.sort(self.itemsMut()) }
+
+    // Puts the items in the order `before` gives: `people.sortBy((a, b) => a.age < b.age)`.
+    public function sortBy(mut self, before: function(&T, &T): bool) { sort.sortBy(self.itemsMut(), before) }
+
+    // Whether an item is equal to `item`.
+    @alias("আছে")
+    @needs("T: Eq")
+    public function contains(self, item: &T): bool { return self.indexOf(item) != null }
+
+    // The position of the first item equal to `item`, or null.
+    @alias("অবস্থান")
+    @needs("T: Eq")
+    public function indexOf(self, item: &T): usize? {
+        let items = self.items()
+        for i in 0..items.len() {
+            if items[i] == *item { return i }
+        }
+        return null
+    }
+
+    // The items in the opposite order.
+    @alias("উল্টান")
+    public function reverse(mut self) {
+        if self.count < 2 { return }
+        var i: usize = 0
+        var j = self.count - 1
+        while i < j {
+            sort.swap(self.itemsMut(), i, j)
+            i += 1
+            j -= 1
+        }
+    }
+
+    // Makes room for at least `extra` more items.
+    public function reserve(mut self, extra: usize) {
+        let needed = self.count + extra
+        if needed <= self.capacity { return }
+        var capacity = if self.capacity == 0 { 4 } else { self.capacity * 2 }
+        if capacity < needed { capacity = needed }
+        let size = sizeOf[T]()
+        unsafe {
+            if self.capacity == 0 {
+                self.data = heap.allocate(capacity * size, alignOf[T]()) as *mut T
+            } else {
+                self.data = heap.reallocate(self.data as *mut u8, self.capacity * size,
+                                            capacity * size, alignOf[T]()) as *mut T
+            }
+        }
+        self.capacity = capacity
+    }
+
+    // Runs by itself when the list goes away: the items, then the memory.
+    function drop(mut self) { self.free() }
+
+    // Cleans up the items and gives the memory back now. The list is empty afterwards (and
+    // can be used again).
+    public function free(mut self) {
+        self.truncate(0)
+        if self.capacity > 0 {
+            unsafe { heap.release(self.data as *mut u8, self.capacity * sizeOf[T](), alignOf[T]()) }
+        }
+        self.data = 0 as *mut T
+        self.count = 0
+        self.capacity = 0
+    }
+}
+
+// An empty slice with a valid (non-null, aligned) address.
+function emptySlice[T](): &[]T {
+    unsafe { return sliceOf(alignOf[T]() as *const T, 0) }
+}
+
+function emptySliceMut[T](): &mut []T {
+    unsafe { return sliceOfMut(alignOf[T]() as *mut T, 0) }
+}
+
+// "{list}": `[1, 2, 3]`, each item shown by its `Display`.
+implement[T: Display] Display for List[T] {
+    function format(self, out: &mut string) {
+        out.push("[")
+        for i, x in self {
+            if i > 0 { out.push(", ") }
+            x.format(out)
+        }
+        out.push("]")
+    }
+}

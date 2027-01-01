@@ -1,0 +1,79 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Box[T]: one value on the heap, owned by the box. Useful for values that refer to more
+// values of their own type (a tree, a linked list), and for big values that are moved
+// around: moving a box moves only its address.
+//
+//     import alloc.box { Box }
+//     struct Node { value: i32, next: Box[Node]? }
+//     let b = Box.new(5)
+//     println("{*b.get()}")
+//
+// The value is cleaned up and its memory given back when the box goes away.
+
+import core.mem { sizeOf, alignOf, forget }
+import alloc.heap
+
+public struct Box[T] {
+    value: *mut T
+
+    // A box holding `value`.
+    public function new(value: T): Box[T] {
+        unsafe {
+            let p = heap.allocate(sizeOf[T](), alignOf[T]()) as *mut T
+            *p = value
+            return Box { value: p }
+        }
+    }
+
+    // The value, borrowed.
+    public function get(self): &T {
+        unsafe { return &*self.value }
+    }
+
+    // The value, borrowed to change it.
+    public function getMut(mut self): &mut T {
+        unsafe { return &mut *self.value }
+    }
+
+    // Puts `value` in the box; the old value is cleaned up.
+    public function set(mut self, value: T) {
+        unsafe {
+            let at = self.value
+            let old = *at // taken out: cleaned up here
+            *self.value = value
+        }
+    }
+
+    // The box as a raw pointer, for code that hands the value to the system (a thread's
+    // start). The value and its memory are not cleaned up: that code does it (unsafe).
+    public function intoRaw(move self): *mut T {
+        let p = self.value
+        forget(self)
+        return p
+    }
+
+    // The value, taken out of the box (whose memory is given back).
+    public function take(move self): T {
+        unsafe {
+            let v = *self.value
+            heap.release(self.value as *mut u8, sizeOf[T](), alignOf[T]())
+            forget(self) // its memory is already given back
+            return v
+        }
+    }
+
+    function drop(mut self) {
+        unsafe {
+            let at = self.value
+            let v = *at // taken out: cleaned up here
+            heap.release(self.value as *mut u8, sizeOf[T](), alignOf[T]())
+        }
+    }
+}
+
+// "{b}": the value in the box.
+implement[T: Display] Display for Box[T] {
+    function format(self, out: &mut string) { self.get().format(out) }
+}

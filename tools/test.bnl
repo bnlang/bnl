@@ -1,0 +1,953 @@
+// The Bnlang test runner. Run from the repository root:
+//
+//     bnl run tools/test.bnl                   run all tests with build/stage2/<this system>/bnl
+//     bnl run tools/test.bnl -- --bless        (re)write the expected .stdout/.stderr files
+//     bnl run tools/test.bnl -- fib            only tests whose name contains "fib"
+//     bnl run tools/test.bnl -- --bin PATH     with another compiler, e.g. bnl-bootstrap's bnl0.exe
+//     bnl run tools/test.bnl -- --target x86-windows   only the run tests, built for that system
+//     bnl run tools/test.bnl -- --target thumbv7em-none   the embedded tests, in QEMU
+//
+// The expected outputs are written as bnl0 prints them; bnl's "bnl: " messages are read as "bnl0: ".
+//
+// tests/lex/NAME.bnl    `bnl tokens`:  compare stdout/stderr with NAME.stdout / NAME.stderr
+// tests/ast/NAME.bnl    `bnl ast`:     compare stdout/stderr with NAME.stdout / NAME.stderr
+// tests/ui/NAME.bnl     `bnl check`:   compare stderr with NAME.stderr (the error messages)
+// tests/run/NAME.bnl    `bnl run`:     compare the exit code with the `// exit: N` header,
+//                       in debug (with --debug: debug info) and in release
+//                       (`// release-exit: N` if it differs);
+//                       if NAME.stdout exists, the printed output must match it too;
+//                       `// args: a "b c"` gives the program command-line arguments
+// tests/ffi/NAME.bnl   with NAME.c: the C file is compiled by clang (on the PATH, or where
+//                       LLVM's installer puts it; skipped without clang), then `bnl run
+//                       --link` it, in debug and release; stdout must match NAME.stdout
+// tests/library/NAME.bnl  a library, with NAME_use.bnl: a program calling it; its output must
+//                       match NAME_use.stdout. Shared (`--emit dll`, the program uses
+//                       `@link("NAME")`) and static (`--emit lib`, the same program without
+//                       its `@link`, linked with `--link`). With clang, the library's C
+//                       header must compile as C, also in clang's other mode
+// tests/test/NAME.bnl   `bnl test` (with NAME.stdout): its report must be NAME.stdout, in
+//                       debug and release; exit code 1 if a test failed, else 0
+// tests/bind/NAME_use.bnl  with NAME.h and NAME.c: `bnl bind NAME.h --target x86_64-linux` must
+//                       give NAME.bound; with clang, NAME_use.bnl runs with NAME.c through the
+//                       binding made for this target, in debug and release; stdout: NAME_use.stdout
+// tests/translate/NAME.bnl  `bnl translate --to bn` must give NAME.bangla, and that file
+//                       `--to en` must give NAME.bnl back
+// tests/fmt/NAME.bnl    `bnl fmt` must give NAME.formatted, and that file must stay as it is
+// tests/inline/NAME.bnl  `bnl run -e TEXT` and `bnl run -` (TEXT on standard input), TEXT
+//                       being the file's text: compare stdout and stderr with NAME.stdout /
+//                       NAME.stderr (both ways), the exit code as for lex/ui tests
+// tests/embedded/NAME.bnl  the same, for a microcontroller (`--target thumbv7em-none`,
+//                       riscv32imc-none, ...): run by `bnl run` in QEMU (qemu-system-arm or
+//                       qemu-system-riscv32 or qemu-system-avr must be installed);
+//                       `// arch: arm`, `riscv32` or `avr`: only for that processor family
+//                       (`// arch: !avr`: for every other one)
+//
+// A missing expected file means "empty". The expected exit code of lex/ui tests is 1 if the
+// expected stderr contains "error:", else 0.
+//
+// Pairs NAME.bnl / NAME_bn.bnl (English and Bangla versions of one program):
+//   lex: must give the same token kinds and values
+//   ui:  must report errors on the same lines (messages show each file's own keywords)
+//   run: covered by their exit-code headers (and .stdout files)
+
+import std.fs
+import std.process
+import std.process { Command }
+import alloc.list { List }
+import alloc.map { Map }
+import alloc.sort { sort }
+import core.text
+import std.env
+
+function main(): i32 {
+    let args = process.args()
+    var bless = false
+    var filter = ""
+    var bin = defaultBin()
+    var target = ""
+    var i: usize = 1
+    while i < args.len() {
+        let a = args.at(i)
+        if a == "--bless" {
+            bless = true
+        } else if a == "--bin" && i + 1 < args.len() {
+            i += 1
+            bin = args.at(i)
+        } else if a == "--target" && i + 1 < args.len() {
+            i += 1
+            target = args.at(i)
+        } else if text.startsWith(a, "-") {
+            eprintln("unknown option `{a}`; use --bless, --bin PATH, --target NAME, or a name filter")
+            return 2
+        } else {
+            filter = a
+        }
+        i += 1
+    }
+    if !fs.exists("tests") {
+        eprintln("run this from the repository root (the folder with tests/)")
+        return 2
+    }
+    if !fs.exists(bin) {
+        eprintln("no compiler at {bin}; build it first (scripts/build.ps1), or give --bin PATH")
+        return 2
+    }
+
+    var r = Runner { compiler: bin, bless, filter, target, passed: 0, failed: 0 }
+    if target.len() == 0 { // the other tests do not depend on the system
+        r.lex()
+        r.ast()
+        r.ui()
+        r.translate()
+        r.format()
+        r.inline()
+    }
+    r.run()
+    if !text.endsWith(target, "-none") && !text.endsWith(target, "-wasi") {
+        r.tests()
+        r.ffi()
+        r.library()
+        r.bind()
+    }
+    if !bless { println("\n{r.passed} passed, {r.failed} failed") }
+    return if r.failed > 0 { 1 } else { 0 }
+}
+
+// bnl for this computer, as scripts/build.ps1 or build.sh builds it (see docs/compiler/building.md).
+@os("windows")
+@arch("x86_64")
+function defaultBin(): &str { return "build/stage2/windows-x64/bnl.exe" }
+
+@os("windows")
+@arch("x86")
+function defaultBin(): &str { return "build/stage2/windows-x86/bnl.exe" }
+
+@os("linux")
+@arch("x86_64")
+function defaultBin(): &str { return "build/stage2/linux-x64/bnl" }
+
+@os("linux")
+@arch("x86")
+function defaultBin(): &str { return "build/stage2/linux-x86/bnl" }
+
+@os("linux")
+@arch("arm64")
+function defaultBin(): &str { return "build/stage2/linux-arm64/bnl" }
+
+@os("macos")
+@arch("arm64")
+function defaultBin(): &str { return "build/stage2/macos-arm64/bnl" }
+
+@os("macos")
+@arch("x86_64")
+function defaultBin(): &str { return "build/stage2/macos-x64/bnl" }
+
+struct Runner {
+    compiler: &str
+    target: &str // "": this computer's
+    bless: bool
+    filter: &str
+    passed: i32
+    failed: i32
+
+    function result(mut self, ok: bool, label: &str) {
+        println("{if ok { "ok  " } else { "FAIL" }}  {label}")
+        if ok { self.passed += 1 } else { self.failed += 1 }
+    }
+
+    // The test names of a suite (file names without `.bnl`), sorted, that match the filter.
+    function names(self, suite: &str): List[string] {
+        var out: List[string] = List.new()
+        let files = fs.listDir("tests/{suite}") or err { return out }
+        var views: List[&str] = List.new()
+        for f in files {
+            let name = f.text()
+            if text.endsWith(name, ".bnl") && text.contains(name, self.filter) {
+                views.push(&name[0..name.len() - 4])
+            }
+        }
+        sort(views.itemsMut())
+        for v in views { out.push(string.from(v)) }
+        return out
+    }
+
+    // Runs the compiler with `args` (the program's output is not checked here).
+    function bnl0(self, args: &[]&str): process.Output {
+        var r = process.run(self.compiler, args) or err {
+            eprintln("cannot run {self.compiler}: {err.message}")
+            process.exit(2)
+        }
+        r.err = asBnl0(r.err)
+        return r
+    }
+
+    // lex / ui: run `command` on the test, compare stdout (lex) and stderr with the files.
+    // Returns what the compiler printed (stdout for lex, stderr for ui).
+    function compareOutput(mut self, suite: &str, name: &str, command: &str, checkStdout: bool): string {
+        let rel = "tests/{suite}/{name}.bnl"
+        var r = self.bnl0(&[command, "--color=never", rel.text()])
+        let base = "tests/{suite}/{name}"
+        let outPath = "{base.text()}.stdout"
+        let errPath = "{base.text()}.stderr"
+        if self.bless {
+            if checkStdout { write(outPath.text(), r.out.text()) }
+            write(errPath.text(), r.err.text())
+            println("blessed {rel}")
+        } else {
+            var ok = true
+            if checkStdout {
+                var expOut = read(outPath.text())
+                if r.out.text() != expOut.text() {
+                    showDiff(expOut.text(), r.out.text(), "{name}.stdout")
+                    ok = false
+                }
+            }
+            var expErr = read(errPath.text())
+            if r.err.text() != expErr.text() {
+                showDiff(expErr.text(), r.err.text(), "{name}.stderr")
+                ok = false
+            }
+            let expCode = if text.contains(expErr.text(), "error:") { 1 } else { 0 }
+            if r.code != expCode {
+                println("{rel}: exit code {r.code}, expected {expCode}")
+                ok = false
+            }
+            self.result(ok, rel.text())
+        }
+        if checkStdout {
+            return r.out
+        }
+        return r.err
+    }
+
+    function lex(mut self) {
+        let names = self.names("lex")
+        var dumps: List[string] = List.new()
+        var index: Map[&str, usize] = Map.new() // a test's position in `dumps`
+        for name in names {
+            dumps.push(self.compareOutput("lex", name.text(), "tokens", true))
+            index.set(name.text(), dumps.len() - 1)
+        }
+        if self.bless { return }
+        for n in names {
+            let bn = n.text()
+            if !text.endsWith(bn, "_bn") { continue }
+            let en = &bn[0..bn.len() - 3]
+            if let ei = index.get(en) {
+                var a = tokenSignature(dumps.items()[ei].text())
+                var b = tokenSignature(dumps.items()[index.at(bn)].text())
+                let same = a.text() == b.text()
+                self.result(same, "lex/{en}.bnl and lex/{bn}.bnl give the same tokens")
+                if !same { showDiff(a.text(), b.text(), "en vs bn tokens") }
+            }
+        }
+    }
+
+    // The syntax tree as `bnl ast` prints it (and the syntax errors).
+    function ast(mut self) {
+        let names = self.names("ast")
+        for name in names { self.compareOutput("ast", name.text(), "ast", true) }
+    }
+
+    function ui(mut self) {
+        let names = self.names("ui")
+        var errs: List[string] = List.new()
+        var index: Map[&str, usize] = Map.new() // a test's position in `errs`
+        for name in names {
+            errs.push(self.compareOutput("ui", name.text(), "check", false))
+            index.set(name.text(), errs.len() - 1)
+        }
+        if self.bless { return }
+        for n in names {
+            let bn = n.text()
+            if !text.endsWith(bn, "_bn") { continue }
+            let en = &bn[0..bn.len() - 3]
+            if let ei = index.get(en) {
+                var a = errorLines(errs.items()[ei].text())
+                var b = errorLines(errs.items()[index.at(bn)].text())
+                self.result(a.text() == b.text(), "ui/{en}.bnl and ui/{bn}.bnl report the same errors")
+            }
+        }
+    }
+
+    // tests/ffi: Bnlang and C together (see the top of this file).
+    function ffi(mut self) {
+        let names = self.names("ffi")
+        if names.isEmpty() { return }
+        var clang = findClang()
+        let triple = clangTarget(self.target)
+        if clang.isEmpty() || triple.len() == 0 {
+            println("skip  tests/ffi ({if clang.isEmpty() { "no clang found" } else { "no clang target" }})")
+            return
+        }
+        fs.createDirAll("build/ffi-test") or err {}
+        for entry in names {
+            let name = entry.text()
+            let rel = "tests/ffi/{name}.bnl"
+            let csrc = "tests/ffi/{name}.c"
+            let obj = "build/ffi-test/{name}-{triple}.o"
+            let targetFlag = "--target={triple}"
+            var cc = process.run(clang.text(), &["-c", "-O1", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+                                                 targetFlag.text(), "-o", obj.text(), csrc.text()]) or err {
+                self.result(false, "{csrc}: cannot start clang")
+                continue
+            }
+            if cc.code != 0 {
+                print(cc.err.text())
+                self.result(false, "{csrc}: clang failed")
+                continue
+            }
+            let outPath = "tests/ffi/{name}.stdout"
+            var expOut = read(outPath.text())
+            for mode in ["debug", "release"] {
+                var c: List[&str] = List.new()
+                c.pushAll(&["run", "--color=never", "--link", obj.text(), rel.text()])
+                if mode == "release" { c.push("--release") }
+                if self.target.len() > 0 {
+                    c.push("--target")
+                    c.push(self.target)
+                }
+                var r = self.bnl0(c.items())
+                if self.bless && mode == "debug" {
+                    write(outPath.text(), r.out.text())
+                    continue
+                }
+                if self.bless { continue }
+                let ok = r.code == 0 && r.out.text() == expOut.text()
+                if r.code != 0 {
+                    println("{rel} ({mode}): exit code {r.code}")
+                    print(r.err.text())
+                } else if r.out.text() != expOut.text() {
+                    showDiff(expOut.text(), r.out.text(), "{name}.stdout ({mode})")
+                }
+                self.result(ok, "{rel} with {name}.c ({mode})")
+            }
+        }
+    }
+
+    // tests/inline: programs on the command line (see the top of this file).
+    function inline(mut self) {
+        let names = self.names("inline")
+        for entry in names {
+            let name = entry.text()
+            let rel = "tests/inline/{name}.bnl"
+            let outPath = "tests/inline/{name}.stdout"
+            let errPath = "tests/inline/{name}.stderr"
+            let code = read(rel.text())
+            if self.bless {
+                var e = self.bnl0(&["run", "--color=never", "-e", code.text()])
+                write(outPath.text(), e.out.text())
+                write(errPath.text(), e.err.text())
+                println("blessed {rel}")
+                continue
+            }
+            var expOut = read(outPath.text())
+            var expErr = read(errPath.text())
+            let exit = if text.contains(expErr.text(), "error:") { 1 } else { 0 }
+            for way in ["-e", "-"] {
+                let c = Command.new(self.compiler).args(&["run", "--color=never", way]).inputText(code.text())
+                let args: [4]&str = ["run", "--color=never", "-e", code.text()]
+                var got = if way == "-e" { self.bnl0(&args) } else {
+                    let done = c.output() or err {
+                        eprintln("cannot run {self.compiler}: {err.message}")
+                        process.exit(2)
+                    }
+                    process.Output { code: done.code, out: done.outText(), err: asBnl0(done.errText()) }
+                }
+                // standard input's code is named `-`, not `-e`
+                var wanted = if way == "-" { text.replace(expErr.text(), "-e:", "-:") } else { string.from(expErr.text()) }
+                var ok = got.code == exit && got.out.text() == expOut.text() && got.err.text() == wanted.text()
+                if got.code != exit { println("{rel} ({way}): exit code {got.code}, expected {exit}") }
+                if got.out.text() != expOut.text() { showDiff(expOut.text(), got.out.text(), "{name}.stdout ({way})") }
+                if got.err.text() != wanted.text() { showDiff(wanted.text(), got.err.text(), "{name}.stderr ({way})") }
+                self.result(ok, "bnl run {way} {rel}")
+            }
+        }
+    }
+
+    // tests/test: `bnl test` on programs with `@test` functions (see the top of this file).
+    function tests(mut self) {
+        let names = self.names("test")
+        for entry in names {
+            let name = entry.text()
+            let expectedPath = "tests/test/{name}.stdout"
+            if !fs.isFile(expectedPath.text()) && !self.bless { continue }
+            let input = "tests/test/{name}.bnl"
+            if self.bless && !fs.isFile(expectedPath.text()) && name != "checks" { continue }
+            for mode in ["debug", "release"] {
+                var c: List[&str] = List.new()
+                c.pushAll(&["test", "--color=never", input.text()])
+                if mode == "release" { c.push("--release") }
+                if self.target.len() > 0 {
+                    c.push("--target")
+                    c.push(self.target)
+                }
+                var r = self.bnl0(c.items())
+                if self.bless {
+                    if mode == "debug" { write(expectedPath.text(), r.out.text()) }
+                    continue
+                }
+                var expected = read(expectedPath.text())
+                let code = if text.contains(expected.text(), "FAILED") { 1 } else { 0 }
+                let ok = r.code == code && r.out.text() == expected.text()
+                if r.code != code {
+                    println("{input} ({mode}): exit code {r.code}, expected {code}")
+                    print(r.err.text())
+                }
+                if r.out.text() != expected.text() { showDiff(expected.text(), r.out.text(), "{name}.stdout ({mode})") }
+                self.result(ok, "bnl test {input} ({mode})")
+            }
+        }
+    }
+
+    // tests/bind: bindings made from C headers (see the top of this file).
+    // tests/translate: English to Bangla (NAME.bangla), and back.
+    function translate(mut self) {
+        for name in self.names("translate") {
+            let rel = "tests/translate/{name}.bnl"
+            let golden = "tests/translate/{name}.bangla"
+            var r = self.bnl0(&["translate", "--color=never", "--to", "bn", rel.text()])
+            if self.bless {
+                write(golden.text(), r.out.text())
+                println("blessed {golden}")
+                continue
+            }
+            var expected = read(golden.text())
+            let ok = r.code == 0 && r.out.text() == expected.text()
+            if r.code != 0 { print(r.err.text()) }
+            if r.code == 0 && !ok { showDiff(expected.text(), r.out.text(), "{name}.bangla") }
+            self.result(ok, "{rel} in Bangla")
+            // back to English, from a copy of the Bangla file
+            fs.createDirAll("build/translate-test") or err {}
+            let copy = "build/translate-test/{name}.bnl"
+            write(copy.text(), expected.text())
+            var back = self.bnl0(&["translate", "--color=never", "--to", "en", copy.text()])
+            var original = read(rel.text())
+            let same = back.code == 0 && back.out.text() == original.text()
+            if !same { showDiff(original.text(), back.out.text(), "{name}.bnl from Bangla") }
+            self.result(same, "{golden} back in English")
+        }
+    }
+
+    // tests/fmt: laid out by `bnl fmt` (NAME.formatted), which then changes nothing.
+    function format(mut self) {
+        for name in self.names("fmt") {
+            let rel = "tests/fmt/{name}.bnl"
+            let golden = "tests/fmt/{name}.formatted"
+            var r = self.bnl0(&["fmt", rel.text()])
+            if self.bless {
+                write(golden.text(), r.out.text())
+                println("blessed {golden}")
+                continue
+            }
+            var expected = read(golden.text())
+            let ok = r.code == 0 && r.out.text() == expected.text()
+            if r.code != 0 { print(r.err.text()) }
+            if r.code == 0 && !ok { showDiff(expected.text(), r.out.text(), "{name}.formatted") }
+            self.result(ok, "{rel} formatted")
+            fs.createDirAll("build/fmt-test") or err {}
+            let copy = "build/fmt-test/{name}.bnl"
+            write(copy.text(), expected.text())
+            var again = self.bnl0(&["fmt", "--check", copy.text()])
+            if again.code != 0 { print(again.out.text()) }
+            self.result(again.code == 0, "{golden} stays as it is")
+        }
+    }
+
+    function bind(mut self) {
+        let names = self.names("bind")
+        var clang = findClang()
+        let triple = clangTarget(self.target)
+        let t = if self.target.len() == 0 { hostTarget() } else { self.target }
+        for entry in names {
+            let use = entry.text()
+            if !text.endsWith(use, "_use") { continue }
+            let name = &use[0..use.len() - 4]
+            let header = "tests/bind/{name}.h"
+            // the binding, for one target, as it was
+            if self.target.len() == 0 {
+                fs.createDirAll("build/bind-test") or err {}
+                let golden = "tests/bind/{name}.bound"
+                let made = "build/bind-test/{name}.bound.bnl"
+                var r = self.bnl0(&["bind", "--target", "x86_64-linux", "--link", name, "-o", made.text(), header.text()])
+                var got = read(made.text())
+                if self.bless {
+                    write(golden.text(), got.text())
+                } else {
+                    var expected = read(golden.text())
+                    let ok = r.code == 0 && got.text() == expected.text()
+                    if r.code != 0 { print(r.err.text()) }
+                    if r.code == 0 && !ok { showDiff(expected.text(), got.text(), "{name}.bound") }
+                    self.result(ok, "{header} bound as {name}.bound")
+                }
+            }
+            if clang.isEmpty() || triple.len() == 0 { continue }
+            // the program, with the C library, through a binding for this target
+            let dir = "build/bind-test/{t}"
+            fs.createDirAll(dir.text()) or err {}
+            let bound = "{dir}/{name}.bnl"
+            let program = "{dir}/{use}.bnl"
+            let obj = "{dir}/{name}.o"
+            var src = read("tests/bind/{use}.bnl")
+            write(program.text(), src.text())
+            var r = self.bnl0(&["bind", "--target", t, "-o", bound.text(), header.text()])
+            if r.code != 0 {
+                print(r.err.text())
+                self.result(false, "{header}: bnl bind failed")
+                continue
+            }
+            let csrc = "tests/bind/{name}.c"
+            let targetFlag = "--target={triple}"
+            var cc = process.run(clang.text(), &["-c", "-O1", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+                                                 targetFlag.text(), "-o", obj.text(), csrc.text()]) or err {
+                self.result(false, "{csrc}: cannot start clang")
+                continue
+            }
+            if cc.code != 0 {
+                print(cc.err.text())
+                self.result(false, "{csrc}: clang failed")
+                continue
+            }
+            let outPath = "tests/bind/{use}.stdout"
+            var expOut = read(outPath.text())
+            for mode in ["debug", "release"] {
+                var c: List[&str] = List.new()
+                c.pushAll(&["run", "--color=never", "--link", obj.text(), program.text()])
+                if mode == "release" { c.push("--release") }
+                if self.target.len() > 0 {
+                    c.push("--target")
+                    c.push(self.target)
+                }
+                var run = self.bnl0(c.items())
+                if self.bless {
+                    if mode == "debug" { write(outPath.text(), run.out.text()) }
+                    continue
+                }
+                let ok = run.code == 0 && run.out.text() == expOut.text()
+                if run.code != 0 {
+                    println("{program} ({mode}): exit code {run.code}")
+                    print(run.err.text())
+                } else if !ok {
+                    showDiff(expOut.text(), run.out.text(), "{use}.stdout ({mode})")
+                }
+                self.result(ok, "tests/bind/{use}.bnl with {name}.c through the binding ({mode})")
+            }
+        }
+    }
+
+    // tests/library: a library and the program using it (see the top of this file).
+    function library(mut self) {
+        let names = self.names("library")
+        let t = if self.target.len() == 0 { hostTarget() } else { self.target }
+        let windows = text.endsWith(t, "-windows")
+        let macos = text.endsWith(t, "-macos")
+        var clang = findClang()
+        for entry in names {
+            let name = entry.text()
+            if text.endsWith(name, "_use") { continue }
+            let rel = "tests/library/{name}.bnl"
+            let useRel = "tests/library/{name}_use.bnl"
+            let outPath = "tests/library/{name}_use.stdout"
+            var expOut = read(outPath.text())
+            for variant in ["debug", "release", "debug-static", "release-static"] {
+                let mode = if text.startsWith(variant, "debug") { "debug" } else { "release" }
+                let shared = !text.endsWith(variant, "-static")
+                let dir = "build/library-test/{t}-{variant}"
+                fs.createDirAll(dir.text()) or err {}
+                let lib = if !shared { if windows { "{dir}/{name}.lib" } else { "{dir}/lib{name}.a" } }
+                          else if windows { "{dir}/{name}.dll" } else if macos { "{dir}/lib{name}.dylib" } else { "{dir}/lib{name}.so" }
+                let exe = if windows { "{dir}/{name}_use.exe" } else { "{dir}/{name}_use" }
+                var useSource = string.from(useRel.text())
+                if !shared { // the program without `@link("NAME")`
+                    var src = read(useRel.text())
+                    var link = "@link(\"{name}\") "
+                    useSource = "{dir}/{name}_use.bnl"
+                    var changed = without(src.text(), link.text())
+                    write(useSource.text(), changed.text())
+                }
+                var ok = true
+                for step in 0..2 {
+                    var c: List[&str] = List.new()
+                    c.pushAll(&["build", "--color=never"])
+                    if step == 0 { c.pushAll(&["--emit", if shared { "dll" } else { "lib" }, "-o", lib.text(), rel.text()]) }
+                    else {
+                        c.pushAll(&["-o", exe.text(), useSource.text()])
+                        if !shared { c.pushAll(&["--link", lib.text()]) }
+                    }
+                    if mode == "release" { c.push("--release") }
+                    if self.target.len() > 0 {
+                        c.push("--target")
+                        c.push(self.target)
+                    }
+                    var r = self.bnl0(c.items())
+                    if r.code != 0 && ok {
+                        println("{if step == 0 { rel.text() } else { useRel.text() }} ({mode}): bnl failed")
+                        print(r.err.text())
+                        ok = false
+                    }
+                }
+                if ok {
+                    var r = process.run(exe.text(), &[]) or err {
+                        println("{exe}: cannot start it")
+                        self.result(false, "{rel} used by {name}_use.bnl ({variant})")
+                        continue
+                    }
+                    if self.bless && variant == "debug" { write(outPath.text(), r.out.text()) }
+                    if self.bless { continue }
+                    if r.code != 0 {
+                        println("{exe}: exit code {r.code}")
+                        print(r.err.text())
+                        ok = false
+                    } else if r.out.text() != expOut.text() {
+                        showDiff(expOut.text(), r.out.text(), "{name}_use.stdout ({mode})")
+                        ok = false
+                    }
+                }
+                if self.bless { continue }
+                self.result(ok, "{rel} used by {name}_use.bnl ({variant})")
+                if variant == "debug" && !clang.isEmpty() {
+                    let header = "{dir}/{name}.h"
+                    for language in ["c", "c++"] {
+                        var std = if language == "c" { "-std=c99" } else { "-std=c++11" }
+                        var r = process.run(clang.text(), &["-fsyntax-only", "-ffreestanding", "-Wall", "-Wextra", "-Werror",
+                                                             "-x", language, std, header.text()]) or err {
+                            self.result(false, "{header}: cannot start clang")
+                            continue
+                        }
+                        if r.code != 0 { print(r.err.text()) }
+                        self.result(r.code == 0, "{name}.h compiles as {language}")
+                    }
+                }
+            }
+        }
+    }
+
+    function run(mut self) {
+        // Programs for a microcontroller (no operating system) are tests of their own;
+        // WebAssembly (WASI) runs both (those that need threads, a network or other programs
+        // say `// arch: !wasm32`).
+        if text.endsWith(self.target, "-none") {
+            self.runSuite("embedded")
+        } else if text.endsWith(self.target, "-wasi") {
+            self.runSuite("embedded")
+            self.runSuite("run")
+        } else {
+            self.runSuite("run")
+        }
+    }
+
+    function runSuite(mut self, suite: &str) {
+        let runNames = self.names(suite)
+        for entry in runNames {
+            let name = entry.text()
+            let rel = "tests/{suite}/{name}.bnl"
+            var src = read(rel.text())
+            var debugExit: i64 = -1
+            var releaseExit: i64 = -1
+            var programArgs: List[string] = List.new()
+            var otherArch = false // `// arch: arm`, `riscv32` or `avr`: only for that processor family
+            for line in text.lines(src.text()) {
+                if text.startsWith(line, "// arch: ") {
+                    let family = if text.startsWith(self.target, "riscv") { "riscv32" } else if text.startsWith(self.target, "avr") { "avr" }
+                                 else if text.startsWith(self.target, "wasm") { "wasm32" } else { "arm" }
+                    var want = text.trim(&line[9..]) // "!avr": every other family; then why, if said
+                    if let space = text.find(want, " ") { want = &want[0..space] }
+                    otherArch = if text.startsWith(want, "!") { &want[1..] == family } else { want != family }
+                } else if text.startsWith(line, "// exit: ") {
+                    if let n = text.parseInt(text.trim(&line[9..])) { debugExit = n }
+                } else if text.startsWith(line, "// release-exit: ") {
+                    if let n = text.parseInt(text.trim(&line[17..])) { releaseExit = n }
+                } else if text.startsWith(line, "// args: ") && programArgs.isEmpty() {
+                    programArgs = shellWords(&line[9..])
+                }
+            }
+            if otherArch { continue }
+            if debugExit < 0 {
+                self.result(false, "{rel}: missing `// exit: N` header")
+                continue
+            }
+            if releaseExit < 0 { releaseExit = debugExit }
+            let outPath = "tests/{suite}/{name}.stdout"
+
+            if self.bless { // the exit code is in the source; only the output is written
+                var command = commandLine(rel.text(), false, false, &programArgs, "")
+                var r = self.bnl0(command.items())
+                write(outPath.text(), r.out.text())
+                continue
+            }
+
+            var expOut = read(outPath.text())
+            for mode in ["debug", "release"] {
+                let release = mode == "release"
+                let expected = if release { releaseExit } else { debugExit }
+                var command = commandLine(rel.text(), release, !release, &programArgs, self.target)
+                var r = self.bnl0(command.items())
+                let ok = r.code as i64 == expected && r.out.text() == expOut.text()
+                if r.code as i64 != expected {
+                    println("{rel} ({mode}): exit code {r.code}, expected {expected}")
+                    print(r.err.text())
+                }
+                if r.out.text() != expOut.text() {
+                    showDiff(expOut.text(), r.out.text(), "{name}.stdout ({mode})")
+                }
+                self.result(ok, "{rel} ({mode})")
+            }
+        }
+    }
+}
+
+// clang's name for a target ("" is this computer).
+function clangTarget(target: &str): &str {
+    let t = if target.len() == 0 { hostTarget() } else { target }
+    if t == "x86_64-windows" { return "x86_64-pc-windows-msvc" }
+    if t == "x86-windows" { return "i686-pc-windows-msvc" }
+    if t == "x86_64-linux" { return "x86_64-unknown-linux-gnu" }
+    if t == "x86-linux" { return "i686-unknown-linux-gnu" }
+    if t == "arm64-macos" { return "arm64-apple-macos11" }
+    if t == "x86_64-macos" { return "x86_64-apple-macos10.15" }
+    return ""
+}
+
+@os("windows")
+@arch("x86_64")
+function hostTarget(): &str { return "x86_64-windows" }
+@os("windows")
+@arch("x86")
+function hostTarget(): &str { return "x86-windows" }
+@os("linux")
+@arch("x86_64")
+function hostTarget(): &str { return "x86_64-linux" }
+@os("linux")
+@arch("x86")
+function hostTarget(): &str { return "x86-linux" }
+@os("macos")
+@arch("arm64")
+function hostTarget(): &str { return "arm64-macos" }
+@os("macos")
+@arch("x86_64")
+function hostTarget(): &str { return "x86_64-macos" }
+
+// clang: on the PATH, or where LLVM's Windows installer puts it.
+function findClang(): string {
+    let windows = fs.isDir("C:/Windows")
+    let file = if windows { "clang.exe" } else { "clang" }
+    let paths = env.get("PATH") or { string.new() }
+    for dir in text.split(paths.text(), if windows { ";" } else { ":" }) {
+        if dir.len() == 0 { continue }
+        var candidate = "{dir}/{file}"
+        if fs.isFile(candidate.text()) { return candidate }
+    }
+    if windows {
+        if fs.isFile("C:/Program Files/LLVM/bin/clang.exe") { return string.from("C:/Program Files/LLVM/bin/clang.exe") }
+        if let local = env.get("LOCALAPPDATA") {
+            var p = "{local.text()}/Programs/llvm/bin/clang.exe"
+            if fs.isFile(p.text()) { return p }
+        }
+    }
+    return string.new()
+}
+
+// `run --color=never FILE [--release] [--debug] [--target T] [-- ARGS]`. The list points
+// into `rel`, `args` and `target`.
+function commandLine(rel: &str, release: bool, debug: bool, args: &List[string], target: &str): List[&str] {
+    var c: List[&str] = List.new()
+    c.pushAll(&["run", "--color=never", rel])
+    if release { c.push("--release") }
+    if debug { c.push("--debug") }
+    if target.len() > 0 {
+        c.push("--target")
+        c.push(target)
+    }
+    if !args.isEmpty() {
+        c.push("--")
+        for i in 0..args.len() { c.push(args.items()[i].text()) }
+    }
+    return c
+}
+
+// `s` with every `part` taken out.
+function without(s: &str, part: &str): string {
+    var out = string.new()
+    var i: usize = 0
+    while i < s.len() {
+        if text.isAt(s, i, part) {
+            i += part.len()
+        } else {
+            out.pushByte(s.bytes()[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+// The file's text, or "" if there is no such file.
+function read(path: &str): string {
+    return fs.readFile(path) or err { string.new() }
+}
+
+// Writes `content` to the file; empty content removes the file instead.
+function write(path: &str, content: &str) {
+    if content.len() > 0 {
+        fs.writeFile(path, content) or err { eprintln("cannot write {path}: {err.message}") }
+    } else if fs.exists(path) {
+        fs.remove(path) or err { eprintln("cannot remove {path}: {err.message}") }
+    }
+}
+
+// Splits like a shell: spaces separate words; '...' keeps everything; "..." keeps all but
+// `\"` and `\\`; outside quotes `\x` is x.
+function shellWords(line: &str): List[string] {
+    var out: List[string] = List.new()
+    let b = line.bytes()
+    var i: usize = 0
+    for {
+        while i < b.len() && text.isSpace(b[i]) { i += 1 }
+        if i >= b.len() { break }
+        var word = string.new()
+        while i < b.len() && !text.isSpace(b[i]) {
+            let c = b[i]
+            if c == '\'' as u8 {
+                i += 1
+                while i < b.len() && b[i] != '\'' as u8 { word.pushByte(b[i]); i += 1 }
+                i += 1
+            } else if c == '"' as u8 {
+                i += 1
+                while i < b.len() && b[i] != '"' as u8 {
+                    if b[i] == '\\' as u8 && i + 1 < b.len() && (b[i + 1] == '"' as u8 || b[i + 1] == '\\' as u8) {
+                        i += 1
+                    }
+                    word.pushByte(b[i])
+                    i += 1
+                }
+                i += 1
+            } else if c == '\\' as u8 && i + 1 < b.len() {
+                word.pushByte(b[i + 1])
+                i += 2
+            } else {
+                word.pushByte(c)
+                i += 1
+            }
+        }
+        out.push(word)
+    }
+    return out
+}
+
+// (kind, value) per token, one per line: drops positions and source text, keeps the values
+// of literals and names.
+function tokenSignature(dump: &str): string {
+    var out = string.new()
+    for line in text.lines(dump) {
+        let parts = text.words(line)
+        if parts.len() < 2 { continue }
+        let kind = parts.at(1)
+        var value = ""
+        if kind == "IntLit" || kind == "FloatLit" {
+            // "= value" is printed only when it differs from the source text.
+            if let at = text.find(line, "  = ") {
+                value = &line[at + 4..]
+            } else if parts.len() > 2 {
+                value = parts.at(2)
+            }
+        } else if kind == "Ident" && parts.len() > 2 {
+            value = parts.at(2)
+        }
+        out.push("{kind} {value}\n")
+    }
+    return out
+}
+
+// The line of each error (`--> file:LINE:COL`). Columns differ: Bangla words have other widths.
+function errorLines(stderr: &str): string {
+    var out = string.new()
+    for line in text.lines(stderr) {
+        if let at = text.find(line, "--> ") {
+            let place = &line[at + 4..]
+            if let colon = text.findLast(place, ":") {
+                let before = &place[0..colon]
+                if let colon2 = text.findLast(before, ":") {
+                    out.push("{&before[colon2 + 1..]}\n")
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Prints the lines that differ (- expected, + actual) with up to 3 unchanged lines around
+// each change, like `diff -u`.
+function showDiff(expected: &str, actual: &str, name: &str) {
+    let a = text.lines(expected)
+    let b = text.lines(actual)
+    let n = a.len()
+    let m = b.len()
+    // common[i * (m + 1) + j]: the longest common run of lines of a[i..] and b[j..].
+    var common: List[u32] = List.withCapacity((n + 1) * (m + 1))
+    for k in 0..(n + 1) * (m + 1) { common.push(0) }
+    var i = n
+    while i > 0 {
+        i -= 1
+        var j = m
+        while j > 0 {
+            j -= 1
+            let v = if a.at(i) == b.at(j) {
+                common.at((i + 1) * (m + 1) + j + 1) + 1
+            } else {
+                let down = common.at((i + 1) * (m + 1) + j)
+                let right = common.at(i * (m + 1) + j + 1)
+                if down >= right { down } else { right }
+            }
+            common.set(i * (m + 1) + j, v)
+        }
+    }
+    // The edit: ' ' same, '-' only in expected, '+' only in actual.
+    var kinds: List[u8] = List.new()
+    var texts: List[&str] = List.new()
+    i = 0
+    var j: usize = 0
+    while i < n || j < m {
+        if i < n && j < m && a.at(i) == b.at(j) {
+            kinds.push(' ' as u8); texts.push(a.at(i)); i += 1; j += 1
+        } else if i < n && (j == m || common.at((i + 1) * (m + 1) + j) >= common.at(i * (m + 1) + j + 1)) {
+            kinds.push('-' as u8); texts.push(a.at(i)); i += 1
+        } else {
+            kinds.push('+' as u8); texts.push(b.at(j)); j += 1
+        }
+    }
+    println("--- expected {name}")
+    println("+++ actual {name}")
+    var changed = false
+    var skipped = false
+    for k, kind in kinds {
+        var near = false
+        let lo = if k >= 3 { k - 3 } else { 0 }
+        let hi = if k + 4 < kinds.len() { k + 4 } else { kinds.len() }
+        for x in lo..hi { if kinds.at(x) != ' ' as u8 { near = true } }
+        if near {
+            if skipped { println("@@ ... @@") }
+            skipped = false
+            println("{if kind == '-' as u8 { "-" } else if kind == '+' as u8 { "+" } else { " " }}{texts.at(k)}")
+            if kind != ' ' as u8 { changed = true }
+        } else {
+            skipped = true
+        }
+    }
+    if !changed { println("(the texts differ only in line endings or the last line break)") }
+}
+
+// bnl's messages as bnl0 prints them: a line that starts with "bnl: " starts with "bnl0: ".
+function asBnl0(err: string): string {
+    let b = err.bytes()
+    var out = string.withCapacity(b.len() + 8)
+    var i: usize = 0
+    while i < b.len() {
+        if (i == 0 || b[i - 1] == '\n' as u8) && text.startsWith(&err.text()[i..], "bnl: ") {
+            out.push("bnl0: ")
+            i += 5
+        } else {
+            out.pushByte(b[i])
+            i += 1
+        }
+    }
+    return out
+}

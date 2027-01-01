@@ -1,0 +1,28 @@
+error: a constant's value must be computable while compiling
+ --> tests/ui/const_errors.bnl:5:32
+  |
+5 | const ARRAY_CALL: [2]i32 = [1, notConstant()]
+  |                                ^^^^^^^^^^^^^
+  = help: use numbers, `true`/`false`, characters, text, arrays of these, other constants, operators and `as`; use `let` for other values
+
+error: mismatched types: expected `[3]u8`, found `[2]u8`
+ --> tests/ui/const_errors.bnl:6:28
+  |
+6 | const ARRAY_SHORT: [3]u8 = [1, 2]
+  |                            ^^^^^^ this is `[2]u8`
+
+error: the number 300 does not fit in `u8`
+ --> tests/ui/const_errors.bnl:7:32
+  |
+7 | const ARRAY_RANGE: [2]u8 = [1, 300]
+  |                                ^^^
+  = note: `u8` holds 0 to 255
+
+error: a constant's value must be computable while compiling
+ --> tests/ui/const_errors.bnl:8:21
+  |
+8 | const TEXT_JOINED = "a{ARRAY_SHORT[0]}"
+  |                     ^^^^^^^^^^^^^^^^^^^
+  = help: use numbers, `true`/`false`, characters, text, arrays of these, other constants, operators and `as`; use `let` for other values
+
+bnl0: 4 errors

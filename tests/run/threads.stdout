@@ -1,0 +1,5 @@
+cores ok true
+sum 499999500000
+parts 499999500000
+mutex 80000 atomic 80000
+received 15

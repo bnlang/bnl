@@ -1,0 +1,27 @@
+error: `@intrinsic` can only be used in the library
+ --> tests/ui/library_errors.bnl:8:10
+  |
+8 | function sizeOf2[T](): usize
+  |          ^^^^^^^
+
+error: `sliceOf` works on raw memory, so calling it is unsafe
+  --> tests/ui/library_errors.bnl:12:13
+   |
+12 |     let p = mem.sliceOf(0 as *const i32, 0)
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: wrap the call in `unsafe { ... }`
+
+error: field `data` of `List` is private to module `list`
+  --> tests/ui/library_errors.bnl:15:18
+   |
+15 |     let raw = xs.data
+   |                  ^^^^
+   = help: it is internal to the library; use its public functions
+
+error: cannot find function `preludeWrite`
+  --> tests/ui/library_errors.bnl:16:5
+   |
+16 |     preludeWrite("x".bytes())
+   |     ^^^^^^^^^^^^
+
+bnl0: 4 errors

@@ -1,0 +1,104 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The `[package]` table of `bnl.toml` (name, version, description, product, company, copyright, icon): the
+// details shown for a built program (Windows: Properties → Details). Other keys are ignored.
+
+import core.text
+import alloc.list { List }
+import std.fs
+import app.basic.path
+
+public struct Package {
+    public found: bool          // false: no bnl.toml (all fields empty)
+    public name: string
+    public version: string
+    public description: string
+    public product: string
+    public copyright: string
+    public company: string
+    public icon: string         // Windows: the program's .ico file, joined to bnl.toml's folder; or ""
+    public error: string        // why bnl.toml could not be read, or ""
+
+}
+
+// Reads `bnl.toml` in the folder of the main file `input`. A missing file is not an error
+// (`found` is false); a file that cannot be read or understood sets `error`.
+public function readPackage(input: &str): Package {
+    var p = Package { found: false, name: string.new(), version: string.new(), description: string.new(),
+                      product: string.new(), copyright: string.new(), company: string.new(),
+                      icon: string.new(), error: string.new() }
+    var file = path.join(path.parent(input), "bnl.toml")
+    if !fs.exists(file.text()) {
+        return p
+    }
+    p.found = true
+    var source = fs.readFile(file.text()) or err {
+        p.error.push("cannot read {file.text()}: {err.message}")
+        return p
+    }
+    readPackageText(&mut p, source.text(), file.text())
+    return p
+}
+
+// The `[package]` table of the bnl.toml text `source` (read from `file`, for messages and
+// the icon's path).
+public function packageOf(source: &str, file: &str): Package {
+    var p = Package { found: true, name: string.new(), version: string.new(), description: string.new(),
+                      product: string.new(), copyright: string.new(), company: string.new(),
+                      icon: string.new(), error: string.new() }
+    readPackageText(&mut p, source, file)
+    return p
+}
+
+function readPackageText(p: &mut Package, source: &str, file: &str) {
+    var table = string.new()
+    var lineNumber = 0
+    for raw in text.lines(source) {
+        lineNumber += 1
+        let line = text.trim(raw)
+        if line.len() == 0 || text.startsWith(line, "#") { continue }
+        if text.startsWith(line, "[") {
+            table.clear()
+            if text.endsWith(line, "]") { table.push(text.trim(&line[1..line.len() - 1])) }
+            continue
+        }
+        if table.text() != "package" { continue }
+        // key = "value"
+        var eq: usize = 0
+        if let at = text.find(line, "=") {
+            eq = at
+        } else {
+            p.error.push("{file}:{lineNumber}: expected `key = \"value\"`")
+            break
+        }
+        let key = text.trim(&line[0..eq])
+        let value = text.trim(&line[eq + 1..])
+        if value.len() < 2 || !text.startsWith(value, "\"") || !text.endsWith(value, "\"") {
+            p.error.push("{file}:{lineNumber}: the value of `{key}` must be text in quotes")
+            break
+        }
+        let v = &value[1..value.len() - 1]
+        if key == "name" {
+            set(&mut p.name, v)
+        } else if key == "version" {
+            set(&mut p.version, v)
+        } else if key == "description" {
+            set(&mut p.description, v)
+        } else if key == "product" {
+            set(&mut p.product, v)
+        } else if key == "copyright" {
+            set(&mut p.copyright, v)
+        } else if key == "company" {
+            set(&mut p.company, v)
+        } else if key == "icon" { // relative to bnl.toml's folder
+            var full = path.join(path.parent(file), v)
+            set(&mut p.icon, full.text())
+        }
+    }
+}
+
+function set(field: &mut string, value: &str) {
+    field.clear()
+    field.push(value)
+}

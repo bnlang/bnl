@@ -1,0 +1,8 @@
+// A `{` in a string starts a value (`{name}`); a literal brace is written `{{` / `}}`.
+// A `{` that is not closed on its line gets one error, not a cascade.
+
+function main() {
+    let open = if true { "{" } else { "[" }
+    let close = "}"
+    let fine = "{{ok}}"
+}

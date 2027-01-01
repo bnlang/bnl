@@ -1,0 +1,36 @@
+error: cannot find `cout` here
+  --> tests/ui/similar_names.bnl:12:15
+   |
+12 |     println("{cout}")
+   |               ^^^^
+   = help: did you mean `count`?
+
+error: module `fs` has no `readFil`
+  --> tests/ui/similar_names.bnl:13:16
+   |
+13 |     let t = fs.readFil("x")
+   |                ^^^^^^^
+   = help: did you mean `readFile`?
+
+error: a value of type `User` has no method `gret`
+  --> tests/ui/similar_names.bnl:15:7
+   |
+15 |     u.gret()
+   |       ^^^^
+   = help: did you mean `greet`?
+
+error: a value of type `string` has no method `lenght`
+  --> tests/ui/similar_names.bnl:17:17
+   |
+17 |     println("{s.lenght()}")
+   |                 ^^^^^^
+   = help: did you mean `len`?
+
+error: cannot find `nothingLikeIt` here
+  --> tests/ui/similar_names.bnl:18:15
+   |
+18 |     println("{nothingLikeIt}")
+   |               ^^^^^^^^^^^^^
+   = help: declare it first, e.g. `let nothingLikeIt = ...`
+
+bnl0: 5 errors

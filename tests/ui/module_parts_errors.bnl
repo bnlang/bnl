@@ -1,0 +1,10 @@
+// Private items of a module in several files are still private to other files.
+
+import app.modules.box
+import app.modules.box.inner { Box }
+
+function main() {
+    let b = box.Box.new()
+    let h = b.hidden
+    let s = box.secret()
+}

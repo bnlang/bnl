@@ -1,0 +1,540 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// `bnl bind HEADER`: a C header's declarations as Bnlang (`extern "C"` functions,
+// `@repr("C")` structs, constants), for one target. What Bnlang cannot say is left out with a
+// comment. The Binder's functions are in bind/: declarations, layout, output.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.basic.path
+import app.codegen.target { Target }
+import app.bind.ctoken { Tok, Names, C_IDENT, C_NUMBER, C_STRING, C_CHAR, C_PUNCT, C_PRAGMA, C_END, isDigit }
+import app.bind.preprocess { Pre, levelOf, applyBinary, parseCInt, charValue }
+import core.text
+import app.bind.bind.declarations
+import app.bind.bind.layout
+import app.bind.bind.output
+
+public struct Bound {
+    public text: string             // the Bnlang file
+    public warnings: List[string]
+    public functions: u32
+    public structs: u32
+    public constants: u32
+    public skipped: u32
+}
+
+// Binds `header` (with `includeDirs` (-I) and `defines` (-D)) for `target`; `link`: the
+// library the functions are in (`@link`), or "".
+public function bindHeader(header: &str, target: &Target, link: &str, includeDirs: List[string], defines: &[]&str): Bound {
+    var pre = Pre.new(includeDirs, path.parent(header))
+    predefine(&mut pre, target)
+    for d in defines { pre.define(d) }
+    pre.run(header)
+
+    var b = Binder.new(&mut pre, target)
+    b.declarations()
+    var out = Bound { text: string.new(), warnings: List.new(), functions: 0, structs: 0, constants: 0, skipped: 0 }
+    for w in b.pre.warnings { out.warnings.push(string.from(w.text())) }
+    for w in b.warnings { out.warnings.push(string.from(w.text())) }
+    b.write(&mut out, header, link)
+    return out
+}
+
+// What C compilers define for the target (only what headers commonly test).
+function predefine(pre: &mut Pre, t: &Target) {
+    for d in ["__STDC__", "__STDC_VERSION__=201112L", "__STDC_HOSTED__", "__BNL_BIND__", "__CHAR_BIT__=8"] { pre.define(d) }
+    var ptr = "__SIZEOF_POINTER__={t.pointerBits / 8}"
+    pre.define(ptr.text())
+    // what <stdint.h>, <limits.h>, <stddef.h> and <stdbool.h> give (bind does not read them)
+    for d in ["INT8_MIN=(-128)", "INT8_MAX=127", "UINT8_MAX=255", "INT16_MIN=(-32768)", "INT16_MAX=32767",
+              "UINT16_MAX=65535", "INT32_MIN=(-2147483647-1)", "INT32_MAX=2147483647", "UINT32_MAX=4294967295u",
+              "INT64_MIN=(-9223372036854775807LL-1)", "INT64_MAX=9223372036854775807LL",
+              "UINT64_MAX=18446744073709551615ULL", "CHAR_BIT=8", "SCHAR_MIN=(-128)", "SCHAR_MAX=127",
+              "UCHAR_MAX=255", "SHRT_MIN=(-32768)", "SHRT_MAX=32767", "USHRT_MAX=65535", "INT_MIN=(-2147483647-1)",
+              "INT_MAX=2147483647", "UINT_MAX=4294967295u", "LLONG_MIN=(-9223372036854775807LL-1)",
+              "LLONG_MAX=9223372036854775807LL", "ULLONG_MAX=18446744073709551615ULL", "NULL=((void*)0)",
+              "true=1", "false=0", "__bool_true_false_are_defined=1", "INT8_C(x)=x", "INT16_C(x)=x",
+              "INT32_C(x)=x", "INT64_C(x)=x##LL", "UINT8_C(x)=x", "UINT16_C(x)=x", "UINT32_C(x)=x##u",
+              "UINT64_C(x)=x##ULL", "INTMAX_C(x)=x##LL", "UINTMAX_C(x)=x##ULL"] { pre.define(d) }
+    let wide = t.pointerBits == 64
+    let longWide = wide && t.os != "windows"
+    pre.define(if longWide { "LONG_MAX=9223372036854775807L" } else { "LONG_MAX=2147483647L" })
+    pre.define(if longWide { "LONG_MIN=(-9223372036854775807L-1)" } else { "LONG_MIN=(-2147483647L-1)" })
+    pre.define(if longWide { "ULONG_MAX=18446744073709551615UL" } else { "ULONG_MAX=4294967295UL" })
+    pre.define(if wide { "SIZE_MAX=18446744073709551615ULL" } else { "SIZE_MAX=4294967295u" })
+    pre.define(if wide { "INTPTR_MAX=9223372036854775807LL" } else { "INTPTR_MAX=2147483647" })
+    pre.define(if wide { "UINTPTR_MAX=18446744073709551615ULL" } else { "UINTPTR_MAX=4294967295u" })
+    if t.os == "windows" {
+        pre.define("_WIN32")
+        if t.arch == "x86_64" {
+            pre.define("_WIN64")
+            pre.define("_M_X64=100")
+            pre.define("_M_AMD64=100")
+        } else {
+            pre.define("_M_IX86=600")
+        }
+    } else {
+        if t.os == "linux" {
+            for d in ["__linux__", "__linux", "__gnu_linux__", "__unix__", "__unix", "__ELF__"] { pre.define(d) }
+        } else if t.os == "macos" {
+            for d in ["__APPLE__", "__MACH__"] { pre.define(d) }
+        }
+        if t.pointerBits == 64 {
+            pre.define("__LP64__")
+            pre.define("_LP64")
+        }
+    }
+    if t.arch == "x86_64" {
+        pre.define("__x86_64__")
+        pre.define("__amd64__")
+    } else if t.arch == "x86" {
+        pre.define("__i386__")
+    } else if t.arch == "arm64" {
+        pre.define("__aarch64__")
+        pre.define("__arm64__")
+        if t.os == "linux" { pre.define("__CHAR_UNSIGNED__") }
+    }
+}
+
+// ---- C types -------------------------------------------------------------------------------
+
+const K_VOID: u32 = 0
+const K_INT: u32 = 1
+const K_FLOAT: u32 = 2
+const K_BOOL: u32 = 3
+const K_PTR: u32 = 4
+const K_ARRAY: u32 = 5
+const K_FUNC: u32 = 6
+const K_RECORD: u32 = 7
+const K_NAMED: u32 = 8       // a type name bind does not know (from a header it did not read)
+const K_UNSUPPORTED: u32 = 9 // `name`: why
+
+const SIZE_PLAIN: u32 = 0
+const SIZE_USIZE: u32 = 1
+const SIZE_ISIZE: u32 = 2
+
+struct CType {
+    kind: u32
+    bits: u32         // Int, Float
+    signed: bool      // Int
+    plainChar: bool   // Int: `char` (neither signed nor unsigned)
+    size: u32         // Int: SIZE_* (size_t is usize)
+    of: u32           // Ptr: what it points to; Array: the element; Func: the result
+    count: i64        // Array: the length (-1: not given)
+    params: u32       // Func: in Binder.paramTypes (and paramNames)
+    paramCount: u32
+    variadic: bool    // Func
+    stdcall: bool     // Func: __stdcall
+    record: u32       // Record
+    isConst: bool
+    name: u32         // Named: its name; Unsupported: why; Int: an enum's name (or 0)
+}
+
+function blank(kind: u32): CType {
+    return CType { kind, bits: 0, signed: true, plainChar: false, size: SIZE_PLAIN, of: 0, count: -1, params: 0,
+                   paramCount: 0, variadic: false, stdcall: false, record: 0, isConst: false, name: 0 }
+}
+
+struct Record {
+    name: u32         // the Bnlang name (0: none yet)
+    tag: u32          // `struct TAG`
+    isUnion: bool
+    fields: u32       // in Binder.fields
+    fieldCount: u32
+    defined: bool
+    bound: bool       // defined in a bound file
+    why: u32          // why it cannot be a Bnlang struct (bit fields, packed), or 0
+    used: bool        // needed by what is bound
+    pack: u32         // #pragma pack in effect (0: none)
+    file: u32
+    line: u32
+}
+
+struct Field {
+    name: u32
+    ty: u32
+    bits: i32         // a bit field's width, or -1
+}
+
+struct Enumerator {
+    name: u32
+    value: i64
+    owner: u32        // Binder.enums
+}
+
+struct EnumInfo {
+    name: u32
+    bound: bool
+    first: u32        // in Binder.enumerators
+    count: u32
+}
+
+struct Function {
+    name: u32
+    ty: u32
+    bound: bool
+    isStatic: bool
+    file: u32
+    line: u32
+}
+
+// What came before a declarator: `static const unsigned long`.
+struct Specs {
+    ty: u32
+    isTypedef: bool
+    isStatic: bool
+    isExtern: bool
+    stdcall: bool
+}
+
+// A declarator's name and type.
+struct Decl {
+    name: u32
+    ty: u32
+    stdcall: bool
+}
+
+struct Binder {
+    pre: &mut Pre
+    target: &Target
+    toks: List[Tok]
+    pos: usize
+    types: List[CType]
+    paramTypes: List[u32]
+    paramNames: List[u32]
+    records: List[Record]
+    fields: List[Field]
+    enums: List[EnumInfo]
+    enumerators: List[Enumerator]
+    enumValues: Map[u32, i64]
+    functions: List[Function]
+    typedefs: Map[u32, u32]
+    tags: Map[u32, u32]          // struct/union tag → record
+    enumTags: Map[u32, u32]      // enum tag → type
+    packStack: List[u32]
+    pack: u32
+    warnings: List[string]
+    evalFailed: bool             // the constant expression could not be worked out
+    evalUnsigned: bool           // ... and it is unsigned
+    evalWide: bool               // ... and 64 bits (else C's int: 32)
+    stdcallSeen: bool            // a __stdcall in the last specifiers or declarator
+
+    function new(pre: &mut Pre, target: &Target): Binder {
+        var toks: List[Tok] = List.new()
+        toks.pushAll(pre.out.items())
+        var b = Binder { pre, target, toks, pos: 0, types: List.new(), paramTypes: List.new(), paramNames: List.new(),
+                         records: List.new(), fields: List.new(), enums: List.new(), enumerators: List.new(),
+                         enumValues: Map.new(), functions: List.new(), typedefs: Map.new(), tags: Map.new(),
+                         enumTags: Map.new(), packStack: List.new(), pack: 0, warnings: List.new(),
+                         evalFailed: false, evalUnsigned: false, evalWide: false, stdcallSeen: false }
+        b.types.push(blank(K_VOID)) // 0: void
+        b.records.push(Record { name: 0, tag: 0, isUnion: false, fields: 0, fieldCount: 0, defined: false, bound: false,
+                                why: 0, used: false, pack: 0, file: 0, line: 0 }) // 0: none
+        return b
+    }
+
+    // ---- tokens ---------------------------------------------------------------------------
+
+    function peek(self): Tok { return self.toks.at(self.pos) }
+    function peekAt(self, k: usize): Tok {
+        let i = self.pos + k
+        return if i < self.toks.len() { self.toks.at(i) } else { self.toks.at(self.toks.len() - 1) }
+    }
+    function next(mut self): Tok {
+        let t = self.toks.at(self.pos)
+        if t.kind != C_END { self.pos += 1 }
+        return t
+    }
+    function word(self, t: Tok): &str { return self.pre.names.text(t.name) }
+    function at(self, s: &str): bool {
+        let t = self.peek()
+        return (t.kind == C_PUNCT || t.kind == C_IDENT) && self.word(t) == s
+    }
+    function atEnd(self): bool { return self.peek().kind == C_END }
+    function take(mut self, s: &str): bool {
+        if self.at(s) {
+            self.pos += 1
+            return true
+        }
+        return false
+    }
+
+    // Past balanced brackets starting at the current `(`, `[` or `{`.
+    function skipGroup(mut self) {
+        var depth = 0
+        while !self.atEnd() {
+            let t = self.next()
+            if t.kind == C_PUNCT {
+                let w = self.word(t)
+                if w == "(" || w == "[" || w == "{{" { depth += 1 }
+                if w == ")" || w == "]" || w == "}}" {
+                    depth -= 1
+                    if depth <= 0 { return }
+                }
+            }
+        }
+    }
+
+    // __attribute__((...)), __declspec(...), __asm__("..."), _Alignas(...) and the like.
+    function skipAttributes(mut self): bool {
+        var any = false
+        while true {
+            let t = self.peek()
+            if t.kind != C_IDENT { return any }
+            let w = self.word(t)
+            if w == "__attribute__" || w == "__attribute" || w == "__declspec" || w == "__asm__" || w == "__asm" ||
+               w == "asm" || w == "_Alignas" || w == "alignas" || w == "__pragma" || w == "_Pragma" ||
+               w == "__deprecated_msg" || w == "__AVAILABILITY_INTERNAL" {
+                self.next()
+                if self.at("(") { self.skipGroup() }
+                any = true
+            } else if self.at("[") && self.peekAt(1).kind == C_PUNCT && self.word(self.peekAt(1)) == "[" {
+                self.skipGroup() // [[attribute]]
+                any = true
+            } else {
+                return any
+            }
+        }
+        return any
+    }
+
+    function warn(mut self, at: Tok, message: &str) {
+        var f = string.new()
+        if (at.file as usize) < self.pre.files.len() { f.push(self.pre.files.items()[at.file as usize].text()) }
+        self.warnings.push("{f.text()}:{at.line}: {message}")
+    }
+
+    function isBound(self, t: Tok): bool {
+        return (t.file as usize) < self.pre.bound.len() && self.pre.bound.at(t.file as usize)
+    }
+
+    // ---- types ----------------------------------------------------------------------------
+
+    function add(mut self, t: CType): u32 {
+        self.types.push(t)
+        return (self.types.len() - 1) as u32
+    }
+
+    function intType(mut self, bits: u32, signed: bool): u32 {
+        var t = blank(K_INT)
+        t.bits = bits
+        t.signed = signed
+        return self.add(t)
+    }
+
+    function sizeType(mut self, signed: bool): u32 {
+        var t = blank(K_INT)
+        t.bits = self.target.pointerBits
+        t.signed = signed
+        t.size = if signed { SIZE_ISIZE } else { SIZE_USIZE }
+        return self.add(t)
+    }
+
+    function pointerTo(mut self, of: u32): u32 {
+        var t = blank(K_PTR)
+        t.of = of
+        return self.add(t)
+    }
+
+    function unsupported(mut self, why: &str): u32 {
+        var t = blank(K_UNSUPPORTED)
+        t.name = self.pre.names.id(why)
+        return self.add(t)
+    }
+
+    function named(mut self, name: u32): u32 {
+        var t = blank(K_NAMED)
+        t.name = name
+        return self.add(t)
+    }
+
+    function withConst(mut self, ty: u32): u32 {
+        var t = self.types.at(ty as usize)
+        if t.isConst { return ty }
+        t.isConst = true
+        return self.add(t)
+    }
+
+    // C's plain `char` is unsigned on ARM Linux (signed on Windows, macOS and x86).
+    function unsignedChar(self): bool { return self.target.os == "linux" && (self.target.arch == "arm64" || self.target.arch == "arm") }
+
+    function longBits(self): u32 { return if self.target.os == "windows" { 32 } else { self.target.pointerBits } }
+
+    // The standard types bind knows without their headers; 0 (void) if `name` is none.
+    function standardType(mut self, name: &str): u32 {
+        if name == "int8_t" || name == "__int8_t" { return self.intType(8, true) }
+        if name == "int16_t" || name == "__int16_t" { return self.intType(16, true) }
+        if name == "int32_t" || name == "__int32_t" { return self.intType(32, true) }
+        if name == "int64_t" || name == "__int64_t" || name == "intmax_t" || name == "off_t" || name == "time_t" ||
+           name == "off64_t" { return self.intType(64, true) }
+        if name == "uint8_t" || name == "__uint8_t" { return self.intType(8, false) }
+        if name == "uint16_t" || name == "__uint16_t" || name == "char16_t" { return self.intType(16, false) }
+        if name == "uint32_t" || name == "__uint32_t" || name == "char32_t" { return self.intType(32, false) }
+        if name == "uint64_t" || name == "__uint64_t" || name == "uintmax_t" { return self.intType(64, false) }
+        if name == "size_t" || name == "uintptr_t" || name == "rsize_t" { return self.sizeType(false) }
+        if name == "ssize_t" || name == "intptr_t" || name == "ptrdiff_t" { return self.sizeType(true) }
+        if name == "wchar_t" { return if self.target.os == "windows" { self.intType(16, false) } else { self.intType(32, !self.unsignedChar()) } }
+        if name == "bool" { return self.add(blank(K_BOOL)) }
+        if name == "va_list" || name == "__builtin_va_list" || name == "__gnuc_va_list" { return self.unsupported("va_list") }
+        if self.target.os == "windows" {
+            if name == "BYTE" || name == "UCHAR" || name == "BOOLEAN" || name == "UINT8" { return self.intType(8, false) }
+            if name == "CHAR" || name == "INT8" { return self.intType(8, true) }
+            if name == "WORD" || name == "USHORT" || name == "WCHAR" || name == "UINT16" { return self.intType(16, false) }
+            if name == "SHORT" || name == "INT16" { return self.intType(16, true) }
+            if name == "DWORD" || name == "UINT" || name == "ULONG" || name == "UINT32" || name == "DWORD32" { return self.intType(32, false) }
+            if name == "BOOL" || name == "INT" || name == "LONG" || name == "INT32" || name == "HRESULT" { return self.intType(32, true) }
+            if name == "LONGLONG" || name == "INT64" || name == "LONG64" { return self.intType(64, true) }
+            if name == "ULONGLONG" || name == "UINT64" || name == "DWORD64" || name == "ULONG64" || name == "QWORD" { return self.intType(64, false) }
+            if name == "SIZE_T" || name == "ULONG_PTR" || name == "UINT_PTR" || name == "DWORD_PTR" { return self.sizeType(false) }
+            if name == "SSIZE_T" || name == "LONG_PTR" || name == "INT_PTR" { return self.sizeType(true) }
+            if name == "HANDLE" || name == "LPVOID" || name == "PVOID" || name == "HMODULE" || name == "HINSTANCE" ||
+               name == "HWND" || name == "HDC" || name == "FARPROC" { return self.pointerTo(0) }
+            if name == "LPCSTR" || name == "PCSTR" || name == "LPSTR" || name == "PSTR" {
+                let c = self.charType()
+                let pointee = if name == "LPSTR" || name == "PSTR" { c } else { self.withConst(c) }
+                return self.pointerTo(pointee)
+            }
+            if name == "LPCWSTR" || name == "PCWSTR" || name == "LPWSTR" || name == "PWSTR" {
+                let w = self.intType(16, false)
+                let pointee = if name == "LPWSTR" || name == "PWSTR" { w } else { self.withConst(w) }
+                return self.pointerTo(pointee)
+            }
+            if name == "LPCVOID" {
+                let v = self.withConst(0)
+                return self.pointerTo(v)
+            }
+        }
+        return 0
+    }
+
+    function charType(mut self): u32 {
+        var t = blank(K_INT)
+        t.bits = 8
+        t.plainChar = true
+        return self.add(t)
+    }
+}
+
+// ---- helpers --------------------------------------------------------------------------------
+
+const TYPE_WORDS: [32]&str = [
+    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool", "bool",
+    "struct", "union", "enum", "const", "volatile", "__int64", "__int128", "__int32", "__int16", "__int8",
+    "__signed__", "__const", "_Complex", "restrict", "__restrict", "_Atomic", "__extension__", "__signed",
+    "__volatile__", "_Float16", "__float128",
+]
+
+function isStandardName(w: &str): bool {
+    for n in STANDARD_NAMES {
+        if n == w { return true }
+    }
+    return false
+}
+
+const STANDARD_NAMES: [24]&str = [
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "size_t", "ssize_t",
+    "intptr_t", "uintptr_t", "ptrdiff_t", "intmax_t", "uintmax_t", "wchar_t", "char16_t", "char32_t", "off_t",
+    "time_t", "va_list", "__builtin_va_list", "rsize_t", "off64_t",
+]
+
+// Bnlang's keywords and type names: not usable as names.
+function isReserved(name: &str): bool {
+    for k in RESERVED {
+        if k == name { return true }
+    }
+    return false
+}
+
+const RESERVED: [55]&str = [
+    "function", "let", "var", "const", "static", "struct", "enum", "interface", "implement", "type", "public",
+    "import", "if", "else", "match", "for", "in", "while", "break", "continue", "return",
+    "true", "false", "null", "mut", "move", "self", "Self", "super", "as", "unsafe", "extern", "where",
+    "async", "await", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize",
+    "int", "uint", "byte", "float", "f32", "f64", "bool", "string",
+]
+
+function contains(list: &List[string], name: &str): bool {
+    for s in list {
+        if s.text() == name { return true }
+    }
+    return false
+}
+
+// `v` cut to `bits` bits (sign-extended if `signed`).
+function truncate(v: i64, bits: u32, signed: bool): i64 {
+    if bits >= 64 { return v }
+    let mask = ((1 as u64) << (bits as u64)) - 1
+    var u = (v as u64) & mask
+    if signed && ((u >> (bits as u64 - 1)) & 1) == 1 { u = u | (mask ^ 18446744073709551615) }
+    return u as i64
+}
+
+function isFloatLiteral(s: &str): bool {
+    let hex = text.startsWith(s, "0x") || text.startsWith(s, "0X")
+    for c in s.bytes() {
+        if c == '.' as u8 { return true }
+        if !hex && (c == 'e' as u8 || c == 'E' as u8) { return true }
+        if hex && (c == 'p' as u8 || c == 'P' as u8) { return true }
+    }
+    return false
+}
+
+// A C floating-point literal as Bnlang writes it ("1.", ".5f", "2e3" → "1.0", "0.5", "2.0e3");
+// "" for hexadecimal ones.
+function floatText(s: &str): string {
+    if text.startsWith(s, "0x") || text.startsWith(s, "0X") { return string.new() }
+    var digits = string.new()
+    for c in s.bytes() {
+        if c == 'f' as u8 || c == 'F' as u8 || c == 'l' as u8 || c == 'L' as u8 { continue }
+        digits.pushByte(c)
+    }
+    var out = string.new()
+    let d = digits.text()
+    var k: usize = 0
+    if d.len() > 0 && d.bytes()[0] == '.' as u8 { out.push("0") }
+    var seenDot = false
+    while k < d.len() {
+        let c = d.bytes()[k]
+        if c == 'e' as u8 || c == 'E' as u8 {
+            if !seenDot { out.push(".0") }
+            seenDot = true
+        }
+        if c == '.' as u8 {
+            seenDot = true
+            out.pushByte(c)
+            if k + 1 >= d.len() || !isDigit(d.bytes()[k + 1]) { out.push("0") }
+            k += 1
+            continue
+        }
+        out.pushByte(c)
+        k += 1
+    }
+    if !seenDot { out.push(".0") }
+    return out
+}
+
+// The inside of a C string literal, written into a Bnlang one; false if Bnlang cannot say it.
+function cString(inner: &str, out: &mut string): bool {
+    let b = inner.bytes()
+    var k: usize = 0
+    while k < b.len() {
+        let c = b[k]
+        if c == '\\' as u8 && k + 1 < b.len() {
+            let e = b[k + 1]
+            k += 2
+            if e == 'n' as u8 { out.push("\\n") } else if e == 't' as u8 { out.push("\\t") } else if e == 'r' as u8 { out.push("\\r") } else if e == '\\' as u8 { out.push("\\\\") } else if e == '"' as u8 { out.push("\\\"") } else if e == '\'' as u8 { out.push("'") } else if e == '0' as u8 && (k >= b.len() || !isDigit(b[k])) { out.push("\\0") } else { return false }
+            continue
+        }
+        if c == '{' as u8 { out.push("{{{{") } else if c == '}' as u8 { out.push("}}}}") } else if c < 32 { return false } else { out.pushByte(c) }
+        k += 1
+    }
+    return true
+}
+
+// An integer as Bnlang reads it (the smallest i64 cannot be written as one literal).
+function intText(v: i64): string {
+    if v == -9223372036854775807 - 1 { return string.from("-9223372036854775807 - 1") }
+    return "{v}"
+}

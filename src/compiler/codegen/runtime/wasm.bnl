@@ -1,0 +1,6 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// WebAssembly (wasm32-wasi) needs no assembly from bnl: the runtime or the web page gives the
+// system through WASI. codegen.bnl makes `_start` and the heap's functions in LLVM IR
+// (wasmStart), and web.bnl writes the page's runner (app.js) for the browser.

@@ -1,0 +1,70 @@
+// exit: 101
+// List[T] from the library (alloc.list): heap memory, growth, insert/remove, slices,
+// lists of structs and of lists; the last line stops the program with a panic (101).
+
+import alloc.list { List }
+import core.mem
+
+struct Point { x: i32, y: i32 }
+
+function main() {
+    var nums: List[i64] = List.new()
+    for i in 0..1000 { nums.push(i as i64) }
+    var sum: i64 = 0
+    for i in 0..nums.len() { sum += nums.at(i) }
+    printInt(sum)
+    println("")
+
+    nums.insert(0, -5)
+    let removed = nums.remove(1)
+    printInt(nums.at(0) + removed)
+    println("")
+    if let top = nums.pop() { printInt(top) }
+    println("")
+    // insert/remove moved every item (memmove both ways): the rest must be intact.
+    var check: i64 = 0
+    for i in 0..nums.len() { check += nums.at(i) }
+    printInt(check) // 499500 - 0 - 999 - 5
+    println("")
+
+    var words = List.new()
+    words.push("Ada")
+    words.push("Grace")
+    words.push("Linus")
+    let view = words.items()
+    for i in 0..view.len() {
+        print(view[i])
+        print(" ")
+    }
+    println("")
+
+    var points: List[Point] = List.withCapacity(2)
+    points.push(Point { x: 1, y: 2 })
+    points.push(Point { x: 3, y: 4 })
+    points.push(Point { x: 5, y: 6 })
+    points.set(1, Point { x: 30, y: 40 })
+    var total = 0
+    for i in 0..points.len() { total += points.at(i).x + points.at(i).y }
+    printInt(total as i64)
+    println("")
+    printInt(mem.sizeOf[Point]() as i64)
+    println("")
+
+    var grid: List[List[u8]] = List.new()
+    for r in 0..3 {
+        var row: List[u8] = List.new()
+        for c in 0..4 { row.push((r * 4 + c) as u8) }
+        grid.push(row)
+    }
+    printInt(grid.items()[2].at(3) as i64)
+    println("")
+
+    var empty: List[i32] = List.new()
+    if empty.pop() == null { println("empty") }
+    printInt(empty.items().len() as i64)
+    println("")
+    nums.free()
+    words.free()
+    points.free()
+    empty.at(3)
+}

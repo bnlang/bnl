@@ -1,0 +1,21 @@
+crc32 3421780262 adler32 300286872
+level 0: round trips true, smaller true
+level 1: round trips true, smaller true
+level 4: round trips true, smaller true
+level 6: round trips true, smaller true
+level 9: round trips true, smaller true
+zlib: 23 bytes
+gzip: Bnlang
+empty: 23 bytes -> 0
+damaged: invalid data
+not gzip data
+2 MB of zeros: true
+deflate: the output is over the limit
+zip: the entry ../evil would be written outside the folder
+hello.txt: 19 bytes, method 0, folder false
+data/sample.bin: 60000 bytes, method 8, folder false
+empty/: 0 bytes, method 0, folder true
+বাংলা.txt: 10 bytes, method 0, folder false
+Hello from Bnlang!
+sample same: true
+zip: no entry nope

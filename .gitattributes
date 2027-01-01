@@ -1,0 +1,8 @@
+# Line endings are LF on every system. A multi-line string in a .bnl file is compiled as
+# written, so CRLF line endings (Git's default on Windows) would change the compiled program,
+# and a bnl built from a checkout would not match the release.
+* text=auto eol=lf
+*.exe binary
+*.dll binary
+*.lib binary
+*.zip binary

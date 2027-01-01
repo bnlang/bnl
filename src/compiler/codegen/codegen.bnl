@@ -1,0 +1,400 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation: MIR -> LLVM IR (LLVM-C API) -> an object file. Every MIR local gets stack
+// space, which LLVM turns into registers; generic functions are made per type arguments.
+// The Codegen's functions are in codegen/: program, types, functions, coroutines, values,
+// cleanup, statements, closures.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.llvm.llvm { c, fromC }
+import app.llvm.llvm as ll
+import app.ast.ast { Ast, NONE, Range, BinaryOp, SelfKind, CLOSURE_NONE, Span }
+import app.hir.hir { Hir }
+import app.resolve.load { Program, LIBRARY_PREFIX }
+import app.types.types { Kind, UNIT, NEVER, BOOL, I32, U8, USIZE, CHAR }
+import app.types.check { Checker, Subst, ConstValue, CAPTURE_MOVE, irqNumber }
+import app.mir.mir { Body, Proj, Operand, ConstKind, Constant, Rvalue, StatementKind, Callee, Terminator,
+                     ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_SWAP, VOLATILE_LOAD, VOLATILE_STORE,
+                     CORO_RESUME, CORO_DONE, CORO_DESTROY, CORO_PROMISE }
+import app.mir.build { Builder }
+import app.codegen.target { Target }
+import app.codegen.header { cHeader }
+import core.text
+import std.env
+import std.fs
+import app.basic.path
+import app.basic.sha256 { sha256Hex }
+import app.package.store { cacheRoot }
+import app.codegen.runtime.memory { X86_64_MEMORY }
+import app.codegen.runtime.windows { WINDOWS_RUNTIME, WINDOWS_X86_RUNTIME }
+import app.codegen.runtime.linux { LINUX_START, LINUX_LIBRARY_START, LINUX_RUNTIME, LINUX_ARM64_START, LINUX_ARM64_LIBRARY_START, LINUX_ARM64_RUNTIME, LINUX_X86_START, LINUX_X86_LIBRARY_START, LINUX_X86_RUNTIME }
+import app.codegen.runtime.cortex_m { CORTEX_M_RUNTIME, CORTEX_M0_RUNTIME, NO_RANDOM, SEMIHOSTING, BOARD_PARTS }
+import app.codegen.runtime.riscv { RISCV_RUNTIME, RISCV_SEMIHOSTING, RISCV_BOARD_PARTS, RISCV_NO_RANDOM }
+import app.codegen.runtime.avr { AVR_RUNTIME, AVR_QEMU_PARTS, AVR_BOARD_PARTS, AVR_NO_RANDOM }
+import app.codegen.abi { Abi, Signature, Part, DIRECT, PIECES, INDIRECT, BYVAL, SRET, NOTHING, SPLIT, EXT_NONE, EXT_SIGN, EXT_ZERO }
+import app.codegen.codegen.program
+import app.codegen.codegen.types
+import app.codegen.codegen.functions
+import app.codegen.codegen.coroutines
+import app.codegen.codegen.values
+import app.codegen.codegen.cleanup
+import app.codegen.codegen.statements
+import app.codegen.codegen.closures
+
+const CC_STDCALL: u32 = 64 // LLVM's X86_StdCall
+
+public const EMIT_OBJECT: u32 = 0
+public const EMIT_ASSEMBLY: u32 = 1
+public const EMIT_IR: u32 = 2
+
+// Windows' own DLLs, whose functions are "stdcall" on 32-bit Windows (the Windows API). Any
+// other DLL (the C runtime ucrtbase, C libraries) is called the C way ("cdecl").
+const WINDOWS_SYSTEM_DLLS: [34]&str = [
+    "kernel32", "kernelbase", "ntdll", "user32", "gdi32", "advapi32", "shell32", "ole32",
+    "oleaut32", "comctl32", "comdlg32", "shlwapi", "ws2_32", "mswsock", "iphlpapi", "winhttp",
+    "wininet", "bcrypt", "ncrypt", "crypt32", "secur32", "userenv", "version", "winmm", "psapi",
+    "dbghelp", "setupapi", "cfgmgr32", "dwmapi", "uxtheme", "imm32", "rpcrt4", "netapi32",
+    "winsqlite3",
+]
+
+function isWindowsSystemDll(lib: &str): bool {
+    var name = string.new()
+    for b in lib.bytes() { // "Kernel32.dll" and "kernel32" alike
+        if b == '.' as u8 { break }
+        name.pushByte(if b >= 'A' as u8 && b <= 'Z' as u8 { b + 32 } else { b })
+    }
+    for d in WINDOWS_SYSTEM_DLLS {
+        if d == name.text() { return true }
+    }
+    return false
+}
+
+// A Windows function the program calls (`@link("kernel32")`): import libraries are made for them.
+public struct Import {
+    public lib: string
+    public name: string
+}
+
+struct Instance {
+    fn: u32
+    args: Range       // of Codegen.instTypes
+    value: *mut u8    // the LLVM function
+}
+
+implement Copy for Instance {} // it owns nothing
+
+// The address of a place, and its length if it is unsized (a slice or text).
+struct PlaceVal {
+    addr: *mut u8
+    len: *mut u8
+    ty: u32
+}
+
+implement Copy for PlaceVal {} // LLVM values: it owns nothing
+
+struct Callable {
+    fn: *mut u8
+    ty: *mut u8
+}
+
+// A value (or part of one) that needs cleanup, with its drop flag: true while it holds a value
+// (assigned, not moved). Parts are tracked separately when they are moved on their own.
+struct DropPath {
+    local: u32
+    parent: u32  // NONE: the whole local
+    proj: Proj   // the step from the parent
+    flag: *mut u8
+}
+
+implement Copy for DropPath {} // it owns nothing
+
+// A type's name for a debugger: `List<i32>` for `List[i32]` (debuggers read `[` as an array).
+function debugName(name: &str): string {
+    var out = string.new()
+    for b in name.bytes() {
+        if b == '[' as u8 { out.pushByte('<' as u8) } else if b == ']' as u8 { out.pushByte('>' as u8) } else { out.pushByte(b) }
+    }
+    return out
+}
+
+// `text` in XML: `<`, `>`, `&` and `"` written as entities.
+function xmlText(text: &str): string {
+    var out = string.new()
+    for b in text.bytes() {
+        if b == '<' as u8 { out.push("&lt;") } else if b == '>' as u8 { out.push("&gt;") } else if b == '&' as u8 { out.push("&amp;") }
+        else if b == '"' as u8 { out.push("&quot;") } else { out.pushByte(b) }
+    }
+    return out
+}
+
+struct DebugState {
+    scope: *mut u8
+    loc: *mut u8
+}
+
+public struct Codegen {
+    ck: &mut Checker
+    ast: &Ast
+    hir: &Hir
+    program: &Program
+    target: Target
+    release: bool
+    hosted: bool
+    mir: Builder
+    bodies: List[Body]
+    bodyOf: Map[u64, u32]       // function -> its body in `bodies`
+    showOf: Map[u64, u32]       // type -> the body of `preludeShow` for it (the Display made)
+    equalsOf: Map[u64, u32]     // type -> the body of `preludeEquals` for it (the `==` made)
+    hashOf: Map[u64, u32]       // type -> the body of `preludeHash` for it (the Hash made)
+    ctx: *mut u8
+    module: *mut u8
+    machine: *mut u8
+    layout: *mut u8
+    b: *mut u8                  // the builder
+    ab: *mut u8                 // a builder for stack space (at the end of the entry block)
+    typeCache: Map[u64, *mut u8]
+    instances: List[Instance]
+    instTypes: List[u32]
+    instKeys: Map[&str, u32]
+    keyTexts: List[string]
+    pending: List[u32]          // instances still to generate
+    public imports: List[Import]
+    aggConsts: Map[u64, *mut u8]
+    constArrays: Map[u64, *mut u8]
+    profKind: u32
+    unlikely: *mut u8
+    compareText: u32
+    // the function being generated
+    fnv: *mut u8
+    body: u32
+    map: Subst
+    slots: List[*mut u8]
+    blocks: List[*mut u8]
+    tracked: List[bool]         // per local: its type needs cleanup
+    dpaths: List[DropPath]
+    glues: Map[u64, *mut u8]    // per type: its cleanup function
+    // per function used as a value: its function taking a closure's first parameter
+    thunks: Map[u64, *mut u8]
+    envDrops: Map[u64, *mut u8] // per closure copy: its function giving back what it holds
+    interrupts: List[string]    // `@interrupt("Name")`: the names, for the vector table
+    abi: Abi                    // C's calling rules on the target
+    // per Bnlang function C calls (`extern "C"` with a body, `@export`): its C wrapper
+    cThunks: Map[u64, *mut u8]
+    public exports: List[u32]   // the `@export` functions
+    public tests: List[string]  // `bnl test`: the `@test` functions, as "file.name", by number
+    indexAt: Span               // the source of the place being computed (for an index's check)
+    stmtAt: Span                // the source of the value being computed (for arithmetic checks)
+    coro: Coroutine             // in an async function: its coroutine's parts
+    debug: bool                 // --debug: debug info, for a debugger (source lines, functions)
+    // With debug: LLVM's debug info builder, the compile unit and the debug files, per
+    // source file (null until used)
+    di: *mut u8
+    diUnit: *mut u8
+    diFiles: List[*mut u8]
+    diScope: *mut u8            // the function being generated (its subprogram), or null
+    diTypes: Map[u64, *mut u8]  // per type: its debug type
+    public debugViews: string   // how Windows debuggers show the enums, T? and T!E used (natvis)
+
+    public function new(ck: &mut Checker, ast: &Ast, hir: &Hir, program: &Program, target: Target, release: bool, hosted: bool,
+                        debug: bool): Codegen {
+        let compareText = ck.preludeFunction("preludeCompareText")
+        let mir = Builder.new(ck, ast, hir)
+        let z = 0 as *mut u8
+        return Codegen {
+            ck, ast, hir, program, target, release, hosted, mir, bodies: List.new(), bodyOf: Map.new(), showOf: Map.new(), equalsOf: Map.new(), hashOf: Map.new(),
+            ctx: z, module: z, machine: z, layout: z, b: z, ab: z, typeCache: Map.new(),
+            instances: List.new(), instTypes: List.new(), instKeys: Map.new(), keyTexts: List.new(),
+            pending: List.new(), imports: List.new(), aggConsts: Map.new(), constArrays: Map.new(),
+            profKind: 0, unlikely: z, compareText,
+            fnv: z, body: 0, map: Subst.new(), slots: List.new(), blocks: List.new(),
+            tracked: List.new(), dpaths: List.new(), glues: Map.new(), thunks: Map.new(), envDrops: Map.new(),
+            interrupts: List.new(), abi: Abi.new(z, z, &target), cThunks: Map.new(), exports: List.new(), tests: List.new(),
+            indexAt: Span { lo: 0, hi: 0 }, stmtAt: Span { lo: 0, hi: 0 },
+            coro: Coroutine { on: false, id: z, handle: z, promise: z, finalB: z, freeB: z, endB: z },
+            debug, di: z, diUnit: z, diFiles: List.new(), diScope: z, diTypes: Map.new(), debugViews: string.new(),
+        }
+    }
+
+    // The LLVM objects are given back when the code generator goes away (its lists clean
+    // up by themselves).
+    function drop(mut self) {
+        unsafe {
+            if self.di != 0 as *mut u8 { ll.LLVMDisposeDIBuilder(self.di) }
+            if self.b != 0 as *mut u8 { ll.LLVMDisposeBuilder(self.b) }
+            if self.ab != 0 as *mut u8 { ll.LLVMDisposeBuilder(self.ab) }
+            if self.module != 0 as *mut u8 { ll.LLVMDisposeModule(self.module) }
+            if self.machine != 0 as *mut u8 { ll.LLVMDisposeTargetMachine(self.machine) }
+            if self.ctx != 0 as *mut u8 { ll.LLVMContextDispose(self.ctx) }
+        }
+    }
+}
+
+// A library goes into programs that may have a C runtime (with its own memcpy, __chkstk, ...)
+// or other Bnlang libraries (with the same runtime): the runtime's functions are weak there,
+// so one of each is used.
+function weakened(asm: &str): string {
+    var out = string.new()
+    for line in text.lines(asm) {
+        let t = text.trim(line)
+        if text.startsWith(t, ".globl ") {
+            out.push("    .weak {text.trim(&t[7..])}\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    return out
+}
+
+// Cortex-M: the vector table, at the start of flash: the stack's top, where to start
+// (bnl_reset), then the handler of each exception and interrupt: the program's
+// `@interrupt("Name")` function, or bnl_fault (faults) / bnl_unexpected (the others).
+// IRQs up to the highest one the program handles (the chip may have more).
+function vectorTable(interrupts: &[]string): string {
+    var t = string.from("
+    .section .vectors,\"a\",%progbits
+    .p2align 2
+    .globl bnl_vectors
+bnl_vectors:
+    .word __stack_top
+    .word bnl_reset
+")
+    // The exceptions 2 to 15 ("": reserved).
+    let names: [14]&str = ["NMI", "HardFault", "MemManage", "BusFault", "UsageFault", "", "", "", "",
+                           "SVCall", "DebugMonitor", "", "PendSV", "SysTick"]
+    for k in 0..names.len() {
+        let n = names[k]
+        if n == "" {
+            t.push("    .word 0\n")
+        } else {
+            let fault = n == "HardFault" || n == "MemManage" || n == "BusFault" || n == "UsageFault"
+            let fallback = if fault { "bnl_fault" } else { "bnl_unexpected" }
+            var h = handler(interrupts, n, fallback)
+            t.push("    .word {h}\n")
+        }
+    }
+    var top: i32 = -1
+    for i in interrupts { if irqNumber(i.text()) > top { top = irqNumber(i.text()) } }
+    var irq: i32 = 0
+    while irq <= top {
+        var n = "IRQ{irq}"
+        var h = handler(interrupts, n.text(), "bnl_unexpected")
+        t.push("    .word {h}\n")
+        irq += 1
+    }
+    t.push("    .text\n")
+    return t
+}
+
+// RISC-V: bnl_vectors, for mtvec in vectored mode (aligned to 256 bytes, as the ESP32-C3
+// needs): a jump for each entry (uncompressed: 4 bytes each): exceptions first, to bnl_fault,
+// then interrupt N (`@interrupt("IRQN")`; MachineSoftware, MachineTimer, MachineExternal: 3,
+// 7, 11) up to 15, or the highest the program handles. With `addresses` (WCH's chips: mtvec
+// mode 3) each entry is the handler's address, and exceptions come as entry 3 (HardFault).
+function riscvVectorTable(interrupts: &[]string, addresses: bool): string {
+    var t = string.from("
+    .section .vectors,\"ax\",@progbits
+    .p2align 8
+    .globl bnl_vectors
+bnl_vectors:
+    .option push
+    .option norvc
+")
+    let entry = if addresses { "    .word" } else { "    j" }
+    t.push("{entry} bnl_fault\n")
+    var top: i32 = 15 // at least the processor's own (machine software, timer, external)
+    for i in interrupts { if riscvIrq(i.text()) > top { top = riscvIrq(i.text()) } }
+    var irq: i32 = 1
+    while irq <= top {
+        var h = string.from(if addresses && irq == 3 { "bnl_fault" } else { "bnl_unexpected" })
+        for i in interrupts { if riscvIrq(i.text()) == irq { h = "bnl_interrupt_{i.text()}" } }
+        t.push("{entry} {h}\n")
+        irq += 1
+    }
+    t.push("    .option pop\n    .text\n")
+    return t
+}
+
+// AVR: first in flash, a jump for each vector: the reset, then IRQ1 to IRQn (the numbers
+// of the chip's data sheet less one: IRQ1 is INT0 on the ATmega328P and ATmega1280).
+function avrVectorTable(interrupts: &[]string): string {
+    var t = string.from("
+    .section .head,\"ax\",@progbits
+    .globl bnl_vectors
+bnl_vectors:
+    jmp bnl_reset
+")
+    var top: i32 = 0
+    for i in interrupts { if irqNumber(i.text()) > top { top = irqNumber(i.text()) } }
+    var irq: i32 = 1
+    while irq <= top {
+        var n = "IRQ{irq}"
+        var h = handler(interrupts, n.text(), "bnl_unexpected")
+        t.push("    jmp {h}\n")
+        irq += 1
+    }
+    t.push("    .text\n")
+    return t
+}
+
+function riscvIrq(name: &str): i32 {
+    if name == "MachineSoftware" { return 3 }
+    if name == "MachineTimer" { return 7 }
+    if name == "MachineExternal" { return 11 }
+    return irqNumber(name)
+}
+
+function hasName(names: &[]string, name: &str): bool {
+    for n in names { if n.text() == name { return true } }
+    return false
+}
+
+function handler(interrupts: &[]string, name: &str, fallback: &str): string {
+    for i in interrupts {
+        if i.text() == name { return "bnl_interrupt_{name}" }
+    }
+    return string.from(fallback)
+}
+
+function sameProj(a: Proj, b: Proj): bool {
+    match a {
+        .Field(i) => {
+            match b {
+                .Field(j) => return i == j,
+                _ => return false,
+            }
+        }
+        .VariantField(v, i) => {
+            match b {
+                .VariantField(w, j) => return v == w && i == j,
+                _ => return false,
+            }
+        }
+        .Value => {
+            match b {
+                .Value => return true,
+                _ => return false,
+            }
+        }
+        .Error => {
+            match b {
+                .Error => return true,
+                _ => return false,
+            }
+        }
+        _ => return false,
+    }
+}
+
+// The parts of the coroutine being generated.
+struct Coroutine {
+    on: bool           // the function being generated is async
+    id: *mut u8        // llvm.coro.id's token
+    handle: *mut u8    // the frame
+    promise: *mut u8   // where the result goes
+    finalB: *mut u8    // the final wait (after a return)
+    freeB: *mut u8     // frees the frame (destroyed)
+    endB: *mut u8      // back to who called or resumed it
+}

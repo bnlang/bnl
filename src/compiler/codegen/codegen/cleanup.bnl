@@ -1,0 +1,409 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for cleanup (Drop).
+
+import alloc.list { List }
+import app.llvm.llvm { c }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE }
+import app.types.types { Kind }
+import app.mir.mir { Proj, Rvalue }
+import std.fs
+import app.codegen.codegen { Codegen, DropPath, PlaceVal, sameProj }
+
+implement Codegen {
+    // ---- cleanup (Drop) ----------------------------------------------------------------------
+
+    // The drop flags of the function being generated: one per local that needs cleanup, and
+    // one per part of it that is moved or assigned on its own. Parameters start with a value.
+    function dropFlags(mut self) {
+        self.tracked.clear()
+        self.dpaths.clear()
+        let n = self.bd().locals.len()
+        var any = false
+        for l in 0..n {
+            let t = self.conc(self.bd().locals.at(l).ty)
+            let yes = self.hasValue(t) && self.ck.needsDrop(t)
+            self.tracked.push(yes)
+            if yes { any = true }
+        }
+        if !any { return }
+        for l in 0..n {
+            if self.tracked.at(l) { self.dpaths.push(DropPath { local: l as u32, parent: NONE, proj: Proj.Value, flag: 0 as *mut u8 }) }
+        }
+        // the parts moved or assigned
+        for k in 0..self.bd().blocks.len() {
+            var s = self.bd().blocks.at(k).first
+            while s != NONE {
+                let st = self.bd().stmts.at(s as usize)
+                match st.kind {
+                    .Assign(p, r) => {
+                        self.notePath(p)
+                        self.noteOperands(self.bd().rvalues.at(r as usize))
+                    }
+                    _ => {}
+                }
+                s = st.next
+            }
+            match self.bd().blocks.at(k).term {
+                .Call(callee, args, dest, next) => {
+                    for k in 0..args.count { self.noteOperand(self.idAt(args, k)) }
+                    if dest != NONE { self.notePath(dest) }
+                }
+                .Return(v) => { if v != NONE { self.noteOperand(v) } }
+                _ => {}
+            }
+        }
+        unsafe {
+            let i1 = ll.LLVMInt1TypeInContext(self.ctx)
+            for i in 0..self.dpaths.len() {
+                var d = self.dpaths.at(i)
+                d.flag = ll.LLVMBuildAlloca(self.ab, i1, "".ptr())
+                let param = d.local < self.bd().params
+                ll.LLVMBuildStore(self.b, ll.LLVMConstInt(i1, if param { 1 } else { 0 }, 0), d.flag)
+                self.dpaths.set(i, d)
+            }
+        }
+    }
+
+    function noteOperands(mut self, rv: Rvalue) {
+        match rv {
+            .Use(op) => self.noteOperand(op),
+            .Aggregate(ty, args) => { for k in 0..args.count { self.noteOperand(self.idAt(args, k)) } }
+            .Variant(ty, v, args) => { for k in 0..args.count { self.noteOperand(self.idAt(args, k)) } }
+            .Tagged(ty, tag, a) => { if a != NONE { self.noteOperand(a) } }
+            .Repeat(ty, a) => self.noteOperand(a),
+            .Closure(f, inst, args) => { for k in 0..args.count { self.noteOperand(self.idAt(args, k)) } }
+            _ => {}
+        }
+    }
+
+    function noteOperand(mut self, op: u32) {
+        match self.bd().operands.at(op as usize) {
+            .Copy(p) => self.notePath(p),
+            _ => {}
+        }
+    }
+
+    // Makes the drop path of place p, if p is a tracked local or a part of one (by fields).
+    function notePath(mut self, p: u32) {
+        let pl = self.bd().places.at(p as usize)
+        if pl.local == NONE || !self.tracked.at(pl.local as usize) { return }
+        var cur = self.childPath(pl.local, NONE, Proj.Value)
+        var t = self.conc(self.bd().locals.at(pl.local as usize).ty)
+        let count = pl.proj.count
+        for k in 0..count {
+            let pr = self.bd().projs.at((pl.proj.start + k) as usize)
+            match pr {
+                .Deref | .Index(_) | .Slice(_, _, _) | .Capture(_) => { return }
+                _ => {}
+            }
+            t = self.projType(t, pr)
+            if !self.ck.needsDrop(t) { return }
+            var next = self.childPath(pl.local, cur, pr)
+            if next == NONE {
+                self.dpaths.push(DropPath { local: pl.local, parent: cur, proj: pr, flag: 0 as *mut u8 })
+                next = self.dpaths.len() as u32 - 1
+            }
+            cur = next
+        }
+    }
+
+    function childPath(self, local: u32, parent: u32, pr: Proj): u32 {
+        for i, d in self.dpaths {
+            if d.local == local && d.parent == parent && (parent == NONE || sameProj(d.proj, pr)) { return i as u32 }
+        }
+        return NONE
+    }
+
+    // The drop path of place p exactly, or NONE.
+    function pathOf(mut self, p: u32): u32 {
+        let pl = self.bd().places.at(p as usize)
+        if pl.local == NONE || self.dpaths.len() == 0 || !self.tracked.at(pl.local as usize) { return NONE }
+        var cur = self.childPath(pl.local, NONE, Proj.Value)
+        for k in 0..pl.proj.count {
+            if cur == NONE { return NONE }
+            cur = self.childPath(pl.local, cur, self.bd().projs.at((pl.proj.start + k) as usize))
+        }
+        return cur
+    }
+
+    function within(self, x0: u32, of: u32): bool {
+        var x = x0
+        while x != NONE {
+            if x == of { return true }
+            x = self.dpaths.at(x as usize).parent
+        }
+        return false
+    }
+
+    // Sets the flags of path i and its parts.
+    function setFlags(mut self, i: u32, on: bool) {
+        unsafe {
+            let v = ll.LLVMConstInt(ll.LLVMInt1TypeInContext(self.ctx), if on { 1 } else { 0 }, 0)
+            for k in 0..self.dpaths.len() {
+                if self.within(k as u32, i) { ll.LLVMBuildStore(self.b, v, self.dpaths.at(k).flag) }
+            }
+        }
+    }
+
+    // Place p was moved out of (read as a whole): it no longer holds a value.
+    function moved(mut self, p: u32) {
+        let i = self.pathOf(p)
+        if i != NONE { self.setFlags(i, false) }
+    }
+
+    // Place p is about to get a new value: the old one is cleaned up (if it holds one).
+    function beforeWrite(mut self, p: u32) {
+        let i = self.pathOf(p)
+        if i != NONE {
+            self.dropPath(i, self.placeVal(p))
+            return
+        }
+        let pl = self.bd().places.at(p as usize)
+        if pl.local == NONE { return }
+        // through a reference or into an element: the old value is there (not through a raw
+        // pointer, which may point at memory that holds no value yet)
+        var t = self.conc(self.bd().locals.at(pl.local as usize).ty)
+        var through = false
+        for k in 0..pl.proj.count {
+            let pr = self.bd().projs.at((pl.proj.start + k) as usize)
+            match pr {
+                .Deref => {
+                    if self.kind(t) == Kind.Ptr { return }
+                    through = true
+                }
+                .Index(_) | .Slice(_, _, _) | .Capture(_) => { through = true }
+                _ => {}
+            }
+            t = self.projType(t, pr)
+        }
+        if through && self.ck.needsDrop(t) { self.dropValue(self.placeVal(p)) }
+    }
+
+    // Place p got a new value.
+    function afterWrite(mut self, p: u32) {
+        let i = self.pathOf(p)
+        if i != NONE { self.setFlags(i, true) }
+    }
+
+    // `Drop(local)`: the end of the local's block.
+    function dropLocal(mut self, l: u32) {
+        if self.dpaths.len() == 0 || !self.tracked.at(l as usize) { return }
+        let i = self.childPath(l, NONE, Proj.Value)
+        let t = self.conc(self.bd().locals.at(l as usize).ty)
+        self.dropPath(i, PlaceVal { addr: self.slots.at(l as usize), len: 0 as *mut u8, ty: t })
+        self.setFlags(i, false)
+    }
+
+    // Cleans up path i at pv if its flag says it holds a value; parts tracked on their own
+    // follow their own flags.
+    function dropPath(mut self, i: u32, pv: PlaceVal) {
+        unsafe {
+            let i1 = ll.LLVMInt1TypeInContext(self.ctx)
+            let live = ll.LLVMBuildLoad2(self.b, i1, self.dpaths.at(i as usize).flag, "".ptr())
+            let doB = self.newBlock()
+            let endB = self.newBlock()
+            ll.LLVMBuildCondBr(self.b, live, doB, endB)
+            ll.LLVMPositionBuilderAtEnd(self.b, doB)
+            var parts = false
+            for d in self.dpaths {
+                if d.parent == i { parts = true }
+            }
+            if !parts {
+                self.dropValue(pv)
+            } else {
+                self.dropParts(i, pv)
+            }
+            ll.LLVMBuildBr(self.b, endB)
+            ll.LLVMPositionBuilderAtEnd(self.b, endB)
+        }
+    }
+
+    // Path i has parts with their own flags: its other parts are cleaned up as a whole.
+    function dropParts(mut self, i: u32, pv: PlaceVal) {
+        let t = pv.ty
+        let k = self.kind(t)
+        if k == Kind.Struct {
+            let fs = self.ast.structs.at(self.ck.types.get(t).decl as usize).fields
+            for f in 0..fs.count {
+                let fpv = self.project(pv, Proj.Field(f))
+                let c = self.childPath(self.dpaths.at(i as usize).local, i, Proj.Field(f))
+                if c != NONE { self.dropPath(c, fpv) } else { self.dropValue(fpv) }
+            }
+            return
+        }
+        // an enum, T? or T!E whose data was (maybe) moved: by its tag
+        unsafe {
+            let tagT = if k == Kind.Enum { self.tagType(t) } else { ll.LLVMInt8TypeInContext(self.ctx) }
+            let tag = ll.LLVMBuildLoad2(self.b, tagT, ll.LLVMBuildStructGEP2(self.b, self.lt(t), pv.addr, 0, "".ptr()), "".ptr())
+            let endB = self.newBlock()
+            var done: List[u32] = List.new()
+            for di in 0..self.dpaths.len() {
+                let d = self.dpaths.at(di)
+                if d.parent != i { continue }
+                var v: u32 = 0
+                match d.proj {
+                    .VariantField(x, _) => { v = x }
+                    .Value => { v = if k == Kind.Optional { 1 } else { 0 } }
+                    .Error => { v = 1 }
+                    _ => {}
+                }
+                var seen = false
+                for x in done {
+                    if x == v { seen = true }
+                }
+                if seen { continue }
+                done.push(v)
+                let yesB = self.newBlock()
+                let noB = self.newBlock()
+                ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 32, tag, ll.LLVMConstInt(tagT, v as u64, 0), "".ptr()), yesB, noB)
+                ll.LLVMPositionBuilderAtEnd(self.b, yesB)
+                if k == Kind.Enum {
+                    let vd = self.ast.variants.at((self.ast.structs.at(self.ck.types.get(t).decl as usize).variants.start + v) as usize)
+                    for f in 0..vd.fields.count {
+                        let fpv = self.project(pv, Proj.VariantField(v, f))
+                        let c = self.childPath(self.dpaths.at(i as usize).local, i, Proj.VariantField(v, f))
+                        if c != NONE { self.dropPath(c, fpv) } else { self.dropValue(fpv) }
+                    }
+                } else {
+                    let pr = if k == Kind.Result && v == 1 { Proj.Error } else { Proj.Value }
+                    let c = self.childPath(self.dpaths.at(i as usize).local, i, pr)
+                    self.dropPath(c, self.project(pv, pr))
+                }
+                ll.LLVMBuildBr(self.b, endB)
+                ll.LLVMPositionBuilderAtEnd(self.b, noB)
+            }
+            self.dropValue(pv) // another variant: all of it
+            ll.LLVMBuildBr(self.b, endB)
+            ll.LLVMPositionBuilderAtEnd(self.b, endB)
+        }
+    }
+
+    // Cleans up the whole value at pv (it holds one).
+    function dropValue(mut self, pv: PlaceVal) {
+        if !self.ck.needsDrop(pv.ty) { return }
+        let g = self.glue(pv.ty)
+        unsafe {
+            var args: [1]*mut u8 = [pv.addr]
+            ll.LLVMBuildCall2(self.b, self.glueType(), g, args.ptr(), 1, "".ptr())
+        }
+    }
+
+    function glueType(mut self): *mut u8 {
+        unsafe {
+            var ps: [1]*mut u8 = [self.ptrType()]
+            return ll.LLVMFunctionType(ll.LLVMVoidTypeInContext(self.ctx), ps.ptr(), 1, 0)
+        }
+    }
+
+    // The cleanup function of type t (made once): its `drop`, then its parts'.
+    function glue(mut self, t: u32): *mut u8 {
+        if let g = self.glues.get(t as u64) { return g }
+        unsafe {
+            var nameC = c("drop.{self.ck.types.name(t)}")
+            let g = ll.LLVMAddFunction(self.module, nameC.items().ptr(), self.glueType())
+            ll.LLVMSetLinkage(g, 8) // internal
+            self.glues.set(t as u64, g)
+            let savedFn = self.fnv
+            let savedB = ll.LLVMGetInsertBlock(self.b)
+            let savedDebug = self.debugPause()
+            self.fnv = g
+            let entry = self.newBlock()
+            ll.LLVMPositionBuilderAtEnd(self.b, entry)
+            let pv = PlaceVal { addr: ll.LLVMGetParam(g, 0), len: 0 as *mut u8, ty: t }
+            let k = self.kind(t)
+            if k == Kind.Fn { // a closure: what it holds gives itself back (its first word)
+                let env = ll.LLVMBuildLoad2(self.b, self.ptrType(), ll.LLVMBuildStructGEP2(self.b, self.pairType(), pv.addr, 1, "".ptr()), "".ptr())
+                let yesB = self.newBlock()
+                let endB = self.newBlock()
+                ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 33, env, ll.LLVMConstNull(self.ptrType()), "".ptr()), yesB, endB)
+                ll.LLVMPositionBuilderAtEnd(self.b, yesB)
+                let dropFn = ll.LLVMBuildLoad2(self.b, self.ptrType(), env, "".ptr())
+                var args: [1]*mut u8 = [env]
+                ll.LLVMBuildCall2(self.b, self.glueType(), dropFn, args.ptr(), 1, "".ptr())
+                ll.LLVMBuildBr(self.b, endB)
+                ll.LLVMPositionBuilderAtEnd(self.b, endB)
+            } else if k == Kind.Struct || k == Kind.Enum {
+                let f = self.ck.dropFunction(t)
+                if f != NONE {
+                    var targs: List[u32] = List.new()
+                    for a in self.ck.types.args(t) { targs.push(a) }
+                    let fnv = self.instance(f, targs.items())
+                    var args: [1]*mut u8 = [pv.addr]
+                    ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(fnv), fnv, args.ptr(), 1, "".ptr())
+                }
+                let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                for i in 0..d.fields.count { self.dropValue(self.project(pv, Proj.Field(i))) }
+                if d.variants.count > 0 {
+                    let tagT = self.tagType(t)
+                    let tag = ll.LLVMBuildLoad2(self.b, tagT, ll.LLVMBuildStructGEP2(self.b, self.lt(t), pv.addr, 0, "".ptr()), "".ptr())
+                    for v in 0..d.variants.count {
+                        let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                        var any = false
+                        for i in 0..vd.fields.count {
+                            if self.ck.needsDrop(self.fieldType(t, vd.fields.start + i)) { any = true }
+                        }
+                        if !any { continue }
+                        let yesB = self.newBlock()
+                        let noB = self.newBlock()
+                        ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 32, tag, ll.LLVMConstInt(tagT, v as u64, 0), "".ptr()), yesB, noB)
+                        ll.LLVMPositionBuilderAtEnd(self.b, yesB)
+                        for i in 0..vd.fields.count { self.dropValue(self.project(pv, Proj.VariantField(v, i))) }
+                        ll.LLVMBuildBr(self.b, noB)
+                        ll.LLVMPositionBuilderAtEnd(self.b, noB)
+                    }
+                }
+            } else if k == Kind.Optional || k == Kind.Result {
+                let i8 = ll.LLVMInt8TypeInContext(self.ctx)
+                let tag = ll.LLVMBuildLoad2(self.b, i8, ll.LLVMBuildStructGEP2(self.b, self.lt(t), pv.addr, 0, "".ptr()), "".ptr())
+                let valueTag: u64 = if k == Kind.Optional { 1 } else { 0 }
+                let yesB = self.newBlock()
+                let noB = self.newBlock()
+                ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 32, tag, ll.LLVMConstInt(i8, valueTag, 0), "".ptr()), yesB, noB)
+                ll.LLVMPositionBuilderAtEnd(self.b, yesB)
+                if self.hasValue(self.ck.resolve(self.pointee(t))) { self.dropValue(self.project(pv, Proj.Value)) }
+                ll.LLVMBuildBr(self.b, noB)
+                ll.LLVMPositionBuilderAtEnd(self.b, noB)
+                if k == Kind.Result {
+                    let e = self.ck.types.get(t).errorType
+                    if e != NONE && self.ck.needsDrop(e) {
+                        let errB = self.newBlock()
+                        let endB = self.newBlock()
+                        ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 32, tag, ll.LLVMConstInt(i8, 1, 0), "".ptr()), errB, endB)
+                        ll.LLVMPositionBuilderAtEnd(self.b, errB)
+                        self.dropValue(self.project(pv, Proj.Error))
+                        ll.LLVMBuildBr(self.b, endB)
+                        ll.LLVMPositionBuilderAtEnd(self.b, endB)
+                    }
+                }
+            } else if k == Kind.Array {
+                let elem = self.ck.resolve(self.pointee(t))
+                let n = self.ck.types.get(t).length
+                let usz = self.usizeType()
+                let counter = ll.LLVMBuildAlloca(self.b, usz, "".ptr())
+                ll.LLVMBuildStore(self.b, ll.LLVMConstInt(usz, 0, 0), counter)
+                let testB = self.newBlock()
+                let bodyB = self.newBlock()
+                let endB = self.newBlock()
+                ll.LLVMBuildBr(self.b, testB)
+                ll.LLVMPositionBuilderAtEnd(self.b, testB)
+                let i = ll.LLVMBuildLoad2(self.b, usz, counter, "".ptr())
+                ll.LLVMBuildCondBr(self.b, ll.LLVMBuildICmp(self.b, 36, i, ll.LLVMConstInt(usz, n, 0), "".ptr()), bodyB, endB)
+                ll.LLVMPositionBuilderAtEnd(self.b, bodyB)
+                var idx: [1]*mut u8 = [i]
+                let addr = ll.LLVMBuildGEP2(self.b, self.lt(elem), pv.addr, idx.ptr(), 1, "".ptr())
+                self.dropValue(PlaceVal { addr, len: 0 as *mut u8, ty: elem })
+                ll.LLVMBuildStore(self.b, ll.LLVMBuildAdd(self.b, i, ll.LLVMConstInt(usz, 1, 0), "".ptr()), counter)
+                ll.LLVMBuildBr(self.b, testB)
+                ll.LLVMPositionBuilderAtEnd(self.b, endB)
+            }
+            ll.LLVMBuildRetVoid(self.b)
+            self.fnv = savedFn
+            if savedB != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.b, savedB) }
+            self.debugResume(savedDebug)
+            return g
+        }
+    }
+}

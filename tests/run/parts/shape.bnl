@@ -1,0 +1,13 @@
+// A struct whose functions are in several files of its module (used by ../module_parts.bnl):
+// shape.bnl and shape/area.bnl, which adds functions with `implement Rect { ... }`.
+
+import app.parts.shape.area
+
+public struct Rect {
+    w: i32 // private: shape/area.bnl uses it too
+    h: i32
+
+    public function new(w: i32, h: i32): Rect {
+        return Rect { w, h }
+    }
+}

@@ -1,0 +1,17 @@
+// The new error forms used wrongly: `error(...)` and `?` in a function that cannot fail,
+// `context` on errors that are not `Error`s, `or` on a value that cannot fail, the wrong
+// type for `or(...)` and for `error(...)`.
+enum Bad { Empty }
+function a(): i32! { return 1 }
+function b(): i32!Bad { return error(Bad.Empty) }
+function c(): i32 {
+    let x = a()?
+    return error("no")
+}
+function d(): i32! {
+    let y = b().context("loading")
+    let z = 5 or { 0 }
+    let w = a().or("text")
+    return error(42)
+}
+function main() {}

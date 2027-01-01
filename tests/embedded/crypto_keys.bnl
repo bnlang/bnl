@@ -1,0 +1,21 @@
+// arch: !avr
+// (too big for AVR's 128 KB of flash in a debug build)
+// exit: 0
+// The crypto primitives need no operating system (2 of 2): AES-GCM and X25519 on a
+// microcontroller.
+import alloc.list { List }
+import core.encoding { toHex, fromHex }
+import core.crypto.gcm { AesGcm }
+import core.crypto.x25519
+
+function hex(t: &str): List[u8] { return fromHex(t) or err { panic("bad hex") } }
+
+function main(): ! {
+    let nonce = hex("000000000000000000000000")
+    var sealed: List[u8] = List.new()
+    (AesGcm.new(hex("00000000000000000000000000000000").items())?).seal(nonce.items(), "".bytes(), hex("00000000000000000000000000000000").items(), &mut sealed)?
+    println(toHex(sealed.items()).text())
+    let alice = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob = x25519.publicKey(hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb").items())
+    println(toHex(&(x25519.sharedSecret(alice.items(), &bob)?)).text())
+}

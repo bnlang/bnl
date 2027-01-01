@@ -1,0 +1,10 @@
+// Array and text constants: every element must be computable while compiling.
+
+function notConstant(): i32 { return 1 }
+
+const ARRAY_CALL: [2]i32 = [1, notConstant()]
+const ARRAY_SHORT: [3]u8 = [1, 2]
+const ARRAY_RANGE: [2]u8 = [1, 300]
+const TEXT_JOINED = "a{ARRAY_SHORT[0]}"
+
+function main() {}

@@ -1,0 +1,50 @@
+Function main()
+  Block
+    For (forever)
+      Block
+        Break
+    For i in ..
+      Int 0
+      Int 10
+      Block
+        Continue
+    For i in ..=
+      Int 0
+      Int 10
+      Block
+    For i in ..
+      Int 1
+      Name n
+      Block
+    For x in
+      Name items
+      Block
+    For i, x in
+      Name items
+      Block
+    While
+      Binary >
+        Name n
+        Int 0
+      Block
+        Assign -=
+          Name n
+          Int 1
+    WhileLet line
+      Call
+        Name next
+      Block
+    IfLet v
+      Call
+        Name find
+        Int 1
+      Block
+        Call
+          Name use
+          Name v
+    Else
+      If
+        Name a
+        Block
+      Else
+        Block

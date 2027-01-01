@@ -1,0 +1,19 @@
+// Every loop form, `if let` / `while let`, and `else` on the line after `}`.
+
+function main() {
+    for { break }
+    for i in 0..10 { continue }
+    for i in 0..=10 { }
+    for (i in 1..n) { }
+    for x in items { }
+    for i, x in items { }
+    while n > 0 { n -= 1 }
+    while let line = next() { }
+    if let v = find(1) {
+        use(v)
+    }
+    else if a {
+    }
+    else {
+    }
+}

@@ -1,0 +1,36 @@
+error: cannot call `push` through a `&` reference
+  --> tests/ui/cleanup_errors.bnl:11:24
+   |
+11 |         .Full(name) => name.push("!"), // name: &string, read-only
+   |                        ^^^^ this is `&string`, which is read-only
+   = note: `push` changes the value (it takes `mut self`)
+
+error: `at` gives a copy, but `string` is not Copy
+  --> tests/ui/cleanup_errors.bnl:19:23
+   |
+19 |     let first = names.at(0)      // a copy of a string
+   |                       ^^ both copies would be cleaned up
+   = help: borrow the item instead: `&list.items()[i]` (or take it out with `remove` or `pop`)
+
+error: `last` gives a copy, but `string` is not Copy
+  --> tests/ui/cleanup_errors.bnl:20:25
+   |
+20 |     if let last = names.last() { println(last.text()) }
+   |                         ^^^^ both copies would be cleaned up
+   = help: borrow the item instead: `&list.items()[i]` (or take it out with `remove` or `pop`)
+
+error: cannot call `push` through a `&` reference
+  --> tests/ui/cleanup_errors.bnl:22:9
+   |
+22 |         n.push("?")              // n: &string, read-only
+   |         ^ this is `&string`, which is read-only
+   = note: `push` changes the value (it takes `mut self`)
+
+error: `pushAll` gives a copy, but `string` is not Copy
+  --> tests/ui/cleanup_errors.bnl:25:10
+   |
+25 |     more.pushAll(names.items())  // copies
+   |          ^^^^^^^ both copies would be cleaned up
+   = help: add copies one by one: `for x in items { list.push(x.copy()) }`
+
+bnl0: 5 errors

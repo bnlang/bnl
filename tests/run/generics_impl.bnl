@@ -1,0 +1,18 @@
+// exit: 42
+// `implement` for one instance of a generic struct; `Stack[u8].new()` with written types.
+
+interface Total { function total(self): i64 }
+struct Pair[A, B] { a: A, b: B }
+implement Total for Pair[i32, i64] {
+    function total(self): i64 { return self.a as i64 + self.b }
+}
+struct Stack[T] {
+    top: T
+    function new(v: T): Stack[T] { return Stack { top: v } }
+}
+function sumOf[T: Total](x: &T): i64 { return x.total() }
+function main(): i32 {
+    let p: Pair[i32, i64] = Pair { a: 2, b: 40 }
+    let s = Stack[u8].new(255)
+    return (sumOf(&p) + p.total() - 42) as i32 + s.top as i32 - 255
+}

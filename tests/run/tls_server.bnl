@@ -1,0 +1,348 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// The TLS 1.3 server (core.tls, std.tls) with Bnlang's own client: in memory (sans-IO: the
+// two Connections hand each other their bytes), over loopback TCP, and https:// with
+// http.Server.bindTls, a Router and files. The certificates are a test CA's (at the end).
+
+import alloc.list { List }
+import core.tls { Connection, Identity, ClientAuth }
+import core.keys { PrivateKey }
+import core.x509 { Pool, KeyKind }
+import core.io { Reader, writeText }
+import std.net { TcpListener, TcpStream }
+import std.tls
+import std.http
+import std.http { Request, Response, Router }
+import std.thread
+import std.random
+import std.fs
+import core.text
+
+const NOW: i64 = 1798761600 // 2027-01-01
+
+function identities(): List[Identity] {
+    var ids: List[Identity] = List.new()
+    ids.push(Identity.fromPem(LOCAL, LOCAL_KEY) or err { panic("{err.message}") })
+    ids.push(Identity.fromPem(P384, P384_KEY) or err { panic("{err.message}") })
+    ids.push(Identity.fromPem(RSA, RSA_KEY) or err { panic("{err.message}") })
+    return ids
+}
+
+function caPool(): Pool {
+    var p = Pool.new()
+    let _ = p.addPem(CA) or err { 0 }
+    return p
+}
+
+// Hands each side's output to the other until neither has any.
+function pump(client: &mut Connection, server: &mut Connection, roots: &Pool): ! {
+    var rounds = 0
+    while client.hasOutput() || server.hasOutput() {
+        rounds += 1
+        if rounds > 20 { return error(Error.of(ErrorKind.Other, "the handshake does not end")) }
+        if client.hasOutput() {
+            let out = client.takeOutput()
+            let r = server.receive(out.items(), roots)
+            if server.hasOutput() {
+                let back = server.takeOutput()
+                client.receive(back.items(), roots) or err { r?; return error(err) }
+            }
+            r?
+        } else {
+            let out = server.takeOutput()
+            client.receive(out.items(), roots)?
+        }
+    }
+}
+
+function pair(host: &str, auth: ClientAuth, clientAlpn: &[]&str): ! {
+    let ids = identities()
+    let serverAlpn: [1]&str = ["http/1.1"]
+    var server = Connection.server(ids.items(), &serverAlpn, auth, NOW, random.bytes(128).items())?
+    var client = Connection.new(host, clientAlpn, true, NOW, random.bytes(96).items())?
+    let roots = caPool()
+    pump(&mut client, &mut server, &roots) or err {
+        println("  {host}: {err.kind}: {err.message}")
+        return
+    }
+    let peer = &client.peerCertificates()[0]
+    println("  {host}: client {client.isConnected()}, server {server.isConnected()}, {client.cipherSuite()}, alpn \"{client.alpn}\"/\"{server.alpn}\", SNI \"{server.serverName()}\", certificate {peer.subject}, client certificates {server.peerCertificates().len()}")
+}
+
+function inMemory(): ! {
+    println("in memory:")
+    let both: [2]&str = ["h2", "http/1.1"]
+    let none: [0]&str = []
+    pair("localhost", ClientAuth.None, &both)
+    pair("p384.test", ClientAuth.None, &both)
+    pair("rsa.test", ClientAuth.None, &none)
+    pair("www.rsa.test", ClientAuth.None, &both)
+    pair("127.0.0.1", ClientAuth.None, &both)
+    pair("unknown.test", ClientAuth.None, &both)
+    pair("localhost", ClientAuth.Request, &both)
+    pair("localhost", ClientAuth.Require, &both)
+    let other: [1]&str = ["smtp"]
+    pair("localhost", ClientAuth.None, &other)
+
+    // data both ways, KeyUpdate, a changed record, close_notify
+    let ids = identities()
+    let serverAlpn: [0]&str = []
+    var server = Connection.server(ids.items(), &serverAlpn, ClientAuth.None, NOW, random.bytes(128).items())?
+    var client = Connection.new("localhost", &serverAlpn, true, NOW, random.bytes(96).items())?
+    let roots = caPool()
+    pump(&mut client, &mut server, &roots)?
+    var buffer: [64]u8 = [0; 64]
+    client.write("ping".bytes())?
+    pump(&mut client, &mut server, &roots)?
+    let n = server.takePlain(&mut buffer)
+    server.write("pong".bytes())?
+    pump(&mut client, &mut server, &roots)?
+    let m = client.takePlain(&mut buffer)
+    println("data: server got {n} bytes, client got {m} bytes")
+    client.updateKeys()?
+    pump(&mut client, &mut server, &roots)?
+    server.write("after the update".bytes())?
+    client.write("after the update too".bytes())?
+    pump(&mut client, &mut server, &roots)?
+    println("KeyUpdate: client {client.keyUpdates()}, server {server.keyUpdates()}; then {client.takePlain(&mut buffer)} and {server.takePlain(&mut buffer)} bytes")
+    client.write("changed on the way".bytes())?
+    var record = client.takeOutput()
+    let last = record.len() - 1
+    record.set(last, record.items()[last] ^ 1)
+    server.receive(record.items(), &roots) or err { println("a changed record: {err.message}") }
+    var s2 = Connection.server(ids.items(), &serverAlpn, ClientAuth.None, NOW, random.bytes(128).items())?
+    var c2 = Connection.new("localhost", &serverAlpn, true, NOW, random.bytes(96).items())?
+    pump(&mut c2, &mut s2, &roots)?
+    c2.close()
+    pump(&mut c2, &mut s2, &roots)?
+    println("close_notify: server sees it {s2.isPeerClosed()}")
+    var s3 = Connection.server(ids.items(), &serverAlpn, ClientAuth.None, NOW, random.bytes(128).items())?
+    s3.receive("GET / HTTP/1.1\r\n\r\n".bytes(), &roots) or err { println("plain HTTP to a TLS server: {err.message}") }
+}
+
+function keys(): ! {
+    println("keys:")
+    for k in [LOCAL_KEY, P384_KEY, RSA_KEY] {
+        let key = PrivateKey.fromPem(k)?
+        println("  {key.kind == KeyKind.EcP256} {key.kind == KeyKind.EcP384} {key.kind == KeyKind.Rsa}")
+    }
+    Identity.fromPem(LOCAL, OTHER_KEY) or err { println("  another key: {err.message}") }
+    PrivateKey.fromPem(LOCAL) or err { println("  no key: {err.message}") }
+    PrivateKey.fromPem("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n") or err { println("  {err.kind}: {err.message}") }
+}
+
+function overTcp(): ! {
+    println("over TCP:")
+    let config = tls.ServerConfig.new(Identity.fromPem(LOCAL, LOCAL_KEY)?)
+    config.add(Identity.fromPem(RSA, RSA_KEY)?)
+    config.addAlpn("echo")
+    config.reload("no/such.pem", "no/such.key") or err { println("  reload: {err.kind}") }
+    var listener = TcpListener.bind("127.0.0.1:0")?
+    let port = (listener.localAddress()?).port
+    let shared = config.share()
+    let server = thread.spawn(move () => {
+        var said = string.new()
+        for i in 0..3 {
+            var conn = listener.accept() or err { return said }
+            var s = tls.accept(conn, &shared) or err {
+                said.push("  server: {err.message}")
+                continue
+            }
+            var line: [100]u8 = [0; 100]
+            let n = s.read(&mut line) or err { 0 }
+            writeText(&mut s, "{s.serverName()} said {n} bytes") or err {}
+            s.close()
+        }
+        return said
+    })
+    var c = tls.Config.withRoots(caPool())
+    c.alpn.push(string.from("echo"))
+    for host in ["localhost", "rsa.test"] {
+        var s = tls.wrap(TcpStream.connect("127.0.0.1:{port}")?, host, &c)?
+        writeText(&mut s, "hello")?
+        var answer: [100]u8 = [0; 100]
+        var got = string.new()
+        for {
+            let n = s.read(&mut answer)?
+            if n == 0 { break }
+            var b: List[u8] = List.new()
+            b.pushAll(&answer[0..n])
+            if let t = string.fromBytes(b) { got.push(t.text()) }
+        }
+        println("  {host}: {got} ({s.cipherSuite()}, {s.alpn()}, {s.peerCertificates()[0].subject})")
+    }
+    tls.connect("127.0.0.1:{port}", &tls.Config.withRoots(Pool.new())) or err { println("  untrusted: {err.message}") }
+    println(server.join().text())
+}
+
+function header(r: &Response, name: &str): &str {
+    if let v = r.headers.get(name) { return v }
+    return ""
+}
+
+function home(req: &Request): Response { return Response.plain(200, "home over {req.url.scheme}") }
+function user(req: &Request): Response { return Response.plain(200, "user {req.param("id")}") }
+function rest(req: &Request): Response { return Response.plain(200, "rest \"{req.param("path")}\"") }
+
+function routes(): Router {
+    var r = Router.new()
+    r.get("/", home)
+    r.get("/users/{{id}}", user)
+    r.get("/files/{{path...}}", rest)
+    r.files("/src", "tests/run")
+    return r
+}
+
+function https(): ! {
+    println("https:")
+    let config = tls.ServerConfig.new(Identity.fromPem(LOCAL, LOCAL_KEY)?)
+    var server = http.Server.bindTls("127.0.0.1:0", config)?
+    let port = (server.localAddress()?).port
+    let paths = ["/", "/users/42", "/files/a/b%20c", "/files", "/src/http.stdout", "/src/%2e%2e/tls.bnl", "/src/.hidden", "/nope"]
+    let worker = thread.spawn(move () => {
+        var r = routes()
+        for i in 0..11 { server.serveNext(&mut r) or err {} }
+        return 0
+    })
+    var client = http.Client.new()
+    client.tls = tls.Config.withRoots(caPool())
+    for path in paths {
+        let res = client.get("https://localhost:{port}{path}")?
+        if path == "/src/http.stdout" {
+            println("  {path}: {res.status}, {res.body.len()} bytes, the file's size {fs.fileSize("tests/run/http.stdout")?}, {header(&res, "Content-Type")}")
+        } else {
+            let body = res.text() or err { string.new() }
+            println("  {path}: {res.status} {text.trim(body.text())}")
+        }
+    }
+    let posted = client.post("https://localhost:{port}/users/42", "text/plain", "x".bytes())?
+    println("  POST /users/42: {posted.status}, Allow: {header(&posted, "Allow")}")
+    let head = client.send(Request.new("HEAD", "https://localhost:{port}/src/http.stdout")?)?
+    println("  HEAD: {head.status}, {head.body.len()} bytes, Content-Length {header(&head, "Content-Length")}")
+    http.get("http://127.0.0.1:{port}/") or err { println("  plain HTTP to the HTTPS port: {err.kind}") }
+    let _ = worker.join()
+    let moved = http.toHttps(&(Request.new("GET", "http://example.com:8080/a/b?c=1")?))
+    println("toHttps: {moved.status} {header(&moved, "Location")}")
+}
+
+function main(): ! {
+    inMemory()?
+    keys()?
+    overTcp()?
+    https()?
+}
+// ---- the test PKI (made with OpenSSL; valid 2025-2125) ----
+
+const CA: &str = "
+-----BEGIN CERTIFICATE-----
+MIIBdDCCARqgAwIBAgIBATAKBggqhkjOPQQDAjAwMRcwFQYDVQQDDA5Cbmxhbmcg
+VGVzdCBDQTEVMBMGA1UECgwMQm5sYW5nIHRlc3RzMCAXDTI1MDEwMTAwMDAwMFoY
+DzIxMjUwMTAxMDAwMDAwWjAwMRcwFQYDVQQDDA5CbmxhbmcgVGVzdCBDQTEVMBMG
+A1UECgwMQm5sYW5nIHRlc3RzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETZSW
+267TYECxXxmnv/Y7rE7Kqh5yqgLs7cNOzgNJ6J/vmlAcKWR3goXFtjTTGUpZGw8y
+rHlIEiyTiK0aV5lcfqMjMCEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+AQYwCgYIKoZIzj0EAwIDSAAwRQIhAMjHaTtpFeVNep95x/EoUMnfUf7JBI2SO/Fs
+sr78g7KoAiBk+nQUfMfPtJGD0tOFQEyWXzyeMULmhH0UWaGePO8qQA==
+-----END CERTIFICATE-----
+"
+
+const LOCAL: &str = "
+-----BEGIN CERTIFICATE-----
+MIIBnzCCAUWgAwIBAgIBAjAKBggqhkjOPQQDAjAwMRcwFQYDVQQDDA5Cbmxhbmcg
+VGVzdCBDQTEVMBMGA1UECgwMQm5sYW5nIHRlc3RzMCAXDTI1MDEwMTAwMDAwMFoY
+DzIxMjUwMTAxMDAwMDAwWjArMRIwEAYDVQQDDAlsb2NhbGhvc3QxFTATBgNVBAoM
+DEJubGFuZyB0ZXN0czBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJzc8y3Fof86
+Cil0CqiK6DR727NYkiopVAzIN4GLmVkp/LyECZEfHybWdNfsmd6/Ct/LTZV0F8dA
+4Gs1IstevVujUzBRMAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+LAYDVR0RBCUwI4IJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMAoG
+CCqGSM49BAMCA0gAMEUCIQDT2a0zZBopf6cSIFtykOCPQ3NQzh8FvM6tFTC2KNla
+vAIgNYSJzohM82heJw8D6ICj9E3Y4WNDeYRlcjcQaGkY4UY=
+-----END CERTIFICATE-----
+"
+
+const LOCAL_KEY: &str = "
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgrF73VaFmkSGm9SmM
+q+m3yeP+nG7jXpbKlSd7DW9VhLuhRANCAASc3PMtxaH/OgopdAqoiug0e9uzWJIq
+KVQMyDeBi5lZKfy8hAmRHx8m1nTX7Jnevwrfy02VdBfHQOBrNSLLXr1b
+-----END PRIVATE KEY-----
+"
+
+const P384: &str = "
+-----BEGIN CERTIFICATE-----
+MIIBpDCCAUqgAwIBAgIBAzAKBggqhkjOPQQDAjAwMRcwFQYDVQQDDA5Cbmxhbmcg
+VGVzdCBDQTEVMBMGA1UECgwMQm5sYW5nIHRlc3RzMCAXDTI1MDEwMTAwMDAwMFoY
+DzIxMjUwMTAxMDAwMDAwWjArMRIwEAYDVQQDDAlwMzg0LnRlc3QxFTATBgNVBAoM
+DEJubGFuZyB0ZXN0czB2MBAGByqGSM49AgEGBSuBBAAiA2IABG40MXYogH+ta98P
+7le9ugBkwpBBgdNjgjtFlM0mggs0JTMOKlCouXglSmJVHzlEWNOxOdKpLaFFBL8N
+65mWQ08TPGmXQLUTAIOmm2TVq7hv7Nl4mj8Mh9wmaeI16HYGF6M7MDkwDAYDVR0T
+AQH/BAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAUBgNVHREEDTALgglwMzg0LnRl
+c3QwCgYIKoZIzj0EAwIDSAAwRQIgcU3pCO2KZ95N7psSzm2yrZyto08mUtR0ajyn
+Gtxw4msCIQCXFbA0eNNJRHRFI6cfh/mWkpukU0w/xJSJPhfbuqvmJw==
+-----END CERTIFICATE-----
+"
+
+const P384_KEY: &str = "
+-----BEGIN EC PRIVATE KEY-----
+MIGkAgEBBDAbuXx5IxZuYx4V8dsntDVrE6oVQjenKs31l1ooPs8tHymTozrVxiYM
+Rn4Fql5H65igBwYFK4EEACKhZANiAARuNDF2KIB/rWvfD+5XvboAZMKQQYHTY4I7
+RZTNJoILNCUzDipQqLl4JUpiVR85RFjTsTnSqS2hRQS/DeuZlkNPEzxpl0C1EwCD
+pptk1au4b+zZeJo/DIfcJmniNeh2Bhc=
+-----END EC PRIVATE KEY-----
+"
+
+const RSA: &str = "
+-----BEGIN CERTIFICATE-----
+MIICXTCCAgKgAwIBAgIBBDAKBggqhkjOPQQDAjAwMRcwFQYDVQQDDA5Cbmxhbmcg
+VGVzdCBDQTEVMBMGA1UECgwMQm5sYW5nIHRlc3RzMCAXDTI1MDEwMTAwMDAwMFoY
+DzIxMjUwMTAxMDAwMDAwWjAqMREwDwYDVQQDDAhyc2EudGVzdDEVMBMGA1UECgwM
+Qm5sYW5nIHRlc3RzMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs16m
+pz4GUUZ0RIfHRDmdZLmnZvkHttx5qGiYffhIjf8Gja2cDm3dxy6W4CLHSn0JCrgj
+VdZZIvkbdzF5Ed7/V1ruipMRbAveasdnSg/dJ73GbSNIwyiiGUzcjb+duwNo6coh
+VxOv+v92Ra36glgA6QF7+FzMyay5I5eizRVXzBeDfoeVSTWzY8LRsfGn+hEGVueO
+4p+wbFPh5theM7IRTcLFGI64OsKpzxMbKqtAi24LExmhAzEQNtZAjbswX4x8lHm1
+nHWScx4hBGIYA9oXkWi+7ieB8glsb3P/8kierQWUyMHiVcDh3v87k+A3aHyhBeNi
+kWqp0wQooH/DlJ+ouQIDAQABo0YwRDAMBgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoG
+CCsGAQUFBwMBMB8GA1UdEQQYMBaCCHJzYS50ZXN0ggoqLnJzYS50ZXN0MAoGCCqG
+SM49BAMCA0kAMEYCIQDkfF/X9cC45BJNJt+ALol3ozUw9YrAvUAZwN7RYc7BawIh
+AOGgn7ZmP2U1HsUzCNV5b95iCRGPhjbn9n6ER6ctWJ8U
+-----END CERTIFICATE-----
+"
+
+const RSA_KEY: &str = "
+-----BEGIN RSA PRIVATE KEY-----
+MIIEogIBAAKCAQEAs16mpz4GUUZ0RIfHRDmdZLmnZvkHttx5qGiYffhIjf8Gja2c
+Dm3dxy6W4CLHSn0JCrgjVdZZIvkbdzF5Ed7/V1ruipMRbAveasdnSg/dJ73GbSNI
+wyiiGUzcjb+duwNo6cohVxOv+v92Ra36glgA6QF7+FzMyay5I5eizRVXzBeDfoeV
+STWzY8LRsfGn+hEGVueO4p+wbFPh5theM7IRTcLFGI64OsKpzxMbKqtAi24LExmh
+AzEQNtZAjbswX4x8lHm1nHWScx4hBGIYA9oXkWi+7ieB8glsb3P/8kierQWUyMHi
+VcDh3v87k+A3aHyhBeNikWqp0wQooH/DlJ+ouQIDAQABAoIBACL/l23vhMUMBbiv
+c5qk0UirjvXhJnewKk7JZePCc8m9FpbDZr1MA6ePOCIwtwkaP47nYgGoKslPqOPH
+c/OgOttdI0lHq/EUmcfk84r4cHMGLPbzmQl3XrWoESrZVhn87tYbOgknDsHfYcDz
+0vrm1/qe7wUFenHpcVB4EGyKuxBXvFjqf9N6XbmV7We42PsVmVnHVEJctlF6V19V
+7pZA9cukoA3JlfZVk6DCUeFqb1ATaAE5ARwNPCj/e2xOCpCRkhMO7Z0jNKvuACck
+uQJN14t2iVog/USjy9Zdm5DiHFGKres16FHruieOYlmSl2zNxwEc35/OTfsyiz5x
+vurulnkCgYEA5muX5TISHJHtKPpnlyf9xK/8OTbGBZrYS6P/Q2ubVOuhO+ScxwzS
+aapwslTqCgsHmUNuAEqVcuNj7vUcnzkX0IBLwjv7aTOfUGRWKGFZOiSS55yKd6Rr
+bqTyWnwev8tgVfZIisS5Sa0uJYPeRGZ1HgB1hekrG/YEYlnW+vGtfFUCgYEAx0g7
+PJ46Ixj9tVYWzyC4bdZunLJjIL1Zk6UgwZIde0H2Dz7c6qUItIexM3+Iw2EBUG+g
+XsP9+fOmcPN4BZ8rwhPmL+onvpTGdAgpKVxRXJAtntmwguX8Et5Ojsy0XKGVPZVJ
+p6Xt251higRB3ykfm/Kfi7RfG/ZF9tf7Pz0gXtUCgYA/wONNKhZyyzl4ThhdbVY8
+lojN98bAhEB2ZVDagap/y5ZX8QAj3vtU+zClVvNOhhC7KjoEYJ6LJDlhQ3aA45Yg
+PW84tcnxKLRa1Pg1wgGjIb130gtJ4TdMbN0VhiQn4wiroDIgGyA9L2qGPL9B46th
++rSJsaMY4HAEGmFuG3Jp5QKBgGJodfAiRp1MWwTwJUVVaB29VVQF91OUjaaOVZWh
+PPPAB+1RYrBwnNLhawz+PqAUyBxbczs417NVsWx3nl5QUsB9KR+iJsxDFZj46rKl
+BvyJqi2WXEbXoVoD85Eq3yobFOKbVQr3snTPy/nmzkyQNy7Aai8H/CuHutcBou2A
+lvqdAoGAa45ey/v4vGdlm37tS+abXrWyhOdV4pEn7lc6/S2bOvd7FFkkjuZ/03HY
+1IoY62vSg6/epcXI31gt1jmM/zllnFZ9QbzxvxQYpdj1qDbs+eJnuzroAAZlPGU5
+QPjtBGzkEg0KqyoUgzrGSeQzHnx7fEMQqobwRgnmZWRcHqBxIqY=
+-----END RSA PRIVATE KEY-----
+"
+
+const OTHER_KEY: &str = "
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9wcZ+PxoX2DbXDUx
+D1oKkyHGLtpg9YrfoaTj1WnM42OhRANCAAR7+yb8sdobPqfKKkhPA8K6eNd99UOY
+2KwHa+++8knB5fjrVaTuRps7ccBPWqxqq1mdmRpE3VC/KifnWnulBUoO
+-----END PRIVATE KEY-----
+"

@@ -1,0 +1,132 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// WebAssembly's system interface (WASI, preview 1): the functions the runtime gives a program
+// (wasmtime, a browser's WASI shim), for the std library's `@os("wasi")` parts. Files are
+// found through the folder the runtime opened for the program (`wasmtime run --dir=.`; `bnl
+// run` opens the current folder): number 3.
+
+import alloc.list { List }
+import alloc.box { Box }
+
+// The opened folder; paths are inside it.
+@os("wasi")
+public const ROOT: u32 = 3
+
+// Errors (errno), as WASI numbers them.
+public const NOT_FOUND: i32 = 44
+public const NO_ACCESS: i32 = 2
+public const EXISTS: i32 = 20
+public const IS_FOLDER: i32 = 31
+public const NOT_ALLOWED: i32 = 76 // outside the folders the program was given
+
+// path_open's flags: create, truncate; and its file flag: append.
+public const CREATE: u32 = 1
+public const TRUNCATE: u32 = 8
+public const APPEND: u32 = 1
+
+// The rights a file or folder is opened with: read, write, seek, tell, sync, flags (bits 0 to
+// 8), list a folder (14), its details (21). More than the folder gives is refused.
+public const ALL_RIGHTS: u64 = 0x2041FF
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function path_open(dir: u32, lookup: u32, path: *const u8, length: usize, open: u32,
+                                     rights: u64, inherited: u64, flags: u32, fd: *mut u32): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function fd_read(fd: u32, pieces: *const usize, count: usize, read: *mut usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function fd_write(fd: u32, pieces: *const usize, count: usize, written: *mut usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function fd_close(fd: u32): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function fd_readdir(fd: u32, buffer: *mut u8, size: usize, cookie: u64, used: *mut usize): i32
+
+// filestat: device (8), inode (8), type (1, at 16: 3 folder, 4 file), links (at 24), size (at 32), times.
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function path_filestat_get(dir: u32, lookup: u32, path: *const u8, length: usize, stat: *mut u64): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function path_create_directory(dir: u32, path: *const u8, length: usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function path_remove_directory(dir: u32, path: *const u8, length: usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function path_unlink_file(dir: u32, path: *const u8, length: usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function path_rename(dir: u32, from: *const u8, fromLength: usize, toDir: u32, to: *const u8, toLength: usize): i32
+
+// Clock 0: real time (since 1970); 1: monotonic. In nanoseconds.
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function clock_time_get(clock: u32, precision: u64, time: *mut u64): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+public extern "C" function poll_oneoff(subscriptions: *const u64, events: *mut u64, count: usize, happened: *mut usize): i32
+
+// The current folder inside the opened one (`env.setCurrentDir`; WASI has none of its own),
+// as a `*mut string`; 0: the opened folder itself.
+@os("wasi")
+static CURRENT: usize = 0
+
+@os("wasi")
+public function currentDir(): &str {
+    unsafe { return if CURRENT == 0 { "." } else { (*(CURRENT as *const string)).text() } }
+}
+
+@os("wasi")
+public function setCurrentDir(dir: string) {
+    unsafe {
+        if CURRENT == 0 {
+            CURRENT = Box.new(dir).intoRaw() as usize
+        } else {
+            *(CURRENT as *mut string) = dir
+        }
+    }
+}
+
+// `path` inside the opened folder: from the current folder unless it starts with "/"; without
+// "./" ("." is the folder itself).
+@os("wasi")
+public function inside(path: &str): string {
+    var p = path
+    var absolute = false
+    for {
+        if p.len() >= 2 && p.bytes()[0] == '.' as u8 && p.bytes()[1] == '/' as u8 {
+            p = &p[2..]
+        } else if p.len() >= 1 && p.bytes()[0] == '/' as u8 {
+            p = &p[1..]
+            absolute = true
+        } else {
+            break
+        }
+    }
+    if p == "." { p = "" }
+    let here = if absolute { "." } else { currentDir() }
+    if here == "." { return string.from(if p.len() == 0 { "." } else { p }) }
+    if p.len() == 0 { return string.from(here) }
+    return "{here}/{p}"
+}
+
+// The time on `clock`, in nanoseconds.
+@os("wasi")
+public function now(clock: u32): i64 {
+    var t: u64 = 0
+    unsafe { clock_time_get(clock, 1000, &mut t) }
+    return t as i64
+}
+
+// Waits `millis` milliseconds (a relative clock subscription on the monotonic clock).
+@os("wasi")
+public function sleep(millis: u64) {
+    // subscription: userdata (8), tag 0 = clock (at 8), clock id (at 16), timeout (24),
+    // precision (32), flags 0 = relative (40); 48 bytes
+    var subscription: [6]u64 = [0, 0, 1, millis * 1000000, 1000, 0]
+    var event: [4]u64 = [0; 4]
+    var happened: usize = 0
+    unsafe { poll_oneoff(subscription.ptr(), event.ptr() as *mut u64, 1, &mut happened) }
+}

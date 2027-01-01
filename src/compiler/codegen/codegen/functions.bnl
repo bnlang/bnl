@@ -1,0 +1,659 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for functions, and C's
+// calling rules (see abi.bnl).
+
+import alloc.list { List }
+import app.llvm.llvm { c, fromC }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, Range, CLOSURE_NONE, Span }
+import app.types.types { Kind }
+import app.types.check { Subst }
+import app.mir.mir { Body }
+import core.text
+import app.codegen.abi {
+    Signature, Part, DIRECT, PIECES, BYVAL, SRET, SPLIT, EXT_NONE, EXT_SIGN, EXT_ZERO,
+}
+import app.codegen.codegen { Codegen, CC_STDCALL, Import, Instance, isWindowsSystemDll }
+
+implement Codegen {
+    // ---- functions ---------------------------------------------------------------------------
+
+    // Type parameters (the owner struct's, then f's own) -> the types of one copy.
+    function typeMap(mut self, f: u32, args: &[]u32): Subst {
+        var m = Subst.new()
+        var i: usize = 0
+        let tp0 = self.ck.ownerParams(f)
+        for k in 0..tp0.count {
+            if i < args.len() { m.add(self.ck.paramTypes.at((tp0.start + k) as usize), args[i]) }
+            i += 1
+        }
+        let tp = self.ast.functions.at(f as usize).typeParams
+        for k in 0..tp.count {
+            if i < args.len() { m.add(self.ck.paramTypes.at((tp.start + k) as usize), args[i]) }
+            i += 1
+        }
+        return m
+    }
+
+    // The LLVM function for f with type arguments `args`, declared on first use. A new
+    // function with a body is queued to be generated.
+    function instance(mut self, f: u32, args0: &[]u32): *mut u8 {
+        let generic = self.isGeneric(f)
+        let none: &[]u32 = &[]
+        let args = if generic { args0 } else { none }
+        var key = string.new()
+        key.push("{f}")
+        for a in args { key.push(",{a}") }
+        if let i = self.instKeys.get(key.text()) {
+            return self.instances.at(i as usize).value
+        }
+        let start = self.instTypes.len() as u32
+        for a in args { self.instTypes.push(a) }
+        let value = self.declare(f, args)
+        self.instances.push(Instance { fn: f, args: Range { start, count: args.len() as u32 }, value })
+        let id = self.instances.len() as u32 - 1
+        self.keyTexts.push(key)
+        self.instKeys.set(self.keyTexts.items()[self.keyTexts.len() - 1].text(), id)
+        let d = self.ast.functions.at(f as usize)
+        if d.body != NONE { self.pending.push(id) }
+        return value
+    }
+
+    // `@variadic("N")` on a C function: its N fixed parameters; -1 if it is not variadic.
+    function variadicFixed(self, f: u32): i32 {
+        let d = self.ast.functions.at(f as usize)
+        for a in self.ast.attrs.items()[d.attrs.start as usize..(d.attrs.start + d.attrs.count) as usize] {
+            if self.ast.str(a.name) == "variadic" && a.hasArg {
+                var n: i32 = 0
+                for b in self.ast.str(a.arg).bytes() { n = n * 10 + (b - '0' as u8) as i32 }
+                return n
+            }
+        }
+        return -1
+    }
+
+    // 32-bit Windows: its own functions (kernel32, ...) are called the "stdcall" way; C
+    // libraries' (ucrtbase, bnl-backend, ...) the C way (isWindowsSystemDll).
+    function isWindowsX86(self): bool { return self.target.isWindows() && self.target.arch == "x86" }
+
+    // The LLVM name for system function `name` on 32-bit Windows: `_name` for the linker, as
+    // its import library has it (`\x01`: LLVM adds no `_` and no `@N` of its own).
+    function undecorated(self, name: &str): List[u8] {
+        var b: List[u8] = List.new()
+        b.push(1)
+        b.push('_' as u8)
+        b.pushAll(name.bytes())
+        b.push(0)
+        return b
+    }
+
+    // Does f have attribute `name`?
+    function hasAttr(self, f: u32, name: &str): bool {
+        let d = self.ast.functions.at(f as usize)
+        for a in self.ast.attrs.items()[d.attrs.start as usize..(d.attrs.start + d.attrs.count) as usize] {
+            if self.ast.str(a.name) == name { return true }
+        }
+        return false
+    }
+
+    // The argument of attribute `name` on f, or NONE.
+    function attrArg(self, f: u32, name: &str): u32 {
+        let d = self.ast.functions.at(f as usize)
+        for a in self.ast.attrs.items()[d.attrs.start as usize..(d.attrs.start + d.attrs.count) as usize] {
+            if self.ast.str(a.name) == name && a.hasArg { return a.arg }
+        }
+        return NONE
+    }
+
+    function linkOf(self, f: u32): u32 {
+        let d = self.ast.functions.at(f as usize)
+        for a in self.ast.attrs.items()[d.attrs.start as usize..(d.attrs.start + d.attrs.count) as usize] {
+            if self.ast.str(a.name) == "link" && a.hasArg { return a.arg }
+        }
+        return NONE
+    }
+
+    function declare(mut self, f: u32, args: &[]u32): *mut u8 {
+        var m = self.typeMap(f, args)
+        let d = self.ast.functions.at(f as usize)
+        var params: List[*mut u8] = List.new()
+        if d.closure != CLOSURE_NONE { params.push(self.ptrType()) } // what it holds
+        for p in self.ast.params.items()[d.params.start as usize..(d.params.start + d.params.count) as usize] {
+            let t = self.ck.resolve(self.ck.subst(self.ck.localTypes.at(p.local as usize), &m))
+            if self.hasValue(t) { params.push(self.lt(t)) }
+        }
+        let ret = self.ck.resolve(self.ck.subst(self.ck.fnRet.at(f as usize), &m))
+        var fnv = 0 as *mut u8
+        unsafe {
+            var rt = if self.hasValue(ret) { self.lt(ret) } else { ll.LLVMVoidTypeInContext(self.ctx) }
+            if d.isAsync { rt = self.ptrType() } // an async function gives its coroutine (a Future)
+            var fty = ll.LLVMFunctionType(rt, params.items().ptr(), params.len() as u32, 0)
+            // a C function: its own name (or `@symbol`'s), found by the linker
+            if d.isExtern && d.body == NONE {
+                let fixed = self.variadicFixed(f)
+                var sig = self.cSignatureOf(f)
+                // open(path, flags, ...): the rest are variadic
+                if fixed >= 0 && fixed as usize <= params.len() {
+                    fty = ll.LLVMFunctionType(rt, params.items().ptr(), fixed as u32, 1)
+                } else {
+                    fty = sig.fty
+                }
+                let sym = self.attrArg(f, "symbol")
+                let name = if sym != NONE { self.ast.str(sym) } else { self.ast.str(d.name) }
+                let link = self.linkOf(f)
+                let stdcall = link != NONE && self.isWindowsX86() && isWindowsSystemDll(self.ast.str(link))
+                var nameC = if stdcall { self.undecorated(name) } else { c(name) }
+                fnv = ll.LLVMGetNamedFunction(self.module, nameC.items().ptr())
+                // several files may declare the same C function: one declaration
+                if fnv == 0 as *mut u8 {
+                    fnv = ll.LLVMAddFunction(self.module, nameC.items().ptr(), fty)
+                    if fixed < 0 { self.cAttributes(&sig, fnv, 0 as *mut u8) }
+                    if stdcall { ll.LLVMSetFunctionCallConv(fnv, CC_STDCALL) }
+                    if link != NONE && self.target.isWindows() {
+                        ll.LLVMSetDLLStorageClass(fnv, 1)
+                        self.imports.push(Import { lib: string.from(self.ast.str(link)), name: string.from(name) })
+                    } else if self.target.isMacos() {
+                        // libSystem, `@link("X")`: libX.dylib next to the program, `@link("/usr/lib/libX.dylib")`
+                        let lib = if link != NONE { self.ast.str(link) } else { "System" }
+                        self.imports.push(Import { lib: string.from(lib), name: string.from(name) })
+                    } else if link != NONE && self.target.isLinux() { // libX.so next to the program
+                        self.imports.push(Import { lib: string.from(self.ast.str(link)), name: string.from(name) })
+                    } else if link != NONE && self.target.isWasm() {
+                        // `@link("wasi_snapshot_preview1")`: the runtime's
+                        self.wasmImport(fnv, self.ast.str(link), name)
+                    } else if d.isJs && self.target.isWasm() {
+                        // the page's: module "env" unless `@link` says
+                        self.wasmImport(fnv, "env", name)
+                    }
+                }
+                return fnv
+            }
+            let interrupt = self.attrArg(f, "interrupt")
+            // called by the hardware, from the vector table
+            if interrupt != NONE && self.target.isNone() {
+                let irq = self.ast.str(interrupt)
+                var nameC = c("bnl_interrupt_{irq}")
+                fnv = ll.LLVMAddFunction(self.module, nameC.items().ptr(), fty)
+                self.interrupts.push(string.from(irq))
+                self.noUnwind(fnv)
+                if self.target.isAvr() { // saves the registers it uses and returns with reti
+                    let k = "signal"
+                    ll.LLVMAddAttributeAtIndex(fnv, 0xFFFFFFFF, ll.LLVMCreateStringAttribute(self.ctx, k.ptr(), 6, "".ptr(), 0))
+                }
+                if self.target.isRiscv() { // saves the registers it uses and returns with mret
+                    let k = "interrupt"
+                    let v = "machine"
+                    ll.LLVMAddAttributeAtIndex(fnv, 0xFFFFFFFF, ll.LLVMCreateStringAttribute(self.ctx, k.ptr(), 9, v.ptr(), 7))
+                }
+                if self.kind(ret) == Kind.Never { self.attribute(fnv, "noreturn") }
+                return fnv
+            }
+            var name = self.functionName(f, args)
+            var nameC = c(name.text())
+            fnv = ll.LLVMAddFunction(self.module, nameC.items().ptr(), fty)
+            ll.LLVMSetLinkage(fnv, 8) // internal
+            if self.isWindowsX86() && self.hasAttr(f, "system") { ll.LLVMSetFunctionCallConv(fnv, CC_STDCALL) }
+            self.noUnwind(fnv)
+            if self.kind(ret) == Kind.Never && !d.isAsync { self.attribute(fnv, "noreturn") }
+            if d.isAsync { self.attribute(fnv, "presplitcoroutine") }
+        }
+        return fnv
+    }
+
+    // A function that unwinding never passes through. 64-bit Windows also gets its unwind
+    // table (.pdata): without it the system cannot walk the stack to the crash handler
+    // (prelude preludeCrashed), nor can a debugger.
+    function noUnwind(mut self, fnv: *mut u8) {
+        self.attribute(fnv, "nounwind")
+        if self.target.isWindows() && !self.isWindowsX86() { self.intAttr(fnv, 0 as *mut u8, 0xFFFFFFFF, "uwtable", 2) }
+    }
+
+    // Code that runs wherever it is loaded: macOS, libraries, and Linux programs on x86-64 and
+    // ARM64 (loaded at a random address, which _start fixes the pointers for).
+    function positionIndependent(self): bool {
+        return self.target.isMacos() || self.program.library || (self.target.isLinux() && self.target.arch != "x86")
+    }
+
+    function attribute(mut self, fnv: *mut u8, name: &str) {
+        unsafe {
+            let k = ll.LLVMGetEnumAttributeKindForName(name.ptr(), name.len())
+            ll.LLVMAddAttributeAtIndex(fnv, 0xFFFFFFFF, ll.LLVMCreateEnumAttribute(self.ctx, k, 0))
+        }
+    }
+
+    // "bn." keeps Bnlang names apart from system symbols such as ExitProcess:
+    // bn.module.Owner.name[args]
+    function functionName(mut self, f: u32, args: &[]u32): string {
+        var s = string.from("bn.")
+        let m = self.hir.fnModule.at(f as usize)
+        let mi = &self.program.modules.items()[m as usize]
+        if !mi.isRoot {
+            s.push(self.ast.str(mi.name))
+            s.push(".")
+        }
+        let owner = self.hir.fnOwner.at(f as usize)
+        if owner != NONE {
+            s.push(self.ast.str(self.ast.structs.at(owner as usize).name))
+            s.push(".")
+        }
+        let im = self.hir.fnImpl.at(f as usize)
+        if im != NONE {
+            for x in self.ck.impls {
+                if x.block == im {
+                    s.push(self.ck.types.name(x.target))
+                    s.push(".")
+                    s.push(self.ast.str(self.ast.interfaces.at(x.iface as usize).name))
+                    s.push(".")
+                }
+            }
+        }
+        s.push(self.ast.str(self.ast.functions.at(f as usize).name))
+        if args.len() > 0 {
+            s.push("[")
+            for i, a in args {
+                if i > 0 { s.push(", ") }
+                s.push(self.ck.types.name(a))
+            }
+            s.push("]")
+        }
+        return s
+    }
+
+    function bodyFor(mut self, f: u32): u32 {
+        if let i = self.bodyOf.get(f as u64) { return i }
+        let body = self.mir.build(f)
+        self.bodies.push(body)
+        let i = self.bodies.len() as u32 - 1
+        self.bodyOf.set(f as u64, i)
+        return i
+    }
+
+    // `preludeEquals[T]` for type t: its body is made for t (mir/build.bnl `buildEquals`).
+    function equalsBodyFor(mut self, f: u32, t: u32): u32 {
+        if let i = self.equalsOf.get(t as u64) { return i }
+        let body = self.mir.buildEquals(f, t)
+        self.bodies.push(body)
+        let i = self.bodies.len() as u32 - 1
+        self.equalsOf.set(t as u64, i)
+        return i
+    }
+
+    // `preludeHash[T]` for type t: its body is made for t (mir/build.bnl `buildHash`).
+    function hashBodyFor(mut self, f: u32, t: u32): u32 {
+        if let i = self.hashOf.get(t as u64) { return i }
+        let body = self.mir.buildHash(f, t)
+        self.bodies.push(body)
+        let i = self.bodies.len() as u32 - 1
+        self.hashOf.set(t as u64, i)
+        return i
+    }
+
+    // `preludeShow[T]` for type t: its body is made for t (mir/build.bnl `buildShow`).
+    function showBodyFor(mut self, f: u32, t: u32): u32 {
+        if let i = self.showOf.get(t as u64) { return i }
+        let body = self.mir.buildShow(f, t)
+        self.bodies.push(body)
+        let i = self.bodies.len() as u32 - 1
+        self.showOf.set(t as u64, i)
+        return i
+    }
+
+    function bd(self): &Body { return &self.bodies.items()[self.body as usize] }
+    // Id k of range r in the body (read each time: generating code can add bodies).
+    function idAt(self, r: Range, k: u32): u32 { return self.bd().ids.at((r.start + k) as usize) }
+
+    // Generates the body of instance i.
+    function define(mut self, i: u32) {
+        let inst = self.instances.at(i as usize)
+        var args: List[u32] = List.new()
+        for k in 0..inst.args.count { args.push(self.instTypes.at((inst.args.start + k) as usize)) }
+        if args.len() == 1 && inst.fn == self.ck.preludeFunction("preludeShow") {
+            self.body = self.showBodyFor(inst.fn, args.at(0))
+        } else if args.len() == 1 && inst.fn == self.ck.preludeFunction("preludeEquals") {
+            self.body = self.equalsBodyFor(inst.fn, args.at(0))
+        } else if args.len() == 1 && inst.fn == self.ck.preludeFunction("preludeHash") {
+            self.body = self.hashBodyFor(inst.fn, args.at(0))
+        } else {
+            self.body = self.bodyFor(inst.fn)
+        }
+        self.map = self.typeMap(inst.fn, args.items())
+        self.fnv = inst.value
+        self.debugFunction(inst.fn)
+        unsafe {
+            let entry = ll.LLVMAppendBasicBlockInContext(self.ctx, self.fnv, "entry".ptr())
+            ll.LLVMPositionBuilderAtEnd(self.ab, entry)
+            self.slots.clear()
+            let nlocals = self.bd().locals.len()
+            for l in 0..nlocals {
+                let t = self.conc(self.bd().locals.at(l).ty)
+                if self.hasValue(t) {
+                    let slot = ll.LLVMBuildAlloca(self.ab, self.lt(t), "".ptr())
+                    self.slots.push(slot)
+                } else {
+                    self.slots.push(0 as *mut u8)
+                }
+            }
+            self.blocks.clear()
+            let nblocks = self.bd().blocks.len()
+            for k in 0..nblocks { self.blocks.push(ll.LLVMAppendBasicBlockInContext(self.ctx, self.fnv, "".ptr())) }
+            // The parameters, into their locals.
+            ll.LLVMPositionBuilderAtEnd(self.b, entry)
+            let isAsync = self.ast.functions.at(inst.fn as usize).isAsync
+            self.coro.on = isAsync
+            var start = if nblocks > 0 { self.blocks.at(0) } else { 0 as *mut u8 }
+            if isAsync { start = self.coroStart() }
+            var arg: u32 = 0
+            for l in 0..self.bd().params {
+                let s = self.slots.at(l as usize)
+                if s == 0 as *mut u8 { continue }
+                ll.LLVMBuildStore(self.b, ll.LLVMGetParam(self.fnv, arg), s)
+                arg += 1
+            }
+            self.dropFlags()
+            if isAsync { self.coroFirstWait() }
+            for k in 0..nblocks {
+                ll.LLVMPositionBuilderAtEnd(self.b, self.blocks.at(k))
+                var s = self.bd().blocks.at(k).first
+                while s != NONE {
+                    let st = self.bd().stmts.at(s as usize)
+                    self.debugAt(st.span)
+                    self.statement(st.kind)
+                    s = st.next
+                }
+                self.debugAt(self.bd().blocks.at(k).termSpan)
+                self.terminator(self.bd().blocks.at(k).term)
+            }
+            ll.LLVMPositionBuilderAtEnd(self.ab, entry)
+            self.debugVariables(entry)
+            ll.LLVMBuildBr(self.ab, start)
+            self.coro.on = false
+        }
+        self.diScope = 0 as *mut u8
+        self.debugAt(Span { lo: 0, hi: 0 })
+    }
+
+    // ---- C's calling rules (see abi.bnl) -----------------------------------------------------
+
+    // The C signature of function f (not generic).
+    function cSignatureOf(mut self, f: u32): Signature {
+        let d = self.ast.functions.at(f as usize)
+        var ps: List[u32] = List.new()
+        for p in self.ast.params.items()[d.params.start as usize..(d.params.start + d.params.count) as usize] {
+            ps.push(self.ck.resolve(self.ck.localTypes.at(p.local as usize)))
+        }
+        var sig = self.cSignature(ps.items(), self.ck.resolve(self.ck.fnRet.at(f as usize)))
+        if d.isJs { // text and byte slices: the address and the length apart
+            for k, t in ps.items() {
+                let inner = if self.ck.kind(t) == Kind.Ref { self.ck.resolve(self.ck.pointee(t)) } else { NONE }
+                if inner != NONE && self.ck.types.isUnsized(inner) {
+                    let len = self.usizeType()
+                    self.abi.asTwo(&mut sig.params.itemsMut()[k], len)
+                }
+            }
+            self.abi.finish(&mut sig)
+        }
+        return sig
+    }
+
+    function cSignature(mut self, params: &[]u32, ret: u32): Signature {
+        var tys: List[*mut u8] = List.new()
+        var exts: List[u32] = List.new()
+        for p in params {
+            tys.push(self.lt(p))
+            exts.push(self.extOf(p))
+        }
+        let has = self.hasValue(ret)
+        exts.push(if has { self.extOf(ret) } else { EXT_NONE })
+        let rt = if has { self.lt(ret) } else { 0 as *mut u8 }
+        return self.abi.signature(tys.items(), rt, exts.items())
+    }
+
+    // How a small integer widens to 32 bits in a C call.
+    function extOf(self, t: u32): u32 {
+        let ty = self.ck.types.get(t)
+        if ty.kind == Kind.Bool { return EXT_ZERO }
+        if ty.kind == Kind.Int && ty.bits < 32 { return if ty.isSigned { EXT_SIGN } else { EXT_ZERO } }
+        return EXT_NONE
+    }
+
+    // The attributes `sig` needs: on function `fnv`, or on the call `call` (if not null).
+    function cAttributes(mut self, sig: &Signature, fnv: *mut u8, call: *mut u8) {
+        var index: u32 = 1
+        if sig.ret.kind == SRET {
+            self.typeAttr(fnv, call, index, "sret", sig.ret.ty)
+            self.intAttr(fnv, call, index, "align", sig.ret.align as u64)
+            index += 1
+        }
+        if sig.ret.ext == EXT_SIGN { self.intAttr(fnv, call, 0, "signext", 0) }
+        if sig.ret.ext == EXT_ZERO { self.intAttr(fnv, call, 0, "zeroext", 0) }
+        for p in sig.params {
+            if p.kind == PIECES {
+                index += p.pieces.len() as u32
+                continue
+            }
+            if p.kind == DIRECT {
+                if p.ext == EXT_SIGN { self.intAttr(fnv, call, index, "signext", 0) }
+                if p.ext == EXT_ZERO { self.intAttr(fnv, call, index, "zeroext", 0) }
+            } else if p.kind == BYVAL {
+                self.typeAttr(fnv, call, index, "byval", p.ty)
+                self.intAttr(fnv, call, index, "align", p.align as u64)
+            }
+            index += 1
+        }
+    }
+
+    function typeAttr(mut self, fnv: *mut u8, call: *mut u8, index: u32, name: &str, ty: *mut u8) {
+        unsafe {
+            let k = ll.LLVMGetEnumAttributeKindForName(name.ptr(), name.len())
+            let a = ll.LLVMCreateTypeAttribute(self.ctx, k, ty)
+            if call != 0 as *mut u8 { ll.LLVMAddCallSiteAttribute(call, index, a) } else { ll.LLVMAddAttributeAtIndex(fnv, index, a) }
+        }
+    }
+
+    function intAttr(mut self, fnv: *mut u8, call: *mut u8, index: u32, name: &str, value: u64) {
+        unsafe {
+            let k = ll.LLVMGetEnumAttributeKindForName(name.ptr(), name.len())
+            let a = ll.LLVMCreateEnumAttribute(self.ctx, k, value)
+            if call != 0 as *mut u8 { ll.LLVMAddCallSiteAttribute(call, index, a) } else { ll.LLVMAddAttributeAtIndex(fnv, index, a) }
+        }
+    }
+
+    // Stack space (in the entry block) for a value of type `ty`, at least 16-byte aligned and
+    // `extra` bytes long (PIECES may read past a small struct).
+    function cSlot(mut self, ty: *mut u8, align: u32): *mut u8 {
+        unsafe {
+            var n = (self.abi.size(ty) + 15) / 16 + 1
+            let slot = ll.LLVMBuildAlloca(self.ab, ll.LLVMArrayType2(ll.LLVMInt64TypeInContext(self.ctx), n * 2), "".ptr())
+            ll.LLVMSetAlignment(slot, if align > 16 { align } else { 16 })
+            return slot
+        }
+    }
+
+    // The address `offset` bytes past `p`.
+    function byteOffset(mut self, p: *mut u8, offset: u64): *mut u8 {
+        if offset == 0 { return p }
+        unsafe {
+            var idx: [1]*mut u8 = [ll.LLVMConstInt(ll.LLVMInt64TypeInContext(self.ctx), offset, 0)]
+            return ll.LLVMBuildGEP2(self.b, ll.LLVMInt8TypeInContext(self.ctx), p, idx.ptr(), 1, "".ptr())
+        }
+    }
+
+    // Bnlang value `v` as the arguments of `part`.
+    function toC(mut self, part: &Part, v: *mut u8, out: &mut List[*mut u8]) {
+        unsafe {
+            if part.kind == DIRECT {
+                out.push(v)
+            } else if part.kind == SPLIT {
+                for i in 0..part.pieces.len() { out.push(ll.LLVMBuildExtractValue(self.b, v, i as u32, "".ptr())) }
+            } else if part.kind == PIECES {
+                let buf = self.cSlot(part.ty, part.align)
+                ll.LLVMBuildStore(self.b, v, buf)
+                for i, piece in part.pieces {
+                    let l = ll.LLVMBuildLoad2(self.b, piece, self.byteOffset(buf, i as u64 * 8), "".ptr())
+                    ll.LLVMSetAlignment(l, if i == 0 { 16 } else { 8 })
+                    out.push(l)
+                }
+            } else { // INDIRECT, BYVAL: the address of a copy
+                let copy = self.cSlot(part.ty, part.align)
+                ll.LLVMBuildStore(self.b, v, copy)
+                out.push(copy)
+            }
+        }
+    }
+
+    // The Bnlang value of `part` from the parameters of `fnv`, from number `at` on.
+    function fromC(mut self, part: &Part, fnv: *mut u8, at: &mut u32): *mut u8 {
+        unsafe {
+            if part.kind == DIRECT {
+                let v = ll.LLVMGetParam(fnv, *at)
+                *at += 1
+                return v
+            }
+            if part.kind == SPLIT {
+                var v = ll.LLVMGetPoison(part.ty)
+                for i in 0..part.pieces.len() {
+                    v = ll.LLVMBuildInsertValue(self.b, v, ll.LLVMGetParam(fnv, *at), i as u32, "".ptr())
+                    *at += 1
+                }
+                return v
+            }
+            if part.kind == PIECES {
+                let buf = self.cSlot(part.ty, part.align)
+                for i in 0..part.pieces.len() {
+                    let st = ll.LLVMBuildStore(self.b, ll.LLVMGetParam(fnv, *at), self.byteOffset(buf, i as u64 * 8))
+                    ll.LLVMSetAlignment(st, if i == 0 { 16 } else { 8 })
+                    *at += 1
+                }
+                return ll.LLVMBuildLoad2(self.b, part.ty, buf, "".ptr())
+            }
+            let p = ll.LLVMGetParam(fnv, *at)
+            *at += 1
+            return ll.LLVMBuildLoad2(self.b, part.ty, p, "".ptr())
+        }
+    }
+
+    // A call of the C function `fnv` (signature `sig`) with the operands `args`.
+    function callC(mut self, sig: &Signature, fnv: *mut u8, args: Range, ret: u32, dest: u32, next: u32) {
+        var vals: List[*mut u8] = List.new()
+        var result = 0 as *mut u8
+        unsafe {
+            if sig.ret.kind == SRET {
+                result = self.cSlot(sig.ret.ty, sig.ret.align)
+                vals.push(result)
+            }
+            var k: usize = 0
+            for a in 0..args.count {
+                let v = self.operand(self.idAt(args, a))
+                if v == 0 as *mut u8 { continue }
+                self.toC(&sig.params.items()[k], v, &mut vals)
+                k += 1
+            }
+            let call = ll.LLVMBuildCall2(self.b, sig.fty, fnv, vals.items().ptr(), vals.len() as u32, "".ptr())
+            if ll.LLVMGetValueKind(fnv) == 5 { // 32-bit Windows system functions: stdcall
+                ll.LLVMSetInstructionCallConv(call, ll.LLVMGetFunctionCallConv(fnv))
+            }
+            self.cAttributes(sig, 0 as *mut u8, call)
+            if next == NONE {
+                ll.LLVMBuildUnreachable(self.b)
+                return
+            }
+            var value = 0 as *mut u8
+            if sig.ret.kind == DIRECT {
+                value = call
+            } else if sig.ret.kind == PIECES {
+                let buf = self.cSlot(sig.ret.ty, sig.ret.align)
+                let st = ll.LLVMBuildStore(self.b, call, buf)
+                ll.LLVMSetAlignment(st, 16)
+                value = ll.LLVMBuildLoad2(self.b, sig.ret.ty, buf, "".ptr())
+            } else if sig.ret.kind == SRET {
+                value = ll.LLVMBuildLoad2(self.b, sig.ret.ty, result, "".ptr())
+            }
+            if dest != NONE && value != 0 as *mut u8 && self.hasValue(ret) {
+                if self.dpaths.len() > 0 { self.beforeWrite(dest) }
+                let pv = self.placeVal(dest)
+                ll.LLVMBuildStore(self.b, value, pv.addr)
+                if self.dpaths.len() > 0 { self.afterWrite(dest) }
+            }
+            ll.LLVMBuildBr(self.b, self.blocks.at(next as usize))
+        }
+    }
+
+    // The C wrapper of Bnlang function f (`extern "C"` with a body, or `@export`): called the
+    // C way, it calls f. `@export`: named f's name (or `@export("name")`'s) for other
+    // programs; otherwise only for this program.
+    function cThunk(mut self, f: u32): *mut u8 {
+        let key = f as u64
+        if let t = self.cThunks.get(key) { return t }
+        let target = self.instance(f, &[])
+        let d = self.ast.functions.at(f as usize)
+        var sig = self.cSignatureOf(f)
+        let exported = self.ck.hasAttribute(d.attrs, "export") || (d.isJs && self.target.isWasm())
+        var name = string.new()
+        if exported {
+            let a = self.attrArg(f, "export")
+            name.push(if a != NONE { self.ast.str(a) } else { self.ast.str(d.name) })
+        } else {
+            name.push("bn.c.")
+            name.push(self.functionName(f, &[]).text())
+        }
+        unsafe {
+            var nameC = c(name.text())
+            // the program may also declare it (`extern`, as std.random's bnl_random_fill): the same
+            // function, not a second one LLVM would rename
+            var g = if exported { ll.LLVMGetNamedFunction(self.module, nameC.items().ptr()) } else { 0 as *mut u8 }
+            if g == 0 as *mut u8 { g = ll.LLVMAddFunction(self.module, nameC.items().ptr(), sig.fty) }
+            self.cThunks.set(key, g)
+            if exported {
+                // dllexport
+                if self.target.isWindows() && self.program.shared { ll.LLVMSetDLLStorageClass(g, 2) }
+                // a WebAssembly export, under its name (not a libcall's)
+                if self.target.isWasm() && !text.startsWith(name.text(), "__") {
+                    let k = "wasm-export-name"
+                    ll.LLVMAddAttributeAtIndex(g, 0xFFFFFFFF, ll.LLVMCreateStringAttribute(self.ctx, k.ptr(), k.len() as u32, name.text().ptr(), name.len() as u32))
+                }
+            } else {
+                ll.LLVMSetLinkage(g, 8) // internal
+            }
+            self.noUnwind(g)
+            self.cAttributes(&sig, g, 0 as *mut u8)
+            let savedFn = self.fnv
+            let savedB = ll.LLVMGetInsertBlock(self.b)
+            let savedDebug = self.debugPause()
+            let savedA = ll.LLVMGetInsertBlock(self.ab)
+            self.fnv = g
+            let entry = self.newBlock()
+            ll.LLVMPositionBuilderAtEnd(self.b, entry)
+            ll.LLVMPositionBuilderAtEnd(self.ab, entry)
+            var at: u32 = if sig.ret.kind == SRET { 1 } else { 0 }
+            var vals: List[*mut u8] = List.new()
+            for p in sig.params { vals.push(self.fromC(p, g, &mut at)) }
+            let fty = ll.LLVMGlobalGetValueType(target)
+            let call = ll.LLVMBuildCall2(self.b, fty, target, vals.items().ptr(), vals.len() as u32, "".ptr())
+            ll.LLVMSetInstructionCallConv(call, ll.LLVMGetFunctionCallConv(target))
+            if sig.ret.kind == DIRECT {
+                ll.LLVMBuildRet(self.b, call)
+            } else if sig.ret.kind == PIECES {
+                let buf = self.cSlot(sig.ret.ty, sig.ret.align)
+                ll.LLVMBuildStore(self.b, call, buf)
+                let rt = self.abi.joined(sig.ret.pieces.items())
+                let l = ll.LLVMBuildLoad2(self.b, rt, buf, "".ptr())
+                ll.LLVMSetAlignment(l, 16)
+                ll.LLVMBuildRet(self.b, l)
+            } else if sig.ret.kind == SRET {
+                ll.LLVMBuildStore(self.b, call, ll.LLVMGetParam(g, 0))
+                ll.LLVMBuildRetVoid(self.b)
+            } else if self.neverReturns(f) {
+                ll.LLVMBuildUnreachable(self.b)
+            } else {
+                ll.LLVMBuildRetVoid(self.b)
+            }
+            self.fnv = savedFn
+            if savedB != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.b, savedB) }
+            self.debugResume(savedDebug)
+            if savedA != 0 as *mut u8 { ll.LLVMPositionBuilderAtEnd(self.ab, savedA) }
+            return g
+        }
+    }
+}

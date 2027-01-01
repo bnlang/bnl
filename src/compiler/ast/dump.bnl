@@ -1,0 +1,547 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The syntax tree as indented text (`bnl ast`).
+
+import alloc.list { List }
+import app.ast.ast { Ast, Module, Range, NONE, TypeKind, ExprNode, StmtNode, PatternKind, SelfKind,
+                     UnaryOp, BinaryOp, binaryOpText }
+import app.basic.utf8 { codePointName }
+
+// The type as written, for messages and dumps: "&mut Point".
+public function typeText(ast: &Ast, id: u32, out: &mut string) {
+    if id == NONE {
+        out.push("?")
+        return
+    }
+    let t = ast.typeExpr(id)
+    match t.kind {
+        .SelfType => out.push("Self"),
+        .Unit => out.push("()"),
+        .Ref => {
+            out.push(if t.isMut { "&mut " } else { "&" })
+            typeText(ast, t.inner, out)
+        }
+        .Ptr => {
+            out.push(if t.isMut { "*mut " } else { "*const " })
+            typeText(ast, t.inner, out)
+        }
+        .Slice => {
+            out.push("[]")
+            typeText(ast, t.inner, out)
+        }
+        .Optional => {
+            typeText(ast, t.inner, out)
+            out.push("?")
+        }
+        .Fn => {
+            out.push("function(")
+            for i, a in ast.idsOf(t.args) {
+                if i > 0 { out.push(", ") }
+                typeText(ast, a, out)
+            }
+            out.push(")")
+            if t.inner != NONE {
+                out.push(": ")
+                typeText(ast, t.inner, out)
+            }
+            if t.isMut {
+                out.push(" + ")
+                out.push(ast.str(t.name))
+            }
+        }
+        .Result => {
+            if t.inner != NONE { typeText(ast, t.inner, out) }
+            out.push("!")
+            if t.error != NONE { typeText(ast, t.error, out) }
+        }
+        .Array => {
+            out.push("[")
+            var n = "N"
+            if t.length != NONE {
+                match ast.expr(t.length).node {
+                    .IntLit(digits, suffix, value, tooLarge) => n = ast.str(digits),
+                    .Name(name) => n = ast.str(name),
+                    _ => {}
+                }
+            }
+            out.push(n)
+            out.push("]")
+            typeText(ast, t.inner, out)
+        }
+        .Named => {
+            if t.module != 0 {
+                out.push(ast.str(t.module))
+                out.push(".")
+            }
+            out.push(ast.str(t.name))
+            if t.args.count > 0 {
+                out.push("[")
+                for i, a in ast.idsOf(t.args) {
+                    if i > 0 { out.push(", ") }
+                    typeText(ast, a, out)
+                }
+                out.push("]")
+            }
+        }
+    }
+}
+
+public function genericParamsText(ast: &Ast, params: Range, out: &mut string) {
+    if params.count == 0 { return }
+    out.push("[")
+    for i in 0..params.count {
+        if i > 0 { out.push(", ") }
+        let p = ast.genericParams.at((params.start + i) as usize)
+        out.push(ast.str(p.name))
+        for j, b in ast.idsOf(p.bounds) {
+            out.push(if j > 0 { " + " } else { ": " })
+            typeText(ast, b, out)
+        }
+    }
+    out.push("]")
+}
+
+function selfText(k: SelfKind): &str {
+    return match k {
+        .Ref => "self",
+        .MutRef => "mut self",
+        .Move => "move self",
+        .None => "",
+    }
+}
+
+const UNARY_NAMES: [5]&str = ["Unary -", "Unary !", "Unary &", "Unary &mut", "Unary *"]
+
+struct Dumper {
+    ast: &Ast
+    out: string
+
+    function indent(mut self, depth: u32) {
+        for i in 0..depth { self.out.push("  ") }
+    }
+
+    function line(mut self, depth: u32, text: &str) {
+        self.indent(depth)
+        self.out.push(text)
+        self.out.push("\n")
+    }
+
+    function typeLine(mut self, depth: u32, label: &str, t: u32) {
+        if t == NONE { return }
+        self.indent(depth)
+        self.out.push(label)
+        self.out.push(": ")
+        typeText(self.ast, t, &mut self.out)
+        self.out.push("\n")
+    }
+
+    function constant(mut self, depth: u32, id: u32) {
+        let c = self.ast.consts.at(id as usize)
+        let kind = if c.isStatic { "Static" } else { "Const" }
+        self.line(depth, "{if c.isPublic { "public " } else { "" }}{kind} {self.ast.str(c.name)}")
+        self.typeLine(depth + 1, "type", c.typeExpr)
+        self.expr(depth + 1, c.init)
+    }
+
+    function stmt(mut self, depth: u32, id: u32) {
+        match self.ast.stmts.at(id as usize).node {
+            .Const(decl) => self.constant(depth, decl),
+            .Let(local, typeExpr, init) => {
+                let v = self.ast.local(local)
+                self.line(depth, "{if v.isMutable { "Var" } else { "Let" }} {self.ast.str(v.name)}")
+                self.typeLine(depth + 1, "type", typeExpr)
+                self.expr(depth + 1, init)
+            }
+            .Expr(e) => self.expr(depth, e),
+        }
+    }
+
+    // A value in a pattern (a literal, a name, `-` and a literal).
+    function value(self, id: u32, out: &mut string) {
+        if id == NONE {
+            out.push("?")
+            return
+        }
+        match self.ast.expr(id).node {
+            .IntLit(digits, suffix, v, tooLarge) => out.push(self.ast.str(digits)),
+            .FloatLit(digits, suffix, v) => out.push(self.ast.str(digits)),
+            .BoolLit(v) => out.push(if v { "true" } else { "false" }),
+            .CharLit(v) => out.push("char {v}"),
+            .Name(name) => out.push(self.ast.str(name)),
+            .StrLit(v) => {
+                out.push("\"")
+                out.push(self.ast.str(v))
+                out.push("\"")
+            }
+            .Unary(op, operand) => {
+                out.push("-")
+                self.value(operand, out)
+            }
+            _ => out.push("?"),
+        }
+    }
+
+    // Patterns are short: printed as text.
+    function pattern(self, id: u32, out: &mut string) {
+        let p = self.ast.pattern(id)
+        match p.kind {
+            .Wild => out.push("_"),
+            .Bind => out.push(self.ast.str(self.ast.local(p.local).name)),
+            .Literal => self.value(p.lo, out),
+            .Range => {
+                self.value(p.lo, out)
+                out.push(if p.inclusive { "..=" } else { ".." })
+                self.value(p.hi, out)
+            }
+            .Variant => {
+                if p.typeName != NONE { typeText(self.ast, p.typeName, out) }
+                out.push(".")
+                out.push(self.ast.str(p.name))
+                if p.hasParens {
+                    out.push("(")
+                    for i in 0..p.args.count {
+                        if i > 0 { out.push(", ") }
+                        self.pattern(self.ast.ids.at((p.args.start + i) as usize), out)
+                    }
+                    out.push(")")
+                }
+            }
+            .Or => {
+                for i in 0..p.args.count {
+                    if i > 0 { out.push(" | ") }
+                    self.pattern(self.ast.ids.at((p.args.start + i) as usize), out)
+                }
+            }
+        }
+    }
+
+    function exprs(mut self, depth: u32, r: Range) {
+        for i in 0..r.count { self.expr(depth, self.ast.ids.at((r.start + i) as usize)) }
+    }
+
+    function expr(mut self, d: u32, id: u32) {
+        let ast = self.ast
+        match ast.expr(id).node {
+            .Error => self.line(d, "Error"),
+            .IntLit(digits, suffix, v, tooLarge) => self.line(d, "Int {ast.str(digits)}{ast.str(suffix)}"),
+            .FloatLit(digits, suffix, v) => self.line(d, "Float {ast.str(digits)}{ast.str(suffix)}"),
+            .BoolLit(v) => self.line(d, if v { "Bool true" } else { "Bool false" }),
+            .CharLit(v) => {
+                var name = codePointName(v)
+                self.line(d, "Char {name.text()}")
+            }
+            .Field(base, name, nameSpan) => {
+                self.line(d, "Field .{ast.str(name)}")
+                if base != NONE { self.expr(d + 1, base) }
+            }
+            .Null => self.line(d, "Null"),
+            .Try(value) => {
+                self.line(d, "Try")
+                self.expr(d + 1, value)
+            }
+            .Await(value) => {
+                self.line(d, "Await")
+                self.expr(d + 1, value)
+            }
+            .Interp(parts) => {
+                self.line(d, "Interp")
+                self.exprs(d + 1, parts)
+            }
+            .Closure(f, isMove) => {
+                self.line(d, if isMove { "Closure move" } else { "Closure" })
+                self.dumpFunction(f, d + 1)
+            }
+            .OrElse(value, errorVar, handler) => {
+                if errorVar != NONE {
+                    self.line(d, "OrElse {ast.str(ast.local(errorVar).name)}")
+                } else {
+                    self.line(d, "OrElse")
+                }
+                self.expr(d + 1, value)
+                self.expr(d + 1, handler)
+            }
+            .Match(value, arms) => {
+                self.line(d, "Match")
+                self.expr(d + 1, value)
+                for i in 0..arms.count {
+                    let a = ast.arms.at((arms.start + i) as usize)
+                    var text = string.from("Arm ")
+                    self.pattern(a.pattern, &mut text)
+                    self.line(d + 1, text.text())
+                    if a.guard != NONE {
+                        self.line(d + 2, "If")
+                        self.expr(d + 3, a.guard)
+                    }
+                    self.expr(d + 2, a.body)
+                }
+            }
+            .StrLit(value) => {
+                var v = string.from("Str \"")
+                for c in ast.str(value).bytes() {
+                    if c == '\n' as u8 {
+                        v.push("\\n")
+                    } else if c == '"' as u8 || c == '\\' as u8 {
+                        v.pushByte('\\' as u8)
+                        v.pushByte(c)
+                    } else {
+                        v.pushByte(c)
+                    }
+                }
+                v.push("\"")
+                self.line(d, v.text())
+            }
+            .MapLit(pairs) => {
+                self.line(d, "Map")
+                for x in ast.idsOf(pairs) { self.expr(d + 1, x) }
+            }
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                if repeatValue != NONE {
+                    self.line(d, "ArrayRepeat")
+                    self.expr(d + 1, repeatValue)
+                    self.expr(d + 1, repeatCount)
+                } else {
+                    self.line(d, "Array")
+                    self.exprs(d + 1, elems)
+                }
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                self.line(d, if !isRange { "Index" } else if inclusive { "IndexRange ..=" } else { "IndexRange .." })
+                self.expr(d + 1, base)
+                if index != NONE { self.expr(d + 1, index) }
+                if isRange {
+                    if lo != NONE { self.expr(d + 1, lo) } else { self.line(d + 1, "(start)") }
+                    if hi != NONE { self.expr(d + 1, hi) } else { self.line(d + 1, "(end)") }
+                }
+            }
+            .StructLit(typeName, fields) => {
+                var text = string.from("StructLit ")
+                typeText(ast, typeName, &mut text)
+                self.line(d, text.text())
+                for i in 0..fields.count {
+                    let f = ast.fieldInits.at((fields.start + i) as usize)
+                    self.line(d + 1, "{ast.str(f.name)}:")
+                    self.expr(d + 2, f.value)
+                }
+            }
+            .Cast(operand, target) => {
+                var text = string.from("Cast as ")
+                typeText(ast, target, &mut text)
+                self.line(d, text.text())
+                self.expr(d + 1, operand)
+            }
+            .For(local, start, end, inclusive, body, indexVar) => {
+                if start == NONE {
+                    self.line(d, "For (forever)")
+                } else { // `For x in ..` (a range), `For x in` / `For i, x in` (items)
+                    var head = string.from("For ")
+                    if indexVar != NONE {
+                        head.push(ast.str(ast.local(indexVar).name))
+                        head.push(", ")
+                    }
+                    head.push(ast.str(ast.local(local).name))
+                    head.push(if end == NONE { " in" } else if inclusive { " in ..=" } else { " in .." })
+                    self.line(d, head.text())
+                    self.expr(d + 1, start)
+                    if end != NONE { self.expr(d + 1, end) }
+                }
+                self.expr(d + 1, body)
+            }
+            .Name(name) => self.line(d, "Name {ast.str(name)}"),
+            .Unary(op, operand) => {
+                self.line(d, UNARY_NAMES[op as usize])
+                self.expr(d + 1, operand)
+            }
+            .Binary(op, lhs, rhs) => {
+                self.line(d, "Binary {binaryOpText(op)}")
+                self.expr(d + 1, lhs)
+                self.expr(d + 1, rhs)
+            }
+            .Assign(op, target, value) => {
+                if op == BinaryOp.None {
+                    self.line(d, "Assign =")
+                } else {
+                    self.line(d, "Assign {binaryOpText(op)}=")
+                }
+                self.expr(d + 1, target)
+                self.expr(d + 1, value)
+            }
+            .Call(callee, args) => {
+                self.line(d, "Call")
+                self.expr(d + 1, callee)
+                self.exprs(d + 1, args)
+            }
+            .Block(stmts, close, isUnsafe) => {
+                self.line(d, if isUnsafe { "UnsafeBlock" } else { "Block" })
+                for i in 0..stmts.count { self.stmt(d + 1, ast.ids.at((stmts.start + i) as usize)) }
+            }
+            .If(bind, cond, thenBlock, elseBranch) => {
+                if bind != NONE {
+                    self.line(d, "IfLet {ast.str(ast.local(bind).name)}")
+                } else {
+                    self.line(d, "If")
+                }
+                self.expr(d + 1, cond)
+                self.expr(d + 1, thenBlock)
+                if elseBranch != NONE {
+                    self.line(d, "Else")
+                    self.expr(d + 1, elseBranch)
+                }
+            }
+            .While(cond, body, bind) => {
+                if bind != NONE {
+                    self.line(d, "WhileLet {ast.str(ast.local(bind).name)}")
+                } else {
+                    self.line(d, "While")
+                }
+                self.expr(d + 1, cond)
+                self.expr(d + 1, body)
+            }
+            .Return(value) => {
+                self.line(d, "Return")
+                if value != NONE { self.expr(d + 1, value) }
+            }
+            .Break => self.line(d, "Break"),
+            .Continue => self.line(d, "Continue"),
+        }
+    }
+
+    function dumpFunction(mut self, id: u32, depth: u32) {
+        let ast = self.ast
+        let f = ast.functions.at(id as usize)
+        var head = string.new()
+        for i in 0..f.attrs.count {
+            let a = ast.attrs.at((f.attrs.start + i) as usize)
+            head.push("@")
+            head.push(ast.str(a.name))
+            if a.hasArg {
+                head.push("(\"")
+                head.push(ast.str(a.arg))
+                head.push("\") ")
+            } else {
+                head.push(" ")
+            }
+        }
+        if f.isPublic { head.push("public ") }
+        if f.isExtern { head.push("Extern ") }
+        if f.isAsync { head.push("Async ") }
+        head.push("Function ")
+        head.push(ast.str(f.name))
+        genericParamsText(ast, f.typeParams, &mut head)
+        head.push("(")
+        for i in 0..f.params.count {
+            if i > 0 { head.push(", ") }
+            if i == 0 && f.selfKind != SelfKind.None {
+                head.push(selfText(f.selfKind))
+                continue
+            }
+            let p = ast.params.at((f.params.start + i) as usize)
+            head.push(ast.str(ast.local(p.local).name))
+            head.push(": ")
+            typeText(ast, p.typeExpr, &mut head)
+        }
+        head.push(")")
+        if f.retExpr != NONE {
+            head.push(": ")
+            typeText(ast, f.retExpr, &mut head)
+        }
+        self.line(depth, head.text())
+        if f.body != NONE { self.expr(depth + 1, f.body) }
+    }
+
+    function functions(mut self, r: Range, depth: u32) {
+        for i in 0..r.count { self.dumpFunction(self.ast.ids.at((r.start + i) as usize), depth) }
+    }
+}
+
+public function dumpAst(ast: &Ast, m: &Module): string {
+    var d = Dumper { ast, out: string.new() }
+    for i in 0..m.consts.count { d.constant(0, ast.ids.at((m.consts.start + i) as usize)) }
+    for i in 0..m.structs.count {
+        let st = ast.structs.at(ast.ids.at((m.structs.start + i) as usize) as usize)
+        var text = string.new()
+        if st.isPublic { text.push("public ") }
+        text.push(if st.isEnum { "Enum " } else { "Struct " })
+        text.push(ast.str(st.name))
+        genericParamsText(ast, st.typeParams, &mut text)
+        d.line(0, text.text())
+        for j in 0..st.variants.count {
+            let v = ast.variants.at((st.variants.start + j) as usize)
+            var vt = string.from("Variant ")
+            vt.push(ast.str(v.name))
+            if v.fields.count > 0 {
+                vt.push("(")
+                for k in 0..v.fields.count {
+                    if k > 0 { vt.push(", ") }
+                    let f = ast.fieldDecls.at((v.fields.start + k) as usize)
+                    if f.name != 0 {
+                        vt.push(ast.str(f.name))
+                        vt.push(": ")
+                    }
+                    typeText(ast, f.typeExpr, &mut vt)
+                }
+                vt.push(")")
+            }
+            d.line(1, vt.text())
+        }
+        for j in 0..st.fields.count {
+            let f = ast.fieldDecls.at((st.fields.start + j) as usize)
+            var ft = string.new()
+            if f.isPublic { ft.push("public ") }
+            ft.push("Field ")
+            ft.push(ast.str(f.name))
+            ft.push(": ")
+            typeText(ast, f.typeExpr, &mut ft)
+            d.line(1, ft.text())
+        }
+        d.functions(st.methods, 1)
+    }
+    for i in 0..m.imports.count {
+        let im = ast.imports.at(ast.ids.at((m.imports.start + i) as usize) as usize)
+        var text = string.from(if im.isPublic { "public Import " } else { "Import " })
+        if im.file != 0 {
+            text.push("\"")
+            text.push(ast.str(im.file))
+            text.push("\"")
+        } else {
+            for j, s in ast.idsOf(im.path) {
+                if j > 0 { text.push(".") }
+                text.push(ast.str(s))
+            }
+        }
+        if im.alias != 0 {
+            text.push(" as ")
+            text.push(ast.str(im.alias))
+        }
+        if im.hasItems {
+            text.push(" {{")
+            for j in 0..im.items.count {
+                let item = ast.importItems.at((im.items.start + j) as usize)
+                text.push(if j > 0 { ", " } else { " " })
+                text.push(ast.str(item.name))
+                if item.alias != 0 {
+                    text.push(" as ")
+                    text.push(ast.str(item.alias))
+                }
+            }
+            text.push(" }}")
+        }
+        d.line(0, text.text())
+    }
+    for i in 0..m.interfaces.count {
+        let it = ast.interfaces.at(ast.ids.at((m.interfaces.start + i) as usize) as usize)
+        d.line(0, "{if it.isPublic { "public " } else { "" }}Interface {ast.str(it.name)}")
+        d.functions(it.methods, 1)
+    }
+    for i in 0..m.impls.count {
+        let im = ast.impls.at(ast.ids.at((m.impls.start + i) as usize) as usize)
+        var text = string.from("Implement ")
+        typeText(ast, im.ifaceName, &mut text)
+        text.push(" for ")
+        typeText(ast, im.target, &mut text)
+        d.line(0, text.text())
+        d.functions(im.methods, 1)
+    }
+    d.functions(m.functions, 0)
+    return d.out
+}

@@ -1,0 +1,9 @@
+arg 1: [two words]
+arg 2: [q"uote]
+arg 3: [end\]
+arg 4: [বাংলা]
+exists: true
+3 lines, apple 3, banana 2, কলা 1
+42 bytes
+after remove: false
+remove again: cannot delete build/files_test.txt: file not found

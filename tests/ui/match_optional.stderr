@@ -1,0 +1,22 @@
+error: this `match` does not handle every value
+ --> tests/ui/match_optional.bnl:4:5
+  |
+4 |     match x {
+  |     ^^^^^^^^^
+  = help: add `null => ...` (or arms for the values left)
+
+error: this `match` does not handle every value
+ --> tests/ui/match_optional.bnl:7:5
+  |
+7 |     match x {
+  |     ^^^^^^^^^
+  = help: add `value => ...` (or arms for the values left)
+
+error: `null` is matched in an arm of its own
+  --> tests/ui/match_optional.bnl:12:9
+   |
+12 |         null | 1 => println("none or one"),
+   |         ^^^^
+   = help: write `null => ...` as a separate arm
+
+bnl0: 3 errors

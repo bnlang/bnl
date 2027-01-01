@@ -1,0 +1,18 @@
+function add(a: i32, b: i32): i32 {
+    return a + b
+}
+
+function main(): i32 {
+    let x = 10
+    x = 11
+    let flag = true
+    let n: u8 = 300
+    let y: i64 = 5
+    let z = add(y, 2)
+    let w = add(1)
+    if flag {
+        return missing
+    }
+    let q = -3u32
+    return flag
+}

@@ -1,0 +1,12 @@
+// exit: 9
+// Qualified names: `module.Type { ... }`, `module.Enum.Variant`, and a module `as` name.
+
+import app.modules.geometry as geo
+
+function main(): i32 {
+    let p = geo.Point { x: 2, y: 3 }
+    let q = geo.moved(p, geo.Dir.East)
+    var total = q.x + q.y
+    if geo.Dir.North == geo.Dir.North { total += 2 }
+    return total
+}

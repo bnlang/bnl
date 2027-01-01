@@ -1,0 +1,9 @@
+box 6
+sum 6
+taken boxed
+owners 2 shared
+owners 3
+owners 2
+end
+drop shared
+drop boxed

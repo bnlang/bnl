@@ -1,0 +1,46 @@
+// exit: 0
+// A named function returning T where a function returning T! or T? is expected: its result
+// is wrapped. An arrow closure `(x) => { ... }` for a `!` function may end without `return`.
+
+function twice(x: i32): i32 { return x * 2 }
+function checked(x: i32): i32! {
+    if x > 100 { return error("too big: {x}") }
+    return x
+}
+function hello() { println("hello from a unit function") }
+
+function run(f: function(i32): i32!, x: i32) {
+    let v = f(x) or err {
+        println("error: {err}")
+        return
+    }
+    println("got {v}")
+}
+
+function maybe(f: function(i32): i32?, x: i32) {
+    if let v = f(x) { println("some {v}") } else { println("none") }
+}
+
+function act(f: function(): !) { f() or err { println("error: {err}") } }
+
+function steps(f: function(i32): ! + Send) {
+    for i in 0..4 { f(i) or err {
+            println("stopped: {err}")
+            return
+        } }
+}
+
+function main() {
+    run(twice, 21)          // wrapped: Ok(42)
+    run(checked, 7)
+    run(checked, 500)
+    run((x) => x + 1, 1)    // a closure takes the type it is given
+    maybe(twice, 4)         // wrapped: Some(8)
+    act(hello)              // () -> !
+    steps((i) => {
+        if i == 2 { return error("at {i}") }
+        println("step {i}")
+    })
+    let keep: function(i32): i32! = twice
+    run(keep, 5)
+}

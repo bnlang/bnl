@@ -1,0 +1,80 @@
+// exit: 0
+// Lists, strings and maps clean up by themselves; `for` and `match` borrow
+// the parts that are not Copy.
+import alloc.list { List }
+import alloc.map { Map }
+import core.mem { forget }
+
+struct Noisy {
+    name: &str
+
+    function drop(mut self) { println("drop {self.name}") }
+}
+
+enum Shape {
+    Named(label: string)
+    Plain(size: i32)
+}
+
+function describe(s: &Shape): string {
+    return match s {
+        .Named(label) => "named {label.text()}", // label: &string (borrowed)
+        .Plain(size) => "plain {size}",          // size: i32 (Copy: a value)
+    }
+}
+
+struct Box {
+    shape: Shape
+
+    function label(self): string {
+        match self.shape { // through `self`: borrowed
+            .Named(l) => return l.copy(),
+            .Plain(_) => return string.from("-"),
+        }
+    }
+}
+
+function main() {
+    // for: the items are borrowed
+    var names: List[string] = List.new()
+    names.push(string.from("Ada"))
+    names.push(string.from("Grace"))
+    for n in names { print("{n.text()} ") }
+    println("")
+    for n in names.itemsMut() { n.push("!") } // `&mut` over a `&mut` slice
+    for i, n in names { print("{i}:{n.text()} ") }
+    println("")
+
+    // match: parts that are not Copy are borrowed
+    let shapes = [Shape.Named(string.from("circle")), Shape.Plain(3)]
+    for s in shapes { println(describe(s).text()) }
+    let b = Box { shape: Shape.Named(string.from("square")) }
+    println(b.label().text())
+
+    // a list cleans up its items: when it goes away, set, clear, truncate
+    var noisy: List[Noisy] = List.new()
+    noisy.push(Noisy { name: "n1" })
+    noisy.push(Noisy { name: "n2" })
+    noisy.push(Noisy { name: "n3" })
+    noisy.set(0, Noisy { name: "n0" }) // drop n1
+    noisy.truncate(2)                  // drop n3
+    let popped = noisy.pop()           // n2, cleaned up at the end of main
+    println("list: {noisy.len()}")
+    {
+        var inner: List[Noisy] = List.new()
+        inner.push(Noisy { name: "inner" })
+    } // drop inner
+    noisy.clear() // drop n0
+    println("cleared")
+
+    // a map cleans up its values
+    var m: Map[i32, Noisy] = Map.new()
+    m.set(1, Noisy { name: "m1" })
+    m.set(1, Noisy { name: "m1b" }) // drop m1
+    m.set(2, Noisy { name: "m2" })
+    if let gone = m.remove(2) { println("removed {gone.name}") } // m2: a temporary, cleaned up at the end of main
+    m.free() // drop m1b
+
+    forget(Noisy { name: "forgotten" }) // never cleaned up
+    println("end")
+}

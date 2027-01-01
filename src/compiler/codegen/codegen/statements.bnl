@@ -1,0 +1,271 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for statements and
+// terminators.
+
+import alloc.list { List }
+import app.llvm.llvm { c }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, Range, SelfKind }
+import app.types.types { Kind }
+import app.types.check { Subst }
+import app.mir.mir { Rvalue, StatementKind, Terminator }
+import app.codegen.codegen { Codegen }
+
+implement Codegen {
+    // ---- statements --------------------------------------------------------------------------
+
+    function statement(mut self, s: StatementKind) {
+        unsafe {
+            match s {
+                .Drop(l) => self.dropLocal(l),
+                .Assign(p, r) => self.assignStmt(p, self.bd().rvalues.at(r as usize)),
+                .CopyBytes(to, from, count) => {
+                    let a = self.operand(to)
+                    let b = self.operand(from)
+                    let n = self.operand(count)
+                    ll.LLVMBuildMemMove(self.b, a, 1, b, 1, n)
+                }
+                .FillBytes(to, value, count) => {
+                    let a = self.operand(to)
+                    let v = self.operand(value)
+                    let n = self.operand(count)
+                    ll.LLVMBuildMemSet(self.b, a, v, n, 1)
+                }
+            }
+        }
+    }
+
+    // Big arrays and structs are copied with memmove / memset: LLVM turns a load or store of
+    // one into an operation per element, which breaks down for big ones.
+    function assignStmt(mut self, p: u32, rv: Rvalue) {
+        self.stmtAt = self.bd().spans.at(p as usize)
+        let t = self.placeType(p)
+        if !self.hasValue(t) {
+            self.rvalue(rv) // computed for what it does
+            return
+        }
+        let big = self.sizeOf(t) >= 256 && (self.kind(t) == Kind.Array || self.kind(t) == Kind.Struct)
+        unsafe {
+            if big {
+                match rv {
+                    .Use(op) => {
+                        match self.bd().operands.at(op as usize) {
+                            .Copy(src) => {
+                                let from = self.placeVal(src)
+                                if self.dpaths.len() > 0 {
+                                    self.moved(src)
+                                    self.beforeWrite(p)
+                                }
+                                let to = self.placeVal(p)
+                                let size = ll.LLVMConstInt(self.usizeType(), self.sizeOf(t), 0)
+                                let align = ll.LLVMABIAlignmentOfType(self.layout, self.lt(t))
+                                ll.LLVMBuildMemMove(self.b, to.addr, align, from.addr, align, size)
+                                if self.dpaths.len() > 0 { self.afterWrite(p) }
+                                return
+                            }
+                            _ => {}
+                        }
+                    }
+                    .Repeat(ty, a) => { // [x; N] with x not a constant: filled in place
+                        let x = self.operand(a)
+                        if ll.LLVMIsConstant(x) == 0 {
+                            if self.dpaths.len() > 0 { self.beforeWrite(p) }
+                            let to = self.placeVal(p)
+                            self.fillRepeat(to.addr, self.conc(ty), x)
+                            if self.dpaths.len() > 0 { self.afterWrite(p) }
+                            return
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let v = self.rvalue(rv)
+            if v == 0 as *mut u8 { return }
+            if self.dpaths.len() > 0 { self.beforeWrite(p) }
+            let to = self.placeVal(p)
+            if big && ll.LLVMIsConstant(v) != 0 {
+                let size = ll.LLVMConstInt(self.usizeType(), self.sizeOf(t), 0)
+                let align = ll.LLVMABIAlignmentOfType(self.layout, self.lt(t))
+                if ll.LLVMIsNull(v) != 0 {
+                    ll.LLVMBuildMemSet(self.b, to.addr, ll.LLVMConstInt(ll.LLVMInt8TypeInContext(self.ctx), 0, 0), size, align)
+                } else {
+                    let g = ll.LLVMAddGlobal(self.module, ll.LLVMTypeOf(v), "big.const".ptr())
+                    ll.LLVMSetInitializer(g, v)
+                    ll.LLVMSetGlobalConstant(g, 1)
+                    ll.LLVMSetLinkage(g, 9)
+                    ll.LLVMSetUnnamedAddress(g, 2)
+                    ll.LLVMBuildMemMove(self.b, to.addr, align, g, align, size)
+                }
+                if self.dpaths.len() > 0 { self.afterWrite(p) }
+                return
+            }
+            ll.LLVMBuildStore(self.b, v, to.addr)
+            if self.dpaths.len() > 0 { self.afterWrite(p) }
+        }
+    }
+
+    // ---- terminators -------------------------------------------------------------------------
+
+    function terminator(mut self, term: Terminator) {
+        unsafe {
+            match term {
+                .None | .Unreachable => { ll.LLVMBuildUnreachable(self.b) }
+                .Goto(target) => { ll.LLVMBuildBr(self.b, self.blocks.at(target as usize)) }
+                .Branch(cond, yes, no) => {
+                    let c = self.operand(cond)
+                    ll.LLVMBuildCondBr(self.b, c, self.blocks.at(yes as usize), self.blocks.at(no as usize))
+                }
+                .Suspend(next, cancel) => self.coroWait(false, self.blocks.at(next as usize), self.blocks.at(cancel as usize)),
+                .Cancelled => { ll.LLVMBuildBr(self.b, self.coro.freeB) }
+                .Return(op) => {
+                    let v = if op != NONE { self.operand(op) } else { 0 as *mut u8 }
+                    let ret = self.conc(self.bd().retType)
+                    if self.coro.on { // the result, into the promise; then the final wait
+                        if v != 0 as *mut u8 && self.hasValue(ret) { ll.LLVMBuildStore(self.b, v, self.coro.promise) }
+                        ll.LLVMBuildBr(self.b, self.coro.finalB)
+                    } else if v != 0 as *mut u8 && self.hasValue(ret) {
+                        ll.LLVMBuildRet(self.b, v)
+                    } else if !self.hasValue(ret) {
+                        ll.LLVMBuildRetVoid(self.b)
+                    } else {
+                        ll.LLVMBuildUnreachable(self.b)
+                    }
+                }
+                .Call(callee, args, dest, next) => self.callTerm(callee, args, dest, next),
+            }
+        }
+    }
+
+    // The function from the `implement` block for type t (an interface's function f).
+    function implMethod(mut self, t: u32, f: u32, targs: &mut List[u32]): u32 {
+        let name = self.ast.functions.at(f as usize).name
+        for i in 0..self.ck.impls.len() {
+            let x = self.ck.impls.at(i)
+            var m = Subst.new()
+            if !self.ck.matchImpl(x, t, &mut m) { continue }
+            for meth in self.ast.idsOf(self.ast.impls.at(x.block as usize).methods) {
+                if self.ast.functions.at(meth as usize).name == name {
+                    for a in m.to { targs.push(a) }
+                    return meth
+                }
+            }
+        }
+        return NONE
+    }
+
+    function callTerm(mut self, ci: u32, args: Range, dest: u32, next: u32) {
+        let callee = self.bd().callees.at(ci as usize)
+        var vals: List[*mut u8] = List.new()
+        // a C function's address
+        if callee.value != NONE && self.kind(self.placeVal(callee.value).ty) == Kind.CFn {
+            let pv = self.placeVal(callee.value)
+            let ft = self.ck.resolve(pv.ty)
+            var ps: List[u32] = List.new()
+            let r = self.ck.types.get(ft).args
+            for i in 0..r.count { ps.push(self.ck.resolve(self.ck.types.argIds.at((r.start + i) as usize))) }
+            let ret = self.ck.resolve(self.pointee(ft))
+            var sig = self.cSignature(ps.items(), ret)
+            unsafe {
+                let fp = ll.LLVMBuildLoad2(self.b, self.ptrType(), pv.addr, "".ptr())
+                self.callC(&sig, fp, args, ret, dest, next)
+            }
+            return
+        }
+        if callee.value != NONE { // a function value: its function, given what it holds first
+            let pv = self.placeVal(callee.value)
+            let ft = pv.ty
+            unsafe {
+                let fp = ll.LLVMBuildLoad2(self.b, self.ptrType(), ll.LLVMBuildStructGEP2(self.b, self.pairType(), pv.addr, 0, "".ptr()), "".ptr())
+                let env = ll.LLVMBuildLoad2(self.b, self.ptrType(), ll.LLVMBuildStructGEP2(self.b, self.pairType(), pv.addr, 1, "".ptr()), "".ptr())
+                vals.push(env)
+                for k in 0..args.count {
+                    let v = self.operand(self.idAt(args, k))
+                    if v != 0 as *mut u8 { vals.push(v) }
+                }
+                var ps: List[*mut u8] = List.new()
+                ps.push(self.ptrType())
+                let r = self.ck.types.get(ft).args
+                for i in 0..r.count {
+                    let t = self.ck.resolve(self.ck.types.argIds.at((r.start + i) as usize))
+                    if self.hasValue(t) { ps.push(self.lt(t)) }
+                }
+                let ret = self.ck.resolve(self.pointee(ft))
+                let rt = if self.hasValue(ret) { self.lt(ret) } else { ll.LLVMVoidTypeInContext(self.ctx) }
+                let fty = ll.LLVMFunctionType(rt, ps.items().ptr(), ps.len() as u32, 0)
+                let call = ll.LLVMBuildCall2(self.b, fty, fp, vals.items().ptr(), vals.len() as u32, "".ptr())
+                if next == NONE {
+                    ll.LLVMBuildUnreachable(self.b)
+                    return
+                }
+                if dest != NONE && self.hasValue(ret) {
+                    if self.dpaths.len() > 0 { self.beforeWrite(dest) }
+                    let dv = self.placeVal(dest)
+                    ll.LLVMBuildStore(self.b, call, dv.addr)
+                    if self.dpaths.len() > 0 { self.afterWrite(dest) }
+                }
+                ll.LLVMBuildBr(self.b, self.blocks.at(next as usize))
+            }
+            return
+        }
+        var f = callee.fn
+        if !callee.viaIface {
+            let fd = self.ast.functions.at(f as usize)
+            // a C function: C's rules
+            if fd.isExtern && fd.body == NONE && self.variadicFixed(f) < 0 {
+                let fnv = self.instance(f, &[])
+                var sig = self.cSignatureOf(f)
+                let ret = self.ck.resolve(self.ck.fnRet.at(f as usize))
+                self.callC(&sig, fnv, args, ret, dest, next)
+                return
+            }
+        }
+        for k in 0..args.count {
+            let v = self.operand(self.idAt(args, k))
+            if v != 0 as *mut u8 { vals.push(v) }
+        }
+        var targs: List[u32] = List.new()
+        if callee.viaIface { // the implementation for this copy's type
+            var rt = self.conc(callee.recvType)
+            if self.ast.functions.at(f as usize).selfKind != SelfKind.Move {
+                while self.kind(rt) == Kind.Ref { // T = &X: the implementation for X wants the &X
+                    unsafe { vals.set(0, ll.LLVMBuildLoad2(self.b, self.lt(rt), vals.at(0), "".ptr())) }
+                    rt = self.ck.resolve(self.pointee(rt))
+                }
+            }
+            let wanted = f
+            f = self.implMethod(rt, f, &mut targs)
+            if f == NONE && self.ast.str(self.ast.functions.at(wanted as usize).name) == "format" {
+                // `Display` for a type without its own: the one the compiler makes
+                f = self.ck.preludeFunction("preludeShow")
+                targs.clear()
+                targs.push(rt)
+            } else if f == NONE && self.ck.hashIface != NONE && self.ast.str(self.ast.functions.at(wanted as usize).name) == "hash" {
+                // `Hash` for a struct, enum or array without its own: the one the compiler makes
+                f = self.ck.preludeFunction("preludeHash")
+                targs.clear()
+                targs.push(rt)
+            }
+        } else {
+            for k in 0..callee.inst.count { targs.push(self.conc(self.idAt(callee.inst, k))) }
+        }
+        let fnv = self.instance(f, targs.items())
+        unsafe {
+            let fty = ll.LLVMGlobalGetValueType(fnv)
+            let call = ll.LLVMBuildCall2(self.b, fty, fnv, vals.items().ptr(), vals.len() as u32, "".ptr())
+            ll.LLVMSetInstructionCallConv(call, ll.LLVMGetFunctionCallConv(fnv))
+            if next == NONE {
+                ll.LLVMBuildUnreachable(self.b)
+                return
+            }
+            if dest != NONE && ll.LLVMGetTypeKind(ll.LLVMGetReturnType(fty)) != 0 {
+                if self.dpaths.len() > 0 { self.beforeWrite(dest) }
+                let pv = self.placeVal(dest)
+                ll.LLVMBuildStore(self.b, call, pv.addr)
+                if self.dpaths.len() > 0 { self.afterWrite(dest) }
+            }
+            ll.LLVMBuildBr(self.b, self.blocks.at(next as usize))
+        }
+    }
+}

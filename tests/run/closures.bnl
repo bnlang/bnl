@@ -1,0 +1,32 @@
+// exit: 0
+// Function values and closures (both forms; captures borrowed, or taken over with `move`).
+function double(x: i32): i32 { return x * 2 }
+
+function apply(f: function(i32): i32, x: i32): i32 {
+    return f(x)
+}
+
+function adder(n: i32): function(i32): i32 {
+    return move (x) => x + n
+}
+
+function main() {
+    let f = (x: i32) => x + 1
+    println("{f(41)}")
+    println("{apply(double, 21)}")
+    println("{apply((x) => x * 10, 4)}")
+    let k = 7
+    println("{apply((x) => x + k, 1)}")
+    let add5 = adder(5)
+    println("{add5(10)}")
+    var count = 0
+    let inc = () => { count += 1 }
+    inc()
+    inc()
+    println("count {count}")
+    let name = string.from("Bnlang")
+    let greet = move () => "hello {name.text()}"
+    println(greet().text())
+    let full = function(a: i32, b: i32): i32 { return a * b }
+    println("{full(6, 7)}")
+}

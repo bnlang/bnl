@@ -1,0 +1,140 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The `[dependencies]` and `[tools]` of a bnl.toml: `name = { git = "..", version = ".." }`
+// or `{ path = ".." }`. The name is how code imports it: `import name.gpio` is its gpio.bnl.
+
+import core.text
+import alloc.list { List }
+import std.fs
+import app.basic.path
+
+public struct DependencySpec {
+    public name: string
+    public git: string      // the repository, or ""
+    public path: string     // a folder (relative to the bnl.toml), or ""
+    public version: string  // what versions a git package may have, as written
+    public line: usize
+}
+
+public struct Manifest {
+    public file: string     // the bnl.toml, as a path
+    public found: bool
+    public dependencies: List[DependencySpec]
+    public tools: List[DependencySpec]
+    public error: string    // why it could not be read, or ""
+}
+
+// The dependencies in `dir`/bnl.toml (none if there is no such file).
+public function readManifest(dir: &str): Manifest {
+    var m = Manifest { file: path.join(dir, "bnl.toml"), found: false, dependencies: List.new(), tools: List.new(), error: string.new() }
+    if !fs.exists(m.file.text()) { return m }
+    m.found = true
+    var source = fs.readFile(m.file.text()) or err {
+        m.error.push("cannot read {m.file.text()}")
+        return m
+    }
+    var table = "" // "dependencies", "tools", or another table
+    var lineNumber: usize = 0
+    for raw in text.lines(source.text()) {
+        lineNumber += 1
+        let line = withoutComment(raw)
+        if line.len() == 0 { continue }
+        if text.startsWith(line, "[") {
+            table = if line == "[dependencies]" { "dependencies" } else if line == "[tools]" { "tools" } else { "" }
+            continue
+        }
+        if table.len() == 0 { continue }
+        let tool = table == "tools"
+        var e = parseDependency(line, lineNumber, if tool { &mut m.tools } else { &mut m.dependencies }, tool)
+        if !e.isEmpty() {
+            m.error.push("{m.file.text()}:{lineNumber}: {e.text()}")
+            return m
+        }
+    }
+    return m
+}
+
+// A line without spaces around it and without a `# comment` (outside quotes).
+public function withoutComment(raw: &str): &str {
+    let b = raw.bytes()
+    var quoted = false
+    var end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '"' as u8 { quoted = !quoted }
+        if b[i] == '#' as u8 && !quoted {
+            end = i
+            break
+        }
+    }
+    return text.trim(&raw[0..end])
+}
+
+// `name = { key = "value", ... }`, added to `list` (of dependencies, or of tools). Returns
+// what is wrong, or "".
+function parseDependency(line: &str, lineNumber: usize, list: &mut List[DependencySpec], tool: bool): string {
+    let form = "write `name = {{ git = \"URL\", version = \"1.0\" }}` or `name = {{ path = \"../folder\" }}`"
+    let kind = if tool { "tool" } else { "dependency" }
+    var eq: usize = 0
+    if let at = text.find(line, "=") { eq = at } else { return "expected a {kind}: {form}" }
+    let name = text.trim(&line[0..eq])
+    if !isPackageName(name) {
+        return "`{name}` cannot be a {if tool { "tool" } else { "package" }} name: use letters, digits and `_`, starting with a letter"
+    }
+    if !tool && name == "std" || name == "core" || name == "alloc" || name == "app" {
+        return "`{name}` cannot be a package name: `import {name}.x` already means something else"
+    }
+    for d in list {
+        if d.name.text() == name { return "`{name}` is already a {kind}" }
+    }
+    var spec = DependencySpec { name: string.from(name), git: string.new(), path: string.new(),
+                                version: string.new(), line: lineNumber }
+    let value = text.trim(&line[eq + 1..])
+    if !text.startsWith(value, "{{") || !text.endsWith(value, "}}") {
+        return "the {kind} `{name}` needs a table: {form}"
+    }
+    let inner = text.trim(&value[1..value.len() - 1])
+    for part in text.split(inner, ",") {
+        let p = text.trim(part)
+        if p.len() == 0 { continue }
+        var at: usize = 0
+        if let k = text.find(p, "=") { at = k } else { return "expected `key = \"value\"` in the table of `{name}`" }
+        let key = text.trim(&p[0..at])
+        let v = text.trim(&p[at + 1..])
+        if v.len() < 2 || !text.startsWith(v, "\"") || !text.endsWith(v, "\"") {
+            return "the value of `{key}` must be text in quotes"
+        }
+        let s = &v[1..v.len() - 1]
+        if key == "git" {
+            spec.git.push(s)
+        } else if key == "path" {
+            spec.path.push(s)
+        } else if key == "version" {
+            spec.version.push(s)
+        } else {
+            return "unknown key `{key}` for a {kind} (known: git, version, path)"
+        }
+    }
+    if spec.git.isEmpty() == spec.path.isEmpty() {
+        return "the {kind} `{name}` needs either `git` or `path`: {form}"
+    }
+    if !spec.git.isEmpty() && spec.version.isEmpty() {
+        return "the {kind} `{name}` needs a version, e.g. `version = \"1.0\"` (the newest 1.x)"
+    }
+    if !spec.path.isEmpty() && !spec.version.isEmpty() {
+        return "a `path` {kind} has no version (the folder is used as it is)"
+    }
+    list.push(spec)
+    return string.new()
+}
+
+public function isPackageName(name: &str): bool {
+    if name.len() == 0 { return false }
+    for i, b in name.bytes() {
+        let letter = (b >= 'a' as u8 && b <= 'z' as u8) || (b >= 'A' as u8 && b <= 'Z' as u8)
+        let digit = b >= '0' as u8 && b <= '9' as u8
+        if i == 0 && !letter { return false }
+        if !letter && !digit && b != '_' as u8 { return false }
+    }
+    return true
+}

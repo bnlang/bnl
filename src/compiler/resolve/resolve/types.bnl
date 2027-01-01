@@ -1,0 +1,572 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Name resolution (app.resolve.resolve): the functions of Resolver for scopes, type
+// parameters, types, and structs, signatures, interfaces and implement blocks.
+
+import alloc.list { List }
+import app.ast.ast { NONE, Span, Range, TypeKind, SelfKind }
+import app.ast.dump { typeText }
+import app.hir.hir { Res, Item, ItemKind, itemKindText, builtinType, builtinTypeName }
+import app.resolve.resolve { Resolver, Binding, isError }
+
+implement Resolver {
+    // ---- scopes ------------------------------------------------------------------------------
+
+    function pushScope(mut self) { self.scopeStarts.push(self.bindings.len()) }
+
+    function popScope(mut self) {
+        if let start = self.scopeStarts.pop() {
+            while self.bindings.len() > start { self.bindings.pop() }
+        }
+    }
+
+    function declareLocal(mut self, local: u32) {
+        self.bindings.push(Binding { name: self.ast.local(local).name, res: Res.Local(local), isVar: true })
+    }
+
+    // A variable or constant in scope (in each scope, variables first), else a constant of
+    // the module. Res.None if neither.
+    function lookup(self, name: u32): Res {
+        var end = self.bindings.len()
+        var s = self.scopeStarts.len()
+        while s > 0 {
+            s -= 1
+            let start = self.scopeStarts.at(s)
+            var i = end
+            while i > start {
+                i -= 1
+                let b = self.bindings.at(i)
+                if b.isVar && b.name == name { return b.res }
+            }
+            i = end
+            while i > start {
+                i -= 1
+                let b = self.bindings.at(i)
+                if !b.isVar && b.name == name { return b.res }
+            }
+            end = start
+        }
+        let c = self.findKind(name, ItemKind.Const)
+        if c != NONE { return Res.Const(c) }
+        return Res.None
+    }
+
+    function isNone(self, r: Res): bool {
+        return match r {
+            .None => true,
+            _ => false,
+        }
+    }
+
+    // ---- type parameters ---------------------------------------------------------------------
+
+    function pushGenericParams(mut self, params: Range): usize {
+        for k in 0..params.count { self.tparams.push(params.start + k) }
+        return params.count as usize
+    }
+
+    function popGenericParams(mut self, n: usize) {
+        for i in 0..n { self.tparams.pop() }
+    }
+
+    // The owner struct's type parameters and the function's own.
+    function pushGenericsOf(mut self, f: u32): usize {
+        var n: usize = 0
+        let owner = self.hir.fnOwner.at(f as usize)
+        if owner != NONE { n += self.pushGenericParams(self.ast.structs.at(owner as usize).typeParams) }
+        let im = self.hir.fnImpl.at(f as usize)
+        if im != NONE { n += self.pushGenericParams(self.ast.impls.at(im as usize).typeParams) }
+        n += self.pushGenericParams(self.ast.functions.at(f as usize).typeParams)
+        return n
+    }
+
+    function lookupTypeParam(self, name: u32): u32 {
+        var i = self.tparams.len()
+        while i > self.tparamFloor {
+            i -= 1
+            let p = self.tparams.at(i)
+            if self.ast.genericParams.at(p as usize).name == name { return p }
+        }
+        return NONE
+    }
+
+    // Checks the names of `params` and resolves their bounds.
+    function declareGenericParams(mut self, params: Range) {
+        for i in 0..params.count {
+            let p = self.ast.genericParams.at((params.start + i) as usize)
+            for j in 0..i {
+                if self.ast.genericParams.at((params.start + j) as usize).name == p.name {
+                    self.error(p.span, "type parameter `{self.ast.str(p.name)}` is defined more than once")
+                }
+            }
+        }
+        let pushed = self.pushGenericParams(params)
+        for i in 0..params.count {
+            let p = self.ast.genericParams.at((params.start + i) as usize)
+            for b in self.ast.idsOf(p.bounds) { self.resolveInterface(b) }
+        }
+        self.popGenericParams(pushed)
+    }
+
+    // The interface a bound or `implement` names, or NONE (reported).
+    function resolveInterface(mut self, ty: u32): u32 {
+        let t = self.ast.typeExpr(ty)
+        var item: Item? = null
+        if t.kind == TypeKind.Named && t.module != 0 { // shapes.Area
+            let m = self.moduleNamed(t.module)
+            if m == NONE {
+                self.error(t.moduleSpan, "`{self.ast.str(t.module)}` is not a module")
+                return NONE
+            }
+            item = self.findIn(m, t.name, t.span, true)
+            if item == null { return NONE }
+        } else if t.kind == TypeKind.Named {
+            item = self.findItem(t.name)
+        }
+        if let i = item {
+            if i.kind == ItemKind.Interface {
+                self.hir.types.set(ty as usize, Res.Interface(i.id))
+                return i.id
+            }
+        }
+        var written = string.new()
+        typeText(self.ast, ty, &mut written)
+        self.error(t.span, "`{written.text()}` is not an interface")
+        if let i = item {
+            if i.kind == ItemKind.Struct {
+                let what = if self.ast.structs.at(i.id as usize).isEnum { "enum" } else { "struct" }
+                self.note("`{written.text()}` is a {what}; bounds and `implement` name an `interface`")
+            }
+        }
+        return NONE
+    }
+
+    // ---- types -------------------------------------------------------------------------------
+
+    // Resolves a type written in the source; Res.Error if it is wrong (reported).
+    function resolveType(mut self, ty: u32): Res {
+        if ty == NONE { return Res.Error }
+        let t = self.ast.typeExpr(ty)
+        var r = Res.None
+        match t.kind {
+            .Unit => {}
+            .Ref | .Ptr | .Slice | .Optional => {
+                if isError(self.resolveType(t.inner)) { r = Res.Error }
+            }
+            .Array => {
+                let inner = self.resolveType(t.inner)
+                self.evalLength(t.length)
+                if isError(inner) { r = Res.Error }
+            }
+            .Result => {
+                let inner = if t.inner != NONE { self.resolveType(t.inner) } else { Res.None }
+                let err = if t.error != NONE { self.resolveType(t.error) } else { Res.None }
+                if isError(inner) || isError(err) { r = Res.Error }
+            }
+            .Fn => {
+                for a in self.ast.idsOf(t.args) {
+                    if isError(self.resolveType(a)) { r = Res.Error }
+                }
+                if t.inner != NONE && isError(self.resolveType(t.inner)) { r = Res.Error }
+            }
+            .SelfType => {
+                if self.hasSelf || self.currentStruct != NONE {
+                    r = Res.SelfType
+                } else {
+                    self.error(t.span, "`Self` can only be used inside a `struct`")
+                    r = Res.Error
+                }
+            }
+            .Named => r = self.resolveNamed(t.span, t.name, t.module, t.moduleSpan, t.args),
+        }
+        self.hir.types.set(ty as usize, r)
+        return r
+    }
+
+    // A use of `type Name = T`: what T is (a struct or built-in type when T is a plain name,
+    // so that `Name {{ ... }}` and `Name.Variant` work too; else Res.Alias).
+    function useAlias(mut self, item: Item, span: Span, args: Range): Res {
+        if args.count > 0 {
+            self.error(span, "the type alias `{self.ast.str(self.ast.typeAliases.at(item.id as usize).name)}` takes no type arguments")
+            return Res.Error
+        }
+        return self.resolveAlias(item.id, item.home)
+    }
+
+    // Resolves the type of alias `a` once, in its own file and without the type parameters
+    // of where it is used.
+    function resolveAlias(mut self, a: u32, home: u32): Res {
+        let state = self.aliasState.at(a as usize)
+        if state == 2 { return self.aliasRes.at(a as usize) }
+        let d = self.ast.typeAliases.at(a as usize)
+        if state == 1 {
+            self.error(d.nameSpan, "the type alias `{self.ast.str(d.name)}` refers to itself")
+            return Res.Error
+        }
+        self.aliasState.set(a as usize, 1)
+        let savedCurrent = self.current
+        let savedStruct = self.currentStruct
+        let savedSelf = self.hasSelf
+        let savedFloor = self.tparamFloor
+        self.current = home
+        self.currentStruct = NONE
+        self.hasSelf = false
+        self.tparamFloor = self.tparams.len()
+        let r = self.resolveType(d.target)
+        self.current = savedCurrent
+        self.currentStruct = savedStruct
+        self.hasSelf = savedSelf
+        self.tparamFloor = savedFloor
+        let t = self.ast.typeExpr(d.target)
+        var out = Res.Alias(a)
+        if isError(r) {
+            out = Res.Error
+        } else if t.kind == TypeKind.Named && t.args.count == 0 {
+            out = r // a plain name: the struct or built-in type itself
+        }
+        self.aliasState.set(a as usize, 2)
+        self.aliasRes.set(a as usize, out)
+        return out
+    }
+
+    function resolveNamed(mut self, span: Span, name: u32, module: u32, moduleSpan: Span, args: Range): Res {
+        if name == 0 { return Res.Error }
+        let tn = self.ast.str(name)
+        let p = self.lookupTypeParam(name)
+        if p != NONE {
+            if args.count > 0 { self.error(span, "type parameter `{tn}` takes no type arguments") }
+            return Res.TypeParam(p)
+        }
+        let b = builtinType(tn)
+        if b != NONE {
+            if args.count > 0 { self.error(span, "`{tn}` takes no type arguments") }
+            return Res.Builtin(b)
+        }
+        var found = NONE
+        if module != 0 { // geometry.Point
+            let mn = self.ast.str(module)
+            let m = self.moduleNamed(module)
+            if m == NONE {
+                self.error(moduleSpan, "`{mn}` is not a module")
+                self.help("import it first: `import app.{mn}`")
+                return Res.Error
+            }
+            if let item = self.findIn(m, name, span, true) {
+                if item.kind == ItemKind.TypeAlias { return self.useAlias(item, span, args) }
+                if item.kind == ItemKind.Interface {
+                    self.error(span, "`{tn}` is an interface, not a type")
+                    self.help("use a type parameter with it as a bound: `function f[T: {mn}.{tn}](x: T)`")
+                    return Res.Error
+                }
+                if item.kind != ItemKind.Struct {
+                    self.error(span, "`{mn}.{tn}` is a {itemKindText(item.kind)}, not a type")
+                    return Res.Error
+                }
+                found = item.id
+            } else {
+                return Res.Error
+            }
+        } else {
+            if let item = self.findItem(name) {
+                if item.kind == ItemKind.TypeAlias { return self.useAlias(item, span, args) }
+            }
+            found = self.findStruct(name)
+        }
+        if found != NONE {
+            let s = self.ast.structs.at(found as usize)
+            let want = s.typeParams.count
+            if args.count == 0 {
+                if want == 0 || found == self.currentStruct { return Res.Struct(found) }
+                var params = string.new()
+                for k in 0..want {
+                    if k > 0 { params.push(", ") }
+                    params.push(self.ast.str(self.ast.genericParams.at((s.typeParams.start + k) as usize).name))
+                }
+                self.error(span, "`{tn}` needs type arguments: `{tn}[{params.text()}]`")
+                self.help("e.g. `{tn}[i32{if want > 1 { ", ..." } else { "" }}]`")
+                return Res.Error
+            }
+            if args.count != want {
+                self.error(span, "`{tn}` takes {want} type argument{if want == 1 { "" } else { "s" }}, but {args.count} were given")
+                return Res.Error
+            }
+            for a in self.ast.idsOf(args) {
+                if isError(self.resolveType(a)) { return Res.Error }
+            }
+            return Res.Struct(found)
+        }
+        if self.findInterface(name) != NONE {
+            self.error(span, "`{tn}` is an interface, not a type")
+            self.help("use a type parameter with it as a bound: `function f[T: {tn}](x: T)`")
+            return Res.Error
+        }
+        self.error(span, "unknown type `{tn}`")
+        self.help("available types: int uint i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize byte float f32 f64 bool char, and structs defined in this file")
+        return Res.Error
+    }
+
+    // The type as messages show it (`isize` for `int`, `Pair[i32, f64]`), for a
+    // resolved named type; null for other types.
+    function typeName(self, ty: u32): string? {
+        let t = self.ast.typeExpr(ty)
+        if t.kind != TypeKind.Named { return null }
+        match self.hir.types.at(ty as usize) {
+            .Builtin(b) => {
+                let n = builtinTypeName(b)
+                let canonical = if n == "int" { "isize" } else if n == "uint" { "usize" }
+                                else if n == "byte" { "u8" } else if n == "float" { "f64" } else { n }
+                return string.from(canonical)
+            }
+            .TypeParam(p) => return string.from(self.ast.str(self.ast.genericParams.at(p as usize).name)),
+            .Struct(s) => {
+                var out = string.from(self.ast.str(self.ast.structs.at(s as usize).name))
+                if t.args.count == 0 { return out }
+                out.push("[")
+                for k, a in self.ast.idsOf(t.args) {
+                    if k > 0 { out.push(", ") }
+                    if let n = self.typeName(a) {
+                        out.push(n.text())
+                    } else {
+                        return null
+                    }
+                }
+                out.push("]")
+                return out
+            }
+            _ => return null,
+        }
+    }
+
+    // `N` in `[N]T` and `[value; N]`: a constant value.
+    function evalLength(mut self, e: u32) {
+        if e == NONE { return }
+        let saved = self.inConst
+        self.inConst = true
+        if self.constShapeOk(e) { self.expr(e) }
+        self.inConst = saved
+    }
+
+    // Constants are numbers, text, arrays of these, other constants, operators and `as`.
+    function constShapeOk(mut self, e: u32): bool {
+        match self.ast.expr(e).node {
+            .Error | .IntLit(_, _, _, _) | .FloatLit(_, _, _) | .BoolLit(_) | .CharLit(_) | .Name(_) | .StrLit(_) => return true,
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                if repeatValue != NONE { return self.constShapeOk(repeatValue) && self.constShapeOk(repeatCount) }
+                var ok = true
+                for x in self.ast.idsOf(elems) { ok = self.constShapeOk(x) && ok }
+                return ok
+            }
+            .Unary(op, operand) => return self.constShapeOk(operand),
+            .Cast(operand, target) => return self.constShapeOk(operand),
+            .Binary(op, lhs, rhs) => return self.constShapeOk(lhs) && self.constShapeOk(rhs),
+            _ => {
+                self.error(self.ast.span(e), if self.inStatic { "a static's first value must be computable while compiling" }
+                                             else { "a constant's value must be computable while compiling" })
+                self.help("use numbers, `true`/`false`, characters, text, arrays of these, other constants, operators and `as`; use `let` for other values")
+                return false
+            }
+        }
+    }
+
+    // ---- structs, signatures, interfaces, implement blocks -----------------------------------
+
+    function resolveStructFields(mut self) {
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for s in self.ast.idsOf(items.structs) {
+                self.currentStruct = s
+                self.current = mi as u32
+                let sd = self.ast.structs.at(s as usize)
+                let sn = self.ast.str(sd.name)
+                let n = self.pushGenericParams(sd.typeParams)
+                for i in 0..sd.fields.count {
+                    let f = self.ast.fieldDecls.at((sd.fields.start + i) as usize)
+                    self.resolveType(f.typeExpr)
+                    for j in 0..i {
+                        let g = self.ast.fieldDecls.at((sd.fields.start + j) as usize)
+                        if g.name == f.name || (f.alias != NONE && (g.name == f.alias || g.alias == f.alias)) || (g.alias != NONE && g.alias == f.name) {
+                            self.error(f.span, "field `{self.ast.str(f.name)}` is defined more than once{if g.name == f.name { "" } else { " (counting `@alias` names)" }}")
+                        }
+                    }
+                    if self.findMethod(s, f.name) != NONE || (f.alias != NONE && self.findMethod(s, f.alias) != NONE) {
+                        self.error(f.span, "`{self.ast.str(f.name)}` is both a field and a function of `{sn}`{if self.findMethod(s, f.name) != NONE { "" } else { " (counting `@alias` names)" }}")
+                    }
+                }
+                for i in 0..sd.variants.count {
+                    let v = self.ast.variants.at((sd.variants.start + i) as usize)
+                    for k in 0..v.fields.count {
+                        self.resolveType(self.ast.fieldDecls.at((v.fields.start + k) as usize).typeExpr)
+                    }
+                    for j in 0..i {
+                        let w = self.ast.variants.at((sd.variants.start + j) as usize)
+                        if w.name == v.name || (v.alias != NONE && (w.name == v.alias || w.alias == v.alias)) || (w.alias != NONE && w.alias == v.name) {
+                            self.error(v.span, "variant `{self.ast.str(v.name)}` is defined more than once{if w.name == v.name { "" } else { " (counting `@alias` names)" }}")
+                        }
+                    }
+                    if self.findMethod(s, v.name) != NONE {
+                        self.error(v.span, "`{self.ast.str(v.name)}` is both a variant and a function of `{sn}`")
+                    }
+                }
+                if sd.isEnum && sd.variants.count > 65536 {
+                    self.error(sd.nameSpan, "an enum can have at most 65536 variants")
+                }
+                self.popGenericParams(n)
+            }
+        }
+        self.currentStruct = NONE
+    }
+
+    function resolveSignature(mut self, f: u32) {
+        let d = self.ast.functions.at(f as usize)
+        if d.retExpr != NONE { self.resolveType(d.retExpr) }
+        for i in 0..d.params.count {
+            if i == 0 && d.selfKind != SelfKind.None { continue }
+            self.resolveType(self.ast.params.at((d.params.start + i) as usize).typeExpr)
+        }
+    }
+
+    function checkInterfaces(mut self) {
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for i in self.ast.idsOf(items.interfaces) {
+                self.hasSelf = true
+                self.current = mi as u32
+                let methods = self.ast.interfaces.at(i as usize).methods
+                for k in 0..methods.count {
+                    let f = self.ast.ids.at((methods.start + k) as usize)
+                    let d = self.ast.functions.at(f as usize)
+                    if d.typeParams.count > 0 {
+                        self.error(d.nameSpan, "functions in an interface cannot have type parameters (yet)")
+                    }
+                    if d.selfKind == SelfKind.None {
+                        self.error(d.nameSpan, "functions in an interface must take `self` (for now)")
+                        self.help("write `function {self.ast.str(d.name)}(self, ...)`")
+                    }
+                    for j in 0..k {
+                        let other = self.ast.ids.at((methods.start + j) as usize)
+                        if self.ast.functions.at(other as usize).name == d.name {
+                            self.error(d.nameSpan, "`{self.ast.str(d.name)}` is defined more than once here")
+                        }
+                    }
+                    self.resolveSignature(f)
+                }
+                self.hasSelf = false
+            }
+        }
+    }
+
+    function isBuiltinInterface(self, i: u32): bool {
+        if self.hir.ifaceModule.at(i as usize) != self.hir.prelude { return false }
+        let n = self.ast.str(self.ast.interfaces.at(i as usize).name)
+        return n == "Eq" || n == "Ord" || n == "Num"
+    }
+
+    function resolveImpls(mut self) {
+        let base = self.tparams.len()
+        var seen: List[string] = List.new() // "interface id:type" of the blocks so far
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for im in self.ast.idsOf(items.impls) {
+                self.current = mi as u32
+                while self.tparams.len() > base { self.tparams.pop() } // the last block's
+                let d = self.ast.impls.at(im as usize)
+                self.declareGenericParams(d.typeParams)
+                let generics = self.pushGenericParams(d.typeParams)
+                let iface = self.resolveInterface(d.ifaceName)
+                let target = self.resolveType(d.target)
+                // A block that cannot be used is skipped from here on.
+                if iface == NONE || isError(target) { continue }
+                let iname = self.ast.str(self.ast.interfaces.at(iface as usize).name)
+                if self.isBuiltinInterface(iface) {
+                    self.error(self.ast.typeExpr(d.ifaceName).span, "`{iname}` is built in: numbers and `char` have it")
+                    self.note("other types cannot implement it yet (operator overloading comes later)")
+                    continue
+                }
+                let tt = self.ast.typeExpr(d.target)
+                var named = true
+                match target {
+                    .TypeParam(_) => named = false,
+                    _ => {}
+                }
+                if tt.kind == TypeKind.Ref || tt.kind == TypeKind.Ptr || tt.kind == TypeKind.Slice || !named {
+                    self.error(tt.span, "an interface can only be implemented for a named type, like a struct, an enum or `i32`")
+                    continue
+                }
+                if let tn = self.typeName(d.target) {
+                    // the same struct (two modules may each have an `A`)
+                    var which = string.new()
+                    match target {
+                        .Struct(id) => which = "s{id}",
+                        _ => {}
+                    }
+                    let k = "{iface}:{which.text()}:{tn.text()}"
+                    var dup = false
+                    for s in seen {
+                        if s.text() == k.text() { dup = true }
+                    }
+                    if dup {
+                        self.error(d.span, "`{iname}` is already implemented for `{tn.text()}`")
+                        self.help("keep one `implement {iname} for {tn.text()}` block")
+                        var x = k
+                        var y = tn
+                        continue
+                    }
+                    seen.push(k)
+                    var y = tn
+                }
+                self.hir.implOk.set(im as usize, true)
+                let st = match target {
+                    .Struct(s) => s,
+                    _ => NONE,
+                }
+                self.hir.implStruct.set(im as usize, st)
+                self.hasSelf = true
+                self.currentStruct = st
+                for f in self.ast.idsOf(d.methods) {
+                    let fd = self.ast.functions.at(f as usize)
+                    if fd.typeParams.count > 0 {
+                        self.error(fd.nameSpan, "functions in an `implement` block cannot have type parameters (yet)")
+                    }
+                    self.resolveSignature(f)
+                }
+                self.hasSelf = false
+                self.currentStruct = NONE
+                let wanted = self.ast.interfaces.at(iface as usize).methods
+                for k in 0..d.methods.count {
+                    let f = self.ast.ids.at((d.methods.start + k) as usize)
+                    let fd = self.ast.functions.at(f as usize)
+                    let m = self.ast.str(fd.name)
+                    for j in 0..k {
+                        let other = self.ast.ids.at((d.methods.start + j) as usize)
+                        if self.ast.functions.at(other as usize).name == fd.name {
+                            self.error(fd.nameSpan, "`{m}` is defined more than once here")
+                        }
+                    }
+                    var inIface = false
+                    for x in self.ast.idsOf(wanted) {
+                        if self.ast.functions.at(x as usize).name == fd.name { inIface = true }
+                    }
+                    if !inIface {
+                        self.error(fd.nameSpan, "`{m}` is not a function of interface `{iname}`")
+                        var list = string.new()
+                        for x in self.ast.idsOf(wanted) {
+                            list.push(if list.len() == 0 { "`" } else { ", `" })
+                            list.push(self.ast.str(self.ast.functions.at(x as usize).name))
+                            list.push("`")
+                        }
+                        if list.len() > 0 { self.help("its functions are: {list.text()}") }
+                        continue
+                    }
+                    if st != NONE && self.findMethod(st, fd.name) != NONE {
+                        if let tn = self.typeName(d.target) {
+                            self.error(fd.nameSpan, "`{tn.text()}` already has its own function `{m}`")
+                            self.help("rename one of them")
+                        }
+                    }
+                }
+            }
+        }
+        while self.tparams.len() > base { self.tparams.pop() }
+    }
+}

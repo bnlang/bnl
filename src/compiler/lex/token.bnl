@@ -1,0 +1,211 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Token kinds. Keywords have an English and a Bangla spelling that give the same kind;
+// the Bangla spellings are written in NFC (the lexer normalizes names before looking up).
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.basic.utf8 { normalizeIdentifier }
+
+public enum TokenKind {
+    Eof, Newline, Ident, IntLit, FloatLit, StringLit, RawStringLit, CharLit,
+    LParen, RParen, LBracket, RBracket, LBrace, RBrace, Comma, Dot,
+    DotDot, DotDotEq, Colon, Semi, FatArrow, Question, Bang, At,
+    Tilde, Plus, Minus, Star, Slash, Percent, Caret, Amp,
+    Pipe, Shl, Shr, AmpAmp, PipePipe, EqEq, BangEq, Lt,
+    Gt, LtEq, GtEq, Eq, PlusEq, MinusEq, StarEq, SlashEq,
+    PercentEq, CaretEq, AmpEq, PipeEq, ShlEq, ShrEq, PlusPlus, MinusMinus, KwFunction, KwLet,
+    KwVar, KwConst, KwStatic, KwStruct, KwEnum, KwInterface, KwImplement, KwType,
+    KwPublic, KwImport, KwIf, KwElse, KwMatch, KwFor, KwForImpl, KwIn,
+    KwWhile, KwBreak, KwContinue, KwReturn, KwTrue,
+    KwFalse, KwNull, KwMut, KwMove, KwSelfValue, KwSelfType, KwSuper, KwAs,
+    KwUnsafe, KwExtern, KwWhere, KwAsync, KwAwait,
+}
+
+const KIND_NAMES: [92]&str = [
+    "Eof", "Newline", "Ident", "IntLit", "FloatLit", "StringLit",
+    "RawStringLit", "CharLit", "LParen", "RParen", "LBracket", "RBracket",
+    "LBrace", "RBrace", "Comma", "Dot", "DotDot", "DotDotEq",
+    "Colon", "Semi", "FatArrow", "Question", "Bang", "At",
+    "Tilde", "Plus", "Minus", "Star", "Slash", "Percent",
+    "Caret", "Amp", "Pipe", "Shl", "Shr", "AmpAmp",
+    "PipePipe", "EqEq", "BangEq", "Lt", "Gt", "LtEq",
+    "GtEq", "Eq", "PlusEq", "MinusEq", "StarEq", "SlashEq",
+    "PercentEq", "CaretEq", "AmpEq", "PipeEq", "ShlEq", "ShrEq", "PlusPlus", "MinusMinus",
+    "KwFunction", "KwLet", "KwVar", "KwConst", "KwStatic", "KwStruct",
+    "KwEnum", "KwInterface", "KwImplement", "KwType", "KwPublic", "KwImport",
+    "KwIf", "KwElse", "KwMatch", "KwFor", "KwForImpl", "KwIn",
+    "KwWhile", "KwBreak", "KwContinue", "KwReturn", "KwTrue", "KwFalse", "KwNull", "KwMut", "KwMove",
+    "KwSelfValue", "KwSelfType", "KwSuper", "KwAs", "KwUnsafe", "KwExtern",
+    "KwWhere", "KwAsync", "KwAwait",
+]
+
+// What a token looks like in messages: "if", "(", "<identifier>", ...
+const KIND_TEXTS: [92]&str = [
+    "<eof>", "<newline>", "<identifier>", "<integer>", "<float>", "<string>", "<raw string>", "<char>",
+    "(", ")", "[", "]", "{{", "}}", ",", ".",
+    "..", "..=", ":", ";", "=>", "?", "!", "@",
+    "~", "+", "-", "*", "/", "%", "^", "&",
+    "|", "<<", ">>", "&&", "||", "==", "!=", "<",
+    ">", "<=", ">=", "=", "+=", "-=", "*=", "/=",
+    "%=", "^=", "&=", "|=", "<<=", ">>=", "++", "--", "function", "let",
+    "var", "const", "static", "struct", "enum", "interface", "implement", "type",
+    "public", "import", "if", "else", "match", "for", "জন্য", "in",
+    "while", "break", "continue", "return", "true",
+    "false", "null", "mut", "move", "self", "Self", "super", "as",
+    "unsafe", "extern", "where", "async", "await",
+]
+
+const FIRST_KEYWORD: usize = 56
+
+// Keyword spellings, from TokenKind.KwFunction on ("" if there is no English one).
+const KEYWORDS_EN: [36]&str = [
+    "function", "let", "var", "const", "static", "struct", "enum", "interface",
+    "implement", "type", "public", "import", "if", "else", "match", "for",
+    "", "in", "while", "break", "continue", "return", "true", "false", "null", "mut", "move", "self", "Self",
+    "super", "as", "unsafe", "extern", "where", "async", "await",
+]
+
+const KEYWORDS_BN: [36]&str = [
+    "ফাংশন", "ধরি", "চলক", "ধ্রুবক", "স্থির", "গঠন",
+    "গণন", "ইন্টারফেস", "প্রয়োগ", "প্রকার", "প্রকাশ্য", "আমদানি",
+    "যদি", "নাহলে", "মিল", "প্রতি", "জন্য", "মধ্যে",
+    "যতক্ষণ", "থামুন", "চলুন", "ফেরত", "সত্য", "মিথ্যা", "নাল", "পরিবর্তনশীল", "সরান",
+    "নিজ", "নিজধরন", "উপরের", "যেমন", "অনিরাপদ", "বাহ্যিক",
+    "যেখানে", "অসমলয়", "অপেক্ষা",
+]
+
+// "KwIf", "LParen", ...
+public function kindName(kind: TokenKind): &str { return KIND_NAMES[kind as usize] }
+
+// "if", "(", "<identifier>", ...
+public function kindText(kind: TokenKind): &str { return KIND_TEXTS[kind as usize] }
+
+public function isKeyword(kind: TokenKind): bool { return kind as usize >= FIRST_KEYWORD }
+
+// Attribute names (`@test`, `@পরীক্ষা`): a Bangla one is read as the English one.
+const ATTRIBUTES_EN: [18]&str = [
+    "test", "alias", "hidden", "notSend", "os", "arch", "chip", "link", "symbol", "variadic",
+    "export", "repr", "system", "interrupt", "needs", "needsCopy", "ownsArguments", "intrinsic",
+]
+
+const ATTRIBUTES_BN: [18]&str = [
+    "পরীক্ষা", "অপরনাম", "গোপন", "অপাঠ্য", "ওএস", "আর্কিটেকচার", "চিপ", "লিংক", "প্রতীক", "বহুচলক",
+    "রপ্তানি", "বিন্যাস", "সিস্টেম", "বাধা", "প্রয়োজন", "কপি_প্রয়োজন", "যুক্তির_মালিকানা", "অন্তর্নিহিত",
+]
+
+// The place of attribute `name` (normalized, either spelling) in the tables, or null.
+public function attributeIndex(name: &str): usize? {
+    for i in 0..ATTRIBUTES_EN.len() {
+        if ATTRIBUTES_EN[i] == name { return i }
+        var bn = normalizeIdentifier(ATTRIBUTES_BN[i].bytes())
+        if bn.text() == name { return i }
+    }
+    return null
+}
+
+public function attributeEnglish(i: usize): &str { return ATTRIBUTES_EN[i] }
+public function attributeBangla(i: usize): &str { return ATTRIBUTES_BN[i] }
+
+// A keyword's place in the spelling tables (KEYWORDS_EN, KEYWORDS_BN).
+public function keywordIndex(kind: TokenKind): usize { return kind as usize - FIRST_KEYWORD }
+
+// The English and the Bangla spelling of keyword `i` (`for` for both kinds of `for`).
+public function keywordEnglish(i: usize): &str { return if KEYWORDS_EN[i].len() == 0 { "for" } else { KEYWORDS_EN[i] } }
+public function keywordBangla(i: usize): &str { return KEYWORDS_BN[i] }
+
+// `super` and `where`: kept for a later version (not names, and nothing yet).
+public function isReservedKeyword(kind: TokenKind): bool { return kind == TokenKind.KwSuper || kind == TokenKind.KwWhere }
+
+// The keyword kind with index `i` in KEYWORDS_EN / KEYWORDS_BN.
+function keywordKind(i: usize): TokenKind {
+    return match i {
+        0 => TokenKind.KwFunction,
+        1 => TokenKind.KwLet,
+        2 => TokenKind.KwVar,
+        3 => TokenKind.KwConst,
+        4 => TokenKind.KwStatic,
+        5 => TokenKind.KwStruct,
+        6 => TokenKind.KwEnum,
+        7 => TokenKind.KwInterface,
+        8 => TokenKind.KwImplement,
+        9 => TokenKind.KwType,
+        10 => TokenKind.KwPublic,
+        11 => TokenKind.KwImport,
+        12 => TokenKind.KwIf,
+        13 => TokenKind.KwElse,
+        14 => TokenKind.KwMatch,
+        15 => TokenKind.KwFor,
+        16 => TokenKind.KwForImpl,
+        17 => TokenKind.KwIn,
+        18 => TokenKind.KwWhile,
+        19 => TokenKind.KwBreak,
+        20 => TokenKind.KwContinue,
+        21 => TokenKind.KwReturn,
+        22 => TokenKind.KwTrue,
+        23 => TokenKind.KwFalse,
+        24 => TokenKind.KwNull,
+        25 => TokenKind.KwMut,
+        26 => TokenKind.KwMove,
+        27 => TokenKind.KwSelfValue,
+        28 => TokenKind.KwSelfType,
+        29 => TokenKind.KwSuper,
+        30 => TokenKind.KwAs,
+        31 => TokenKind.KwUnsafe,
+        32 => TokenKind.KwExtern,
+        33 => TokenKind.KwWhere,
+        34 => TokenKind.KwAsync,
+        35 => TokenKind.KwAwait,
+        _ => TokenKind.Eof,
+    }
+}
+
+// Flags of a token.
+public const BANGLA: u8 = 1        // a keyword written with its Bangla spelling
+public const INTERPOLATED: u8 = 2  // a string literal with `{value}` parts
+
+public struct Token {
+    public kind: TokenKind
+    public flags: u8
+    public lo: u32 // the span: positions in the SourceMap
+    public hi: u32
+    // Ident: the normalized name. IntLit / FloatLit: the value in ASCII digits without `_`
+    // (both `1_000` and `১০০০` give "1000"). String and char literals: the text between
+    // the quotes. Empty for other tokens.
+    public value: string
+    public suffix: string // a number suffix such as "u8"; empty if none
+
+}
+
+public struct Found {
+    public kind: TokenKind
+    public bangla: bool
+}
+
+// Finds keywords by their (normalized) spelling.
+public struct Keywords {
+    map: Map[&str, usize] // spelling -> index * 2 (+ 1 if Bangla)
+    bangla: List[string]  // the normalized Bangla spellings (the map's keys point here)
+
+    public function new(): Keywords {
+        var k = Keywords { map: Map.new(), bangla: List.new() }
+        for i in 0..KEYWORDS_BN.len() {
+            k.bangla.push(normalizeIdentifier(KEYWORDS_BN[i].bytes()))
+        }
+        for i in 0..KEYWORDS_BN.len() {
+            if KEYWORDS_EN[i].len() > 0 { k.map.set(KEYWORDS_EN[i], i * 2) }
+            k.map.set(k.bangla.items()[i].text(), i * 2 + 1)
+        }
+        return k
+    }
+
+    // The keyword kind of `name` and whether it is the Bangla spelling, or null.
+    public function find(self, name: &str): Found? {
+        if let v = self.map.get(name) {
+            return Found { kind: keywordKind(v / 2), bangla: v % 2 == 1 }
+        }
+        return null
+    }
+
+}

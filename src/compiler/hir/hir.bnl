@@ -1,0 +1,158 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// HIR: what every name in the Ast refers to, in lists indexed by the Ast's ids. What needs
+// types (`p.x`, `list.push()`, `.Red`) stays `Res.None` for the type checker.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.ast.ast { Ast, NONE, Span, Range }
+
+// What a name refers to.
+public enum Res {
+    None,               // not a name, or decided by types (fields and methods of values)
+    Error,              // could not be resolved (reported)
+    Local(id: u32),     // a variable or parameter (Ast.locals)
+    Const(id: u32),     // a constant, at the top of a file or in a block (Ast.consts)
+    Function(id: u32),  // Ast.functions
+    Struct(id: u32),    // a struct or enum (Ast.structs)
+    Interface(id: u32), // Ast.interfaces
+    Module(id: u32),    // a file (Program.modules)
+    TypeParam(id: u32), // `T` in `function f[T]` (Ast.genericParams)
+    Builtin(id: u32),   // i32, bool, str, ... (BUILTIN_TYPES)
+    SelfType,           // `Self`: the struct, or the type of the `implement` block
+    Variant(id: u32),   // `Color.Red`: the variant (Ast.variants)
+    Alias(id: u32),     // `type Name = T` (Ast.typeAliases), for T other than a plain name
+}
+
+// Built-in type names. Some are other names for the same type (`int` is `isize`).
+public const BUILTIN_TYPES: [21]&str = [
+    "i8", "i16", "i32", "i64", "i128", "isize", "int",
+    "u8", "byte", "u16", "u32", "u64", "u128", "usize", "uint",
+    "f32", "f64", "float", "char", "str", "bool",
+]
+
+// `never` is a type too (a function that does not return), but only as a return type.
+public function builtinType(name: &str): u32 {
+    for i, n in BUILTIN_TYPES {
+        if n == name { return i as u32 }
+    }
+    if name == "never" { return BUILTIN_TYPES.len() as u32 }
+    return NONE
+}
+
+public function builtinTypeName(id: u32): &str {
+    if id as usize == BUILTIN_TYPES.len() { return "never" }
+    return BUILTIN_TYPES[id as usize]
+}
+
+// Kinds of item a name at the top of a file can be.
+public enum ItemKind { Function, Struct, Const, Interface, Module, TypeAlias }
+
+public function itemKindText(k: ItemKind): &str {
+    return match k {
+        .Function => "function",
+        .Struct => "type",
+        .Const => "constant",
+        .Interface => "interface",
+        .Module => "module",
+        .TypeAlias => "type alias",
+    }
+}
+
+// A name at the top of a file: an item defined there, or brought in by `import`.
+public struct Item {
+    public kind: ItemKind
+    public id: u32       // in the Ast list of its kind (a module: Program.modules)
+    public home: u32     // the module that defines it (a module: itself)
+    public isPublic: bool
+    public span: Span    // where it is defined or imported
+}
+
+// Names resolved, and the tables the type checker needs from name resolution.
+public struct Hir {
+    public exprs: List[Res]
+    public types: List[Res]
+    public patterns: List[Res]
+    public own: Map[u64, Item]      // key(module, name): the items each module defines
+    public imported: Map[u64, Item] // key(module, name): the names its imports bring in
+    public methods: Map[u64, u32]   // key(struct, name): its functions
+    public fnModule: List[u32]      // per function: its module
+    public fnOwner: List[u32]       // per function: the struct it is a method of, or NONE
+    public fnImpl: List[u32]        // per function: its `implement` block, or NONE
+    public structModule: List[u32]
+    public constModule: List[u32]   // NONE: a constant in a block
+    public ifaceModule: List[u32]
+    public implModule: List[u32]
+    public implStruct: List[u32]    // per `implement` block: the struct it is for, or NONE
+    public implOk: List[bool]       // per `implement` block: usable (its functions are checked)
+    public fnParent: List[u32]      // per closure: the function it is in (NONE: not a closure)
+    public captures: List[Range]    // per closure: the outside variables it uses (in captureIds)
+    public captureIds: List[u32]    // Ast locals
+    public prelude: u32
+    public root: u32
+
+    public function new(ast: &Ast, modules: usize): Hir {
+        var ok: List[bool] = List.new()
+        for i in 0..ast.impls.len() { ok.push(false) }
+        return Hir {
+            exprs: filledRes(ast.exprs.len()), types: filledRes(ast.types.len()),
+            patterns: filledRes(ast.patterns.len()),
+            own: Map.new(), imported: Map.new(), methods: Map.new(),
+            fnModule: filled(ast.functions.len()), fnOwner: filled(ast.functions.len()),
+            fnImpl: filled(ast.functions.len()), structModule: filled(ast.structs.len()),
+            constModule: filled(ast.consts.len()), ifaceModule: filled(ast.interfaces.len()),
+            implModule: filled(ast.impls.len()), implStruct: filled(ast.impls.len()), implOk: ok,
+            fnParent: filled(ast.functions.len()), captures: emptyRanges(ast.functions.len()), captureIds: List.new(),
+            prelude: NONE, root: NONE,
+        }
+    }
+
+    // The variables closure f uses from outside.
+    public function capturesOf(self, f: u32): &[]u32 {
+        let r = self.captures.at(f as usize)
+        return &self.captureIds.items()[r.start as usize..(r.start + r.count) as usize]
+    }
+
+    // Position of local v among the captures of closure f, or NONE.
+    public function captureIndex(self, f: u32, v: u32): u32 {
+        for i, c in self.capturesOf(f) {
+            if c == v { return i as u32 }
+        }
+        return NONE
+    }
+
+    // The function `name` of struct `s`, else NONE.
+    public function findMethod(self, s: u32, name: u32): u32 {
+        if let f = self.methods.get(key(s, name)) { return f }
+        return NONE
+    }
+
+    // An item module `m` defines or re-exports (`public import`), whatever its privacy.
+    public function itemOf(self, m: u32, name: u32): Item? {
+        if let i = self.own.get(key(m, name)) { return i }
+        if let i = self.imported.get(key(m, name)) { return i }
+        return null
+    }
+
+}
+
+public function key(m: u32, name: u32): u64 { return ((m as u64) << 32) | (name as u64) }
+
+function emptyRanges(n: usize): List[Range] {
+    var l: List[Range] = List.withCapacity(n)
+    for i in 0..n { l.push(Range { start: 0, count: 0 }) }
+    return l
+}
+
+function filledRes(n: usize): List[Res] {
+    var l: List[Res] = List.withCapacity(n)
+    for i in 0..n { l.push(Res.None) }
+    return l
+}
+
+function filled(n: usize): List[u32] {
+    var l: List[u32] = List.withCapacity(n)
+    for i in 0..n { l.push(NONE) }
+    return l
+}

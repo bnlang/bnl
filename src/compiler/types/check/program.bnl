@@ -1,0 +1,713 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (app.types.check): the functions of Checker for the whole program, and
+// constants.
+
+import alloc.list { List }
+import core.text
+import app.basic.take { replace }
+import app.ast.ast { NONE, Range, SelfKind }
+import app.hir.hir { ItemKind, key }
+import app.resolve.load { LIBRARY_PREFIX }
+import app.types.types { Kind, ERROR, UNIT, I32, U8 }
+import app.types.check { Checker, CONST_CHECKING, CONST_DONE, ImplEntry, Subst, isCName, isInterruptName, zeros }
+
+implement Checker {
+    // ---- the whole program -------------------------------------------------------------------
+
+    public function run(mut self) {
+        self.copyIface = self.preludeInterface("Copy")
+        self.sendIface = self.preludeInterface("Send")
+        self.displayIface = self.preludeInterface("Display")
+        self.hashIface = self.libraryInterface("Hash")
+        for i in 0..self.ast.consts.len() {
+            self.constBits.push(0)
+            self.constFloat.push(0.0)
+        }
+        for i in 0..self.ast.patterns.len() {
+            self.patLo.push(0)
+            self.patHi.push(0)
+        }
+        self.declareStructs()
+        self.declareInterfaces()
+        self.declareGenericParams()
+        self.resolveStructFields()
+        for mi, m in self.program.modules {
+            self.module = mi as u32
+            for s in self.ast.idsOf(m.items.structs) {
+                self.checkAttributes(self.ast.structs.at(s as usize).attrs, false)
+                self.checkReprC(s)
+            }
+        }
+        for mi, m in self.program.modules {
+            self.module = mi as u32
+            for c in self.ast.idsOf(m.items.consts) { self.checkAttributes(self.ast.consts.at(c as usize).attrs, false) }
+        }
+        for mi, m in self.program.modules {
+            for f in self.ast.idsOf(m.items.functions) {
+                self.module = mi as u32
+                let d = self.ast.functions.at(f as usize)
+                self.checkAttributes(d.attrs, d.isExtern)
+                self.checkIntrinsic(f)
+                self.resolveSignature(f)
+                if self.isCFunction(f) { self.checkExtern(f) }
+                self.checkInterrupt(f, false)
+                self.checkTest(f, false)
+            }
+        }
+        for mi, m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                self.currentStruct = s
+                self.module = mi as u32
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) {
+                    // its own file (`implement Type`)
+                    self.module = self.hir.fnModule.at(f as usize)
+                    self.checkAttributes(self.ast.functions.at(f as usize).attrs, false)
+                    let fd = self.ast.functions.at(f as usize)
+                    if self.hasAttribute(fd.attrs, "export") {
+                        self.error(fd.nameSpan, "a method cannot be `@export`: export a plain function")
+                    }
+                    self.resolveSignature(f)
+                    self.checkInterrupt(f, true)
+                    self.checkTest(f, true)
+                }
+            }
+        }
+        self.currentStruct = NONE
+        for mi, m in self.program.modules {
+            for i in self.ast.idsOf(m.items.interfaces) {
+                self.currentSelf = self.ifaceSelf.at(i as usize)
+                self.module = mi as u32
+                for f in self.ast.idsOf(self.ast.interfaces.at(i as usize).methods) { self.resolveSignature(f) }
+                self.currentSelf = NONE
+            }
+        }
+        self.resolveImpls()
+        self.implsKnown = true
+        self.checkCopyImpls()
+        self.checkDropFunctions()
+        var later = replace(&mut self.laterBounds, List.new()) // taken out while reporting
+        for b in later {
+            if !self.satisfies(b.t, b.iface) { self.reportBound(b.span, b.t, b.iface, b.message.text()) }
+        }
+        self.laterBounds = later
+        self.reportedBounds.clear()
+
+        // Then the bodies and constant values.
+        for m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) { self.checkFunction(f) }
+            }
+        }
+        for m in self.program.modules {
+            for im in self.ast.idsOf(m.items.impls) {
+                if !self.hir.implOk.at(im as usize) { continue }
+                for f in self.ast.idsOf(self.ast.impls.at(im as usize).methods) { self.checkFunction(f) }
+            }
+        }
+        for m in self.program.modules {
+            for f in self.ast.idsOf(m.items.functions) { self.checkFunction(f) }
+        }
+        for m in self.program.modules {
+            for c in self.ast.idsOf(m.items.consts) { self.checkConst(c) }
+        }
+        self.checkMain()
+    }
+
+    function declareStructs(mut self) {
+        for m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                let d = self.ast.structs.at(s as usize)
+                let name = self.ast.str(d.name)
+                if d.typeParams.count == 0 {
+                    self.structTypes.set(s as usize, self.types.makeStruct(name, s, d.isEnum))
+                } else { // inside its own definition, `Pair` means `Pair[A, B]`
+                    var params: List[u32] = List.new()
+                    for k in 0..d.typeParams.count {
+                        let p = d.typeParams.start + k
+                        let pt = self.types.param(self.ast.str(self.ast.genericParams.at(p as usize).name), p)
+                        self.paramTypes.set(p as usize, pt)
+                        params.push(pt)
+                    }
+                    self.structTypes.set(s as usize, self.types.instance(s, d.isEnum, name, params.items()))
+                }
+            }
+        }
+    }
+
+    function declareInterfaces(mut self) {
+        for mi, m in self.program.modules {
+            self.module = mi as u32
+            for i in self.ast.idsOf(m.items.interfaces) {
+                self.ifaceSelf.set(i as usize, self.types.param("Self", NONE))
+                self.checkAttributes(self.ast.interfaces.at(i as usize).attrs, false)
+            }
+        }
+    }
+
+    // The Param types of the methods' and functions' own type parameters.
+    function declareGenericParams(mut self) {
+        for m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) {
+                    self.declareParams(self.ast.functions.at(f as usize).typeParams)
+                }
+            }
+        }
+        for m in self.program.modules {
+            for f in self.ast.idsOf(m.items.functions) { self.declareParams(self.ast.functions.at(f as usize).typeParams) }
+        }
+        for m in self.program.modules {
+            for im in self.ast.idsOf(m.items.impls) { self.declareParams(self.ast.impls.at(im as usize).typeParams) }
+        }
+    }
+
+    // The type parameters function f gets from where it is defined: its struct's, or its
+    // `implement` block's (`implement[T] Show for Pair[T]`). A copy of f gives them first.
+    public function ownerParams(self, f: u32): Range {
+        let owner = self.hir.fnOwner.at(f as usize)
+        if owner != NONE { return self.ast.structs.at(owner as usize).typeParams }
+        let im = self.hir.fnImpl.at(f as usize)
+        if im != NONE { return self.ast.impls.at(im as usize).typeParams }
+        return Range { start: 0, count: 0 }
+    }
+
+    function declareParams(mut self, r: Range) {
+        for k in 0..r.count {
+            let p = r.start + k
+            if self.paramTypes.at(p as usize) == NONE {
+                self.paramTypes.set(p as usize, self.types.param(self.ast.str(self.ast.genericParams.at(p as usize).name), p))
+            }
+        }
+    }
+
+    function resolveStructFields(mut self) {
+        for mi, m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                self.currentStruct = s
+                self.module = mi as u32
+                let d = self.ast.structs.at(s as usize)
+                for k in 0..d.fields.count {
+                    self.fieldType(d.fields.start + k)
+                }
+                for k in 0..d.variants.count {
+                    let v = self.ast.variants.at((d.variants.start + k) as usize)
+                    for j in 0..v.fields.count { self.fieldType(v.fields.start + j) }
+                }
+            }
+        }
+        self.currentStruct = NONE
+        // A struct or enum cannot contain itself by value: it would have infinite size.
+        var marks: List[u8] = zeros(self.ast.structs.len()) // 0 new, 1 active, 2 done
+        for m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                if marks.at(s as usize) == 0 && self.containsItself(s, &mut marks) {
+                    let d = self.ast.structs.at(s as usize)
+                    let n = self.ast.str(d.name)
+                    self.error(d.nameSpan, "{if d.isEnum { "enum" } else { "struct" }} `{n}` contains itself, so it would have no end")
+                    self.help("store a reference instead, e.g. `&{n}`")
+                }
+            }
+        }
+    }
+
+    function fieldType(mut self, f: u32) {
+        let d = self.ast.fieldDecls.at(f as usize)
+        let t = self.lowerType(d.typeExpr)
+        self.fieldTypes.set(f as usize, t)
+        if d.typeExpr != NONE { self.requireSized(t, self.ast.typeExpr(d.typeExpr).span) }
+    }
+
+    function containsItself(mut self, s: u32, marks: &mut List[u8]): bool {
+        let m = marks.at(s as usize)
+        if m == 2 { return false }
+        if m == 1 { return true }
+        marks.set(s as usize, 1)
+        let d = self.ast.structs.at(s as usize)
+        var cycle = false
+        for k in 0..d.fields.count {
+            cycle = cycle || self.fieldCycle(self.fieldTypes.at((d.fields.start + k) as usize), marks)
+        }
+        for k in 0..d.variants.count {
+            let v = self.ast.variants.at((d.variants.start + k) as usize)
+            for j in 0..v.fields.count {
+                cycle = cycle || self.fieldCycle(self.fieldTypes.at((v.fields.start + j) as usize), marks)
+            }
+        }
+        marks.set(s as usize, 2)
+        return cycle
+    }
+
+    function fieldCycle(mut self, t0: u32, marks: &mut List[u8]): bool {
+        var t = t0
+        // arrays hold values too
+        while t != NONE && self.kind(t) == Kind.Array { t = self.pointee(t) }
+        if t == NONE { return false }
+        let k = self.kind(t)
+        if k != Kind.Struct && k != Kind.Enum { return false }
+        return self.containsItself(self.types.get(t).decl, marks)
+    }
+
+    function resolveSignature(mut self, f: u32) {
+        let d = self.ast.functions.at(f as usize)
+        let ret = if d.retExpr != NONE { self.lowerType(d.retExpr) } else { UNIT }
+        self.fnRet.set(f as usize, ret)
+        for i in 0..d.params.count {
+            let p = self.ast.params.at((d.params.start + i) as usize)
+            if i == 0 && d.selfKind != SelfKind.None {
+                let owner = self.hir.fnOwner.at(f as usize)
+                let st = if self.currentSelf != NONE { self.currentSelf }
+                         else if owner != NONE { self.structTypes.at(owner as usize) } else { ERROR }
+                if self.types.isError(st) || d.selfKind == SelfKind.Move {
+                    self.localTypes.set(p.local as usize, st)
+                } else {
+                    self.localTypes.set(p.local as usize, self.types.ref(st, d.selfKind == SelfKind.MutRef))
+                }
+                continue
+            }
+            let t = self.lowerType(p.typeExpr)
+            self.localTypes.set(p.local as usize, t)
+            if p.typeExpr != NONE { self.requireSized(t, self.ast.typeExpr(p.typeExpr).span) }
+        }
+        if d.retExpr != NONE { self.requireSized(ret, self.ast.typeExpr(d.retExpr).span) }
+    }
+
+    // The usable `implement` blocks: their functions' signatures must match the interface.
+    // (Name-level errors were reported by name resolution, which marked the usable blocks.)
+    function resolveImpls(mut self) {
+        for mi, m in self.program.modules {
+            for im in self.ast.idsOf(m.items.impls) {
+                self.module = mi as u32
+                let d = self.ast.impls.at(im as usize)
+                self.checkAttributes(d.attrs, false)
+                if !self.hir.implOk.at(im as usize) { continue }
+                let iface = match self.hir.types.at(d.ifaceName as usize) {
+                    .Interface(i) => i,
+                    _ => NONE,
+                }
+                let target = self.lowerType(d.target)
+                self.implTarget.set(im as usize, target)
+                if iface == NONE || self.types.isError(target) { continue }
+                self.impls.push(ImplEntry { target, iface, block: im, params: d.typeParams })
+                let iname = self.ast.str(self.ast.interfaces.at(iface as usize).name)
+                self.currentSelf = target
+                self.currentStruct = self.hir.implStruct.at(im as usize)
+                for f in self.ast.idsOf(d.methods) { self.resolveSignature(f) }
+                self.currentSelf = NONE
+                self.currentStruct = NONE
+                var map = Subst.new()
+                map.add(self.ifaceSelf.at(iface as usize), target)
+                let wanted = self.ast.interfaces.at(iface as usize).methods
+                for f in self.ast.idsOf(d.methods) {
+                    let fd = self.ast.functions.at(f as usize)
+                    var want = NONE
+                    for x in self.ast.idsOf(wanted) {
+                        if self.ast.functions.at(x as usize).name == fd.name { want = x }
+                    }
+                    if want == NONE { continue }
+                    let wd = self.ast.functions.at(want as usize)
+                    var same = wd.selfKind == fd.selfKind && wd.params.count == fd.params.count &&
+                               self.sameType(self.subst(self.fnRet.at(want as usize), &map), self.fnRet.at(f as usize))
+                    for k in 0..fd.params.count {
+                        if !same { break }
+                        if k == 0 && fd.selfKind != SelfKind.None { continue }
+                        let wt = self.localTypes.at(self.ast.params.at((wd.params.start + k) as usize).local as usize)
+                        let ft = self.localTypes.at(self.ast.params.at((fd.params.start + k) as usize).local as usize)
+                        same = self.sameType(self.subst(wt, &map), ft)
+                    }
+                    if !same {
+                        self.error(fd.nameSpan, "`{self.ast.str(fd.name)}` does not match interface `{iname}`")
+                        var a = self.signatureText(want, &map)
+                        var empty = Subst.new()
+                        var b = self.signatureText(f, &empty)
+                        self.note("the interface needs: `{a.text()}`")
+                        self.note("this is:             `{b.text()}`")
+                    }
+                }
+                for x in self.ast.idsOf(wanted) {
+                    let xn = self.ast.functions.at(x as usize).name
+                    var found = false
+                    for f in self.ast.idsOf(d.methods) {
+                        if self.ast.functions.at(f as usize).name == xn { found = true }
+                    }
+                    if !found {
+                        self.error(d.span, "`{self.ast.str(xn)}` of interface `{iname}` is missing here")
+                        var s = self.signatureText(x, &map)
+                        self.help("add `{s.text()} {{ ... }}`")
+                    }
+                }
+            }
+        }
+    }
+
+    function checkAttributes(mut self, attrs: Range, isExtern: bool) {
+        for k in 0..attrs.count {
+            let a = self.ast.attrs.at((attrs.start + k) as usize)
+            let name = self.ast.str(a.name)
+            let arg = self.ast.str(a.arg)
+            if name == "os" {
+                let o = if text.startsWith(arg, "!") { &arg[1..] } else { arg }
+                if !a.hasArg || (o != "windows" && o != "linux" && o != "macos" && o != "none" && o != "wasi") {
+                    self.error(a.span, "`@os` needs a system name: `@os(\"windows\")`, `@os(\"linux\")`, `@os(\"macos\")`, `@os(\"none\")` (a microcontroller) or `@os(\"wasi\")` (WebAssembly); `@os(\"!macos\")`: every other system")
+                }
+            } else if name == "link" {
+                if !isExtern {
+                    self.error(a.span, "`@link` can only be used on `extern` functions")
+                } else if !a.hasArg || arg.len() == 0 {
+                    self.error(a.span, "`@link` needs a library name, e.g. `@link(\"kernel32\")`")
+                }
+            } else if name == "needs" {
+                if !self.inLibrary() {
+                    self.error(a.span, "`@needs` can only be used in the library")
+                } else if !a.hasArg || !text.contains(arg, ":") {
+                    self.error(a.span, "`@needs` needs a type parameter and an interface: `@needs(\"T: Ord\")`")
+                }
+            } else if name == "needsCopy" {
+                if !self.inLibrary() {
+                    self.error(a.span, "`@needsCopy` can only be used in the library")
+                } else if !a.hasArg {
+                    self.error(a.span, "`@needsCopy` needs a type parameter: `@needsCopy(\"T\")`")
+                }
+            } else if name == "chip" {
+                if !a.hasArg {
+                    self.error(a.span, "`@chip` needs a chip's name: `@chip(\"rp2040\")` (`@chip(\"!rp2040\")`: every other target)")
+                }
+            } else if name == "arch" {
+                let p = if text.startsWith(arg, "!") { &arg[1..] } else { arg }
+                if !a.hasArg || (p != "x86_64" && p != "x86" && p != "arm64" && p != "arm" && p != "riscv32" && p != "avr" && p != "wasm32") {
+                    self.error(a.span, "`@arch` needs a processor name: `@arch(\"x86_64\")`, `@arch(\"x86\")`, `@arch(\"arm64\")`, `@arch(\"arm\")`, `@arch(\"riscv32\")`, `@arch(\"avr\")` or `@arch(\"wasm32\")` (`@arch(\"!arm64\")`: every other processor)")
+                }
+            } else if name == "symbol" {
+                // a C function's name for the linker, if not its Bnlang name
+                if !self.inLibrary() || !isExtern || !a.hasArg {
+                    self.error(a.span, "`@symbol(\"name\")` goes on an `extern` function in the library")
+                }
+            } else if name == "system" {
+                // called by the system (a thread's start): its calling convention
+                if !self.inLibrary() || isExtern {
+                    self.error(a.span, "`@system` goes on a library function the system calls")
+                }
+            } else if name == "variadic" {
+                // a C function like open(path, flags, ...): its fixed parameters
+                if !self.inLibrary() {
+                    self.error(a.span, "`@variadic` can only be used in the library")
+                } else if !isExtern || !a.hasArg {
+                    self.error(a.span, "`@variadic(\"N\")` goes on an `extern` function: N is the number of fixed parameters")
+                }
+            } else if name == "interrupt" {
+                // a microcontroller's interrupt handler: `@interrupt("SysTick")`
+                if isExtern {
+                    self.error(a.span, "`@interrupt` goes on a Bnlang function, not an `extern` one")
+                } else if !a.hasArg || !isInterruptName(arg) {
+                    self.error(a.span, "`@interrupt` needs the name of an interrupt: `@interrupt(\"SysTick\")`")
+                    self.help("Cortex-M names: NMI, HardFault, MemManage, BusFault, UsageFault, SVCall, DebugMonitor, PendSV, SysTick; RISC-V: MachineSoftware, MachineTimer, MachineExternal; and IRQ0 to IRQ239 for the chip's own interrupts")
+                }
+            } else if name == "repr" {
+                // a struct laid out as C lays it out (checked with the struct)
+                if !a.hasArg || arg != "C" {
+                    self.error(a.span, "`@repr` takes `\"C\"`: `@repr(\"C\")`")
+                }
+            } else if name == "export" {
+                // a function other languages call, by its name (or the argument)
+                if a.hasArg && !isCName(arg) {
+                    self.error(a.span, "`@export(\"{arg}\")`: the name must be a C name (letters, digits, `_`)")
+                }
+            } else if name == "test" { // a test `bnl test` runs (checked with the function)
+                if a.hasArg { self.error(a.span, "`@test` takes nothing: `@test function addsNumbers() {{ ... }}`") }
+            } else if name == "alias" { // another name (checked when parsed and declared)
+                if !a.hasArg { self.error(a.span, "`@alias` needs the other name: `@alias(\"নাম\")`") }
+            } else if name == "notSend" {
+                if !self.inLibrary() { self.error(a.span, "`@notSend` can only be used in the library") }
+            } else if name == "ownsArguments" {
+                // a task's start: what it is given may not borrow anything
+                if !self.inLibrary() { self.error(a.span, "`@ownsArguments` can only be used in the library") }
+            } else if name != "intrinsic" { // @intrinsic: checked with the function
+                self.error(a.span, "unknown decorator `@{name}`")
+                self.help("known decorators: `@test`, `@os(\"...\")`, `@arch(\"...\")`, `@chip(\"...\")`, `@link(\"...\")`, `@export`, `@repr(\"C\")`, `@interrupt(\"...\")`")
+            }
+        }
+    }
+
+    // `@test`: `bnl test` calls it, with nothing; it fails by stopping (assert, panic) or with
+    // an error (`!`).
+    function checkTest(mut self, f: u32, isMethod: bool) {
+        let d = self.ast.functions.at(f as usize)
+        var span = d.nameSpan
+        if !self.hasAttribute(d.attrs, "test") { return }
+        for k in 0..d.attrs.count {
+            let a = self.ast.attrs.at((d.attrs.start + k) as usize)
+            if self.ast.str(a.name) == "test" { span = a.span }
+        }
+        let r = self.resolve(self.fnRet.at(f as usize))
+        var result = self.kind(r) == Kind.Unit
+        if self.kind(r) == Kind.Result { result = self.kind(self.resolve(self.types.pointee(r))) == Kind.Unit }
+        if isMethod || d.isExtern || d.typeParams.count > 0 || d.params.count > 0 || d.closure != 0 || !result {
+            self.error(span, "a `@test` function is a plain function with no parameters that returns nothing or `!`")
+            self.help("`@test function addsNumbers() {{ assert(add(2, 3) == 5) }}`")
+        }
+    }
+
+    // `@interrupt("Name")`: the hardware calls it, so it takes nothing and gives nothing.
+    function checkInterrupt(mut self, f: u32, isMethod: bool) {
+        let d = self.ast.functions.at(f as usize)
+        var span = d.nameSpan
+        var marked = false
+        for k in 0..d.attrs.count {
+            let a = self.ast.attrs.at((d.attrs.start + k) as usize)
+            if self.ast.str(a.name) == "interrupt" {
+                marked = true
+                span = a.span
+            }
+        }
+        if !marked || d.isExtern { return }
+        let r = self.resolve(self.fnRet.at(f as usize))
+        if isMethod || d.typeParams.count > 0 || d.params.count > 0 || d.closure != 0 ||
+           (self.kind(r) != Kind.Unit && !self.types.isNever(r)) {
+            self.error(span, "an `@interrupt` function is a plain function with no parameters that returns nothing")
+            self.help("the hardware calls it: `@interrupt(\"SysTick\") function tick() {{ ... }}`")
+        }
+    }
+
+    // `@intrinsic`: a function of the library that the compiler implements (no body).
+    public function intrinsicName(self, f: u32): &str {
+        let d = self.ast.functions.at(f as usize)
+        var marked = false
+        for k in 0..d.attrs.count {
+            if self.ast.str(self.ast.attrs.at((d.attrs.start + k) as usize).name) == "intrinsic" { marked = true }
+        }
+        if !marked { return "" }
+        return self.ast.str(d.name)
+    }
+
+    function checkIntrinsic(mut self, f: u32) {
+        let n = self.intrinsicName(f)
+        if n.len() == 0 { return }
+        let d = self.ast.functions.at(f as usize)
+        let m = self.hir.fnModule.at(f as usize)
+        if !text.startsWith(self.program.modules.items()[m as usize].path.text(), LIBRARY_PREFIX) {
+            self.error(d.nameSpan, "`@intrinsic` can only be used in the library")
+            return
+        }
+        if n != "sizeOf" && n != "alignOf" && n != "sliceOf" && n != "sliceOfMut" && n != "copyBytes" &&
+           n != "fillBytes" && n != "textOf" && n != "forget" && !self.isAtomicIntrinsic(n) && n != "functionAddress" &&
+           n != "volatileRead" && n != "volatileWrite" && n != "assert" && n != "নিশ্চিতকরুন" && n != "error" && !self.isCoroIntrinsic(n) && n != "suspendNow" {
+            self.error(d.nameSpan, "`{n}` is not an intrinsic the compiler knows")
+        }
+    }
+
+    // A C function (`extern "C"`, with or without a body) or an `@export` one: its parameters
+    // and result must be types C has.
+    function checkExtern(mut self, f: u32) {
+        let d = self.ast.functions.at(f as usize)
+        if d.typeParams.count > 0 && self.hasAttribute(d.attrs, "export") {
+            self.error(d.nameSpan, "an `@export` function cannot have type parameters")
+            self.help("C has one function per name: export a function for each type")
+            return
+        }
+        let what = if d.isJs { "passed to or from the page" } else if d.isExtern && d.body == NONE { "passed to a C function" }
+                   else if d.isExtern { "a parameter of a function C calls" } else { "a parameter of an `@export` function" }
+        for i in 0..d.params.count {
+            let p = self.ast.params.at((d.params.start + i) as usize)
+            let t = self.localTypes.at(p.local as usize)
+            if !self.cType(t, false) && !(d.isJs && self.jsText(t)) {
+                let span = if p.typeExpr != NONE { self.ast.typeExpr(p.typeExpr).span } else { self.ast.local(p.local).span }
+                var q = self.quote(t)
+                self.error(span, "{q.text()} cannot be {what}")
+                self.cTypeHelp(t)
+            }
+        }
+        let ret = self.fnRet.at(f as usize)
+        // never: a C function that does not return
+        if !self.cType(ret, true) && !self.types.isNever(ret) {
+            let span = if d.retExpr != NONE { self.ast.typeExpr(d.retExpr).span } else { d.nameSpan }
+            var q = self.quote(ret)
+            self.error(span, "a C function cannot return {q.text()}")
+            self.cTypeHelp(ret)
+        }
+        if !d.isExtern && d.body == NONE { return }
+        if self.hasAttribute(d.attrs, "export") {
+            if d.isExtern && d.body == NONE { self.error(d.nameSpan, "an `extern` function without a body cannot be exported: it is not Bnlang's") }
+        }
+    }
+
+    // `&str` and `&[]u8`: the page gets them as two numbers, the address and the length.
+    function jsText(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        if self.kind(t) != Kind.Ref { return false }
+        let inner = self.resolve(self.pointee(t))
+        if self.kind(inner) == Kind.Str { return true }
+        return self.kind(inner) == Kind.Slice && self.resolve(self.pointee(inner)) == U8
+    }
+
+    function cTypeHelp(mut self, t0: u32) {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Struct && self.types.name(t) == "string" {
+            self.help("C has no Bnlang `string`: pass its address (`s.text().ptr()`) and length (`s.len()`) apart")
+        } else if k == Kind.Struct && !self.types.isError(t) {
+            self.help("mark the struct `@repr(\"C\")` (its fields must be types C has), or pass a pointer to it")
+        } else if k == Kind.Ref && self.types.isUnsized(self.pointee(t)) {
+            self.help("C has no slices or text: pass the address (`x.ptr()`) and the length (`x.len()`) apart")
+        } else if k == Kind.Ref {
+            self.help("pass a raw pointer: `&x as *const T`")
+        } else if k == Kind.Fn {
+            self.help("C calls functions by their address: `extern \"C\" function(...)`, made from an `extern \"C\"` function with a body")
+        } else {
+            self.help("C types are integers, floats, `bool`, pointers (`*const T`, `*mut T`), C function types and `@repr(\"C\")` structs")
+        }
+    }
+
+    // Types C has, for a C function's parameters and result.
+    public function cType(mut self, t0: u32, isReturn: bool): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Struct { return self.isReprC(t) }
+        return k == Kind.Error || k == Kind.Int || k == Kind.Float || k == Kind.Ptr || k == Kind.Bool ||
+               k == Kind.CFn || (isReturn && k == Kind.Unit)
+    }
+
+    // A field of a `@repr("C")` struct: also arrays of those.
+    function cField(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        if self.kind(t) == Kind.Array { return self.cField(self.pointee(t)) }
+        return self.cType(t, false)
+    }
+
+    // Is struct type `t` marked `@repr("C")` (and not generic)?
+    public function isReprC(mut self, t: u32): bool {
+        let ty = self.types.get(t)
+        if ty.kind != Kind.Struct || ty.decl == NONE || ty.args.count > 0 { return false }
+        let d = self.ast.structs.at(ty.decl as usize)
+        return !d.isEnum && self.hasAttribute(d.attrs, "repr")
+    }
+
+    // `@repr("C")` structs: every field a type C has.
+    function checkReprC(mut self, s: u32) {
+        let d = self.ast.structs.at(s as usize)
+        if !self.hasAttribute(d.attrs, "repr") { return }
+        if d.isEnum {
+            self.error(d.nameSpan, "only a struct can be `@repr(\"C\")` (C enums are integers: use a `u32` and constants)")
+            return
+        }
+        if d.typeParams.count > 0 {
+            self.error(d.nameSpan, "a `@repr(\"C\")` struct cannot have type parameters")
+            return
+        }
+        if d.fields.count == 0 {
+            self.error(d.nameSpan, "a `@repr(\"C\")` struct needs at least one field (C has no empty structs)")
+        }
+        for k in 0..d.fields.count {
+            let fd = d.fields.start + k
+            let t = self.resolve(self.fieldTypes.at(fd as usize))
+            if !self.cField(t) {
+                let f = self.ast.fieldDecls.at(fd as usize)
+                var q = self.quote(t)
+                self.error(f.span, "a field of a `@repr(\"C\")` struct cannot be {q.text()}")
+                self.cTypeHelp(t)
+            }
+        }
+    }
+
+    public function hasAttribute(self, attrs: Range, name: &str): bool {
+        for k in 0..attrs.count {
+            if self.ast.str(self.ast.attrs.at((attrs.start + k) as usize).name) == name { return true }
+        }
+        return false
+    }
+
+    // A function with C's calling rules: `extern "C"` (with or without a body) or `@export`.
+    public function isCFunction(self, f: u32): bool {
+        let d = self.ast.functions.at(f as usize)
+        return d.isExtern || self.hasAttribute(d.attrs, "export")
+    }
+
+    function checkMain(mut self) {
+        if let main = self.ast.names.find("main") {
+            if let item = self.hir.own.get(key(self.hir.root, main)) {
+                if item.kind == ItemKind.Function {
+                    let d = self.ast.functions.at(item.id as usize)
+                    var r = self.fnRet.at(item.id as usize)
+                    // main(): ! / main(): i32!
+                    if self.kind(r) == Kind.Result { r = self.pointee(r) }
+                    let okRet = r == UNIT || r == I32 || self.types.isError(r)
+                    if d.isAsync {
+                        self.error(d.nameSpan, "`main` cannot be `async`")
+                        self.help("run the async work from a plain `main`: `task.block(run())` (import std.task)")
+                    } else if d.params.count > 0 || !okRet {
+                        self.error(d.nameSpan, "`main` must have no parameters and return nothing or `i32`")
+                        self.help("write `function main() {{ ... }}` or `function main(): i32 {{ ... }}` (add `!` if it may fail: `function main(): ! {{ ... }}`)")
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- constants ---------------------------------------------------------------------------
+
+    // A constant is checked once, in its own module (at the top of a file: on its own).
+    public function checkConst(mut self, c: u32) {
+        let state = self.constState.at(c as usize)
+        if state == CONST_DONE { return }
+        let d = self.ast.consts.at(c as usize)
+        if state == CONST_CHECKING {
+            self.error(d.nameSpan, "the constant `{self.ast.str(d.name)}` depends on itself")
+            self.constTypes.set(c as usize, ERROR)
+            return
+        }
+        self.constState.set(c as usize, CONST_CHECKING)
+        let home = self.hir.constModule.at(c as usize)
+        let savedModule = self.module
+        let savedStruct = self.currentStruct
+        let savedSelf = self.currentSelf
+        var savedLoops: List[bool] = List.new()
+        if home != NONE { // at the top of a file
+            self.module = home
+            self.currentStruct = NONE
+            self.currentSelf = NONE
+        }
+        let savedLoopsAll = replace(&mut self.loops, savedLoops)
+        let savedInConst = self.inConst
+        self.inConst = true
+
+        let declared = if d.typeExpr != NONE { self.lowerType(d.typeExpr) } else { NONE }
+        let errorsBefore = self.diag.errors
+        if d.init != NONE && self.constShapeOk(d.init) {
+            let marks = self.marks()
+            var t = self.check(d.init, declared, true)
+            let flexible = declared == NONE && self.isVarType(t)
+            self.constFlexible.set(c as usize, flexible)
+            if declared != NONE {
+                self.coerce(t, declared, self.span(d.init), "")
+                t = declared
+            }
+            // not set to error by a self-reference
+            if self.constTypes.at(c as usize) == NONE { self.constTypes.set(c as usize, t) }
+            self.settle(marks)
+            let ct = self.resolve(self.constTypes.at(c as usize))
+            self.constTypes.set(c as usize, ct)
+            if self.diag.errors == errorsBefore && !self.types.isError(ct) {
+                if self.kind(ct) == Kind.Array {
+                    let ok = self.constLeaves(d.init)
+                    self.constOk.set(c as usize, ok)
+                } else if self.kind(ct) == Kind.Ref { // text: the literal itself
+                    self.constOk.set(c as usize, true)
+                } else {
+                    let v = self.evalConst(d.init)
+                    self.constOk.set(c as usize, v.ok)
+                    self.constBits.set(c as usize, v.bits)
+                    self.constFloat.set(c as usize, v.f)
+                }
+            }
+        } else {
+            self.constTypes.set(c as usize, if declared != NONE { declared } else { ERROR })
+        }
+
+        self.inConst = savedInConst
+        var x = replace(&mut self.loops, savedLoopsAll)
+        self.module = savedModule
+        self.currentStruct = savedStruct
+        self.currentSelf = savedSelf
+        self.constState.set(c as usize, CONST_DONE)
+    }
+}

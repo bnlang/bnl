@@ -1,0 +1,27 @@
+// exit: 1
+// Float math, comparisons, f32, and literals that take their type from use.
+
+function area(r: f64): f64 {
+    return 3.14159 * r * r
+}
+
+function average(a: f32, b: f32): f32 {
+    return (a + b) / 2                      // 2 becomes an f32
+}
+
+function main(): i32 {
+    let r = 2.0
+    let a = area(r)                         // 12.56636
+    if a < 12.5 || a > 12.6 { return 10 }
+    if average(1.5, 2.5) != 2.0 { return 11 }
+    let x: float = 1                        // an integer literal can be a float
+    if x * 3 != 3.0 { return 12 }
+    if 10.0 % 3.0 != 1.0 { return 13 }
+    let tiny = 0.1 + 0.2
+    if tiny == 0.3 { return 14 }            // floats are not exact
+    if -x >= 0.0 { return 15 }
+    let nan = 0.0 / 0.0
+    if nan == nan { return 16 }             // NaN is not equal to itself
+    if (a as int) != 12 { return 17 }
+    return 1
+}

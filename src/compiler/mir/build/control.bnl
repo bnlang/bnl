@@ -1,0 +1,683 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Building MIR (app.mir.build): the functions of Builder for control flow, and match.
+
+import alloc.list { List }
+import app.ast.ast { NONE, Range, BinaryOp, PatternKind }
+import app.types.types { Kind, UNIT, BOOL, USIZE, U32 }
+import app.mir.mir { Proj, ConstKind, Rvalue, Terminator }
+import app.mir.build { Builder, LoopTargets }
+
+implement Builder {
+    // ---- control flow --------------------------------------------------------------------------
+
+    function lowerIf(mut self, dest0: u32, e: u32, bind: u32, cond: u32, thenBlock: u32, elseBranch: u32) {
+        let dest = if self.hasValue(self.ty(e)) { dest0 } else { NONE }
+        var c = NONE
+        var held = NONE // if let: the place holding the optional value
+        if bind != NONE {
+            held = self.letPlace(bind, cond)
+            c = self.holdsAt(held)
+        } else {
+            c = self.operand(cond)
+        }
+        let thenB = self.body.addBlock()
+        let elseB = if elseBranch != NONE { self.body.addBlock() } else { NONE }
+        let end = self.body.addBlock()
+        self.terminate(Terminator.Branch(c, thenB, if elseB != NONE { elseB } else { end }))
+        self.block = thenB
+        if bind != NONE { self.bindAt(bind, held) }
+        self.into(dest, thenBlock)
+        self.goto(end)
+        if elseB != NONE {
+            self.block = elseB
+            self.into(dest, elseBranch)
+            self.goto(end)
+        }
+        self.block = end
+    }
+
+    // The place of the T? / T!E of `if let x = value`: a temporary holding the value, or (when
+    // x borrows the value inside) the value's own place.
+    function letPlace(mut self, bind: u32, cond: u32): u32 {
+        if self.ck.refBinding.at(bind as usize) != 0 { return self.derefPlace(cond) }
+        let ct = self.usedType(cond)
+        return self.place(self.toLocal(self.operand(cond), ct))
+    }
+
+    // True if the T? / T!E at place p holds a value (not null, not an error).
+    function holdsAt(mut self, p: u32): u32 {
+        let t = self.placeTypeOf(p)
+        let tag = self.value(U32, Rvalue.Tag(p))
+        let zero = self.constInt(U32, 0)
+        let op = if self.kind(t) == Kind.Optional { BinaryOp.Ne } else { BinaryOp.Eq }
+        return self.value(BOOL, Rvalue.Binary(op, tag, zero))
+    }
+
+    // x gets the value inside the T? / T!E at place p (or a reference to it).
+    function bindAt(mut self, bind: u32, p: u32) {
+        let l = self.localOf(bind)
+        if !self.hasValue(self.body.locals.at(l as usize).ty) { return }
+        let from = self.project(p, Proj.Value)
+        if self.ck.refBinding.at(bind as usize) != 0 {
+            self.assign(self.place(l), Rvalue.Ref(from))
+        } else {
+            self.assign(self.place(l), Rvalue.Use(self.copy(from)))
+        }
+    }
+
+    // The type of place p (while building: its local's type through its projections).
+    function placeTypeOf(mut self, p: u32): u32 {
+        let pl = self.body.places.at(p as usize)
+        var t = self.ck.resolve(self.body.locals.at(pl.local as usize).ty)
+        let pr = pl.proj
+        for k in 0..pr.count {
+            match self.body.projs.at((pr.start + k) as usize) {
+                .Deref | .Value | .Index(_) => { t = self.ck.resolve(self.pointee(t)) }
+                .Field(i) => { t = self.ck.fieldTypeIn(t, self.ast.structs.at(self.ck.types.get(t).decl as usize).fields.start + i) }
+                .VariantField(v, i) => {
+                    let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                    t = self.ck.fieldTypeIn(t, self.ast.variants.at((d.variants.start + v) as usize).fields.start + i)
+                }
+                .Error => { t = self.ck.resolve(self.ck.types.get(t).errorType) }
+                .Capture(i) => { t = self.ck.resolve(self.ck.captureType(self.body.fn, i)) }
+                .Slice(_, _, _) => {}
+            }
+        }
+        return t
+    }
+
+    // True if the T? / T!E in local `l` holds a value (not null, not an error).
+    function holds(mut self, l: u32, t: u32): u32 {
+        let tag = self.value(U32, Rvalue.Tag(self.place(l)))
+        let zero = self.constInt(U32, 0)
+        let op = if self.kind(t) == Kind.Optional { BinaryOp.Ne } else { BinaryOp.Eq }
+        return self.value(BOOL, Rvalue.Binary(op, tag, zero))
+    }
+
+    // `if let x = value` / `while let`: x gets the value inside.
+    function bindValue(mut self, bind: u32, held: u32) {
+        let l = self.localOf(bind)
+        if !self.hasValue(self.body.locals.at(l as usize).ty) { return }
+        let from = self.project(self.place(held), Proj.Value)
+        self.assign(self.place(l), Rvalue.Use(self.copy(from)))
+    }
+
+    function lowerWhile(mut self, cond: u32, body: u32, bind: u32) {
+        let condB = self.body.addBlock()
+        let bodyB = self.body.addBlock()
+        let end = self.body.addBlock()
+        self.goto(condB)
+        self.block = condB
+        var held = NONE
+        var c = NONE
+        if bind != NONE { // while let x = value: goes on while it holds a value
+            held = self.letPlace(bind, cond)
+            c = self.holdsAt(held)
+        } else {
+            c = self.operand(cond)
+        }
+        self.terminate(Terminator.Branch(c, bodyB, end))
+        self.block = bodyB
+        if bind != NONE { self.bindAt(bind, held) }
+        self.loops.push(LoopTargets { continueTo: condB, breakTo: end, scoped: self.scoped.len() })
+        self.effect(body)
+        self.loops.pop()
+        self.goto(condB)
+        self.block = end
+    }
+
+    // for x in a..b / a..=b / items, and `for { }`.
+    function lowerFor(mut self, local: u32, start: u32, end: u32, inclusive: bool, body: u32, indexVar: u32) {
+        let bodyB = self.body.addBlock()
+        let stepB = self.body.addBlock()
+        let endB = self.body.addBlock()
+        if start == NONE {
+            self.goto(bodyB)
+            self.block = stepB
+            self.goto(bodyB)
+        } else if end == NONE && self.ck.forNext.at(local as usize) != NONE { // over an iterator
+            self.lowerForNext(local, start, body, indexVar, bodyB, stepB, endB)
+        } else if end == NONE { // for x in items: a position from 0 to the length
+            let items = if self.ck.forItems.at(local as usize) != NONE { self.listItems(local, start) } else { self.derefPlace(start) }
+            let len = self.toLocal(self.value(USIZE, Rvalue.Len(items)), USIZE)
+            let pos = self.temp(USIZE)
+            self.assign(self.place(pos), Rvalue.Use(self.constInt(USIZE, 0)))
+            let testB = self.body.addBlock()
+            let itemB = self.body.addBlock()
+            self.goto(testB)
+            self.block = testB
+            let more = self.value(BOOL, Rvalue.Binary(BinaryOp.Lt, self.copy(self.place(pos)), self.copy(self.place(len))))
+            self.terminate(Terminator.Branch(more, itemB, endB))
+            self.block = itemB
+            let v = self.localOf(local)
+            if self.hasValue(self.body.locals.at(v as usize).ty) {
+                let old = self.enter(self.ast.expr(start).span)
+                let elem = self.project(items, Proj.Index(pos))
+                self.body.at = old
+                if self.ck.refBinding.at(local as usize) != 0 {
+                    // an item that is not Copy: borrowed
+                    self.assign(self.place(v), Rvalue.Ref(elem))
+                } else {
+                    self.body.loopItems.push(elem)
+                    self.assign(self.place(v), Rvalue.Use(self.copy(elem)))
+                }
+            }
+            if indexVar != NONE {
+                let iv = self.localOf(indexVar)
+                self.assign(self.place(iv), Rvalue.Use(self.copy(self.place(pos))))
+            }
+            self.goto(bodyB)
+            self.block = stepB
+            let next = Rvalue.Wrapping(BinaryOp.Add, self.copy(self.place(pos)), self.constInt(USIZE, 1))
+            self.assign(self.place(pos), next)
+            self.goto(testB)
+        } else {
+            let s = self.operand(start)
+            let t = self.usedType(start)
+            let last = self.toLocal(self.operand(end), self.usedType(end))
+            if !self.open() { // the range left (return, ...)
+                self.block = endB
+                return
+            }
+            let v = self.localOf(local)
+            self.assign(self.place(v), Rvalue.Use(s))
+            // Enter if start < end (start <= end for `..=`).
+            let enter = self.value(BOOL, Rvalue.Binary(if inclusive { BinaryOp.Le } else { BinaryOp.Lt },
+                                                       self.copy(self.place(v)), self.copy(self.place(last))))
+            self.terminate(Terminator.Branch(enter, bodyB, endB))
+            // Step: stop after the last value, then add 1. Comparing before adding means
+            // `0..=255` over u8 works without overflowing.
+            self.block = stepB
+            var lastOp = self.copy(self.place(last))
+            if !inclusive { lastOp = self.value(t, Rvalue.Wrapping(BinaryOp.Sub, lastOp, self.constInt(t, 1))) }
+            let done = self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, self.copy(self.place(v)), lastOp))
+            let nextB = self.body.addBlock()
+            self.terminate(Terminator.Branch(done, endB, nextB))
+            self.block = nextB
+            self.assign(self.place(v), Rvalue.Wrapping(BinaryOp.Add, self.copy(self.place(v)), self.constInt(t, 1)))
+            self.goto(bodyB)
+        }
+        self.block = bodyB
+        self.loops.push(LoopTargets { continueTo: stepB, breakTo: endB, scoped: self.scoped.len() })
+        self.effect(body)
+        self.loops.pop()
+        self.goto(stepB)
+        self.block = endB
+    }
+
+    // A list or map literal: `new()`, then `push(item)` / `set(key, value)` for each.
+    function lowerCollection(mut self, dest0: u32, e: u32, t: u32) {
+        let dest = if dest0 != NONE { dest0 } else { self.place(self.temp(t)) }
+        let inst = self.ck.callInst.at(e as usize)
+        var targs: List[u32] = List.new()
+        for i in 0..inst.count { targs.push(self.ck.resolve(self.ck.instArgs.at((inst.start + i) as usize))) }
+        self.call(self.ck.litNew.at(e as usize), targs.items(), false, NONE, &[], dest, t)
+        let add = self.ck.litAdd.at(e as usize)
+        let items = match self.ast.expr(e).node {
+            .ArrayLit(elems, repeatValue, repeatCount) => elems,
+            .MapLit(pairs) => pairs,
+            _ => Range { start: 0, count: 0 },
+        }
+        let ids = self.ast.idsOf(items)
+        let step: usize = match self.ast.expr(e).node {
+            .MapLit(pairs) => 2,
+            _ => 1,
+        }
+        var i: usize = 0
+        while i < ids.len() {
+            var ops: List[u32] = List.new()
+            for k in 0..step { ops.push(self.operand(ids[i + k])) }
+            if !self.open() { return }
+            var all: List[u32] = List.new()
+            all.push(self.value(self.ck.types.ref(t, true), Rvalue.Ref(dest)))
+            for o in ops { all.push(o) }
+            self.call(add, targs.items(), false, t, all.items(), NONE, UNIT)
+            i += step
+        }
+    }
+
+    // map[key] (e): the map's `get` (`set` if `write`) called with `ops` after the map.
+    function mapCall(mut self, e: u32, base: u32, write: bool, ops: &[]u32, dest: u32, t: u32) {
+        let f = if write { self.ck.mapSet.at(e as usize) } else { self.ck.mapGet.at(e as usize) }
+        let p = self.derefPlace(base)
+        var mt = self.usedType(base)
+        while self.kind(mt) == Kind.Ref { mt = self.ck.resolve(self.pointee(mt)) }
+        var all: List[u32] = List.new()
+        all.push(self.value(self.ck.types.ref(mt, write), Rvalue.Ref(p)))
+        for o in ops { all.push(o) }
+        let inst = self.ck.callInst.at(e as usize)
+        var targs: List[u32] = List.new()
+        for i in 0..inst.count { targs.push(self.ck.resolve(self.ck.instArgs.at((inst.start + i) as usize))) }
+        self.call(f, targs.items(), false, mt, all.items(), dest, t)
+    }
+
+    // What `base[i]` indexes: an array or slice, or a list's items (`items()`, or `itemsMut()`
+    // where they are changed).
+    function indexBase(mut self, e: u32, base: u32): u32 {
+        let f0 = self.ck.listItems.at(e as usize)
+        if f0 == NONE { return self.derefPlace(base) }
+        let write = self.ck.listWrite.at(e as usize) != 0
+        let f = if write { self.ck.listItemsMut.at(e as usize) } else { f0 }
+        let st = if write { self.ck.listSliceMut.at(e as usize) } else { self.ck.listSlice.at(e as usize) }
+        let p = self.derefPlace(base)
+        var lt = self.usedType(base)
+        while self.kind(lt) == Kind.Ref { lt = self.ck.resolve(self.pointee(lt)) }
+        let recv = self.value(self.ck.types.ref(lt, write), Rvalue.Ref(p))
+        let inst = self.ck.callInst.at(e as usize)
+        var targs: List[u32] = List.new()
+        for i in 0..inst.count { targs.push(self.ck.resolve(self.ck.instArgs.at((inst.start + i) as usize))) }
+        let got = self.temp(st)
+        self.call(f, targs.items(), false, lt, &[recv], self.place(got), st)
+        return self.project(self.place(got), Proj.Deref)
+    }
+
+    // for x in list: the slice its `items()` (`itemsMut()`) gives, as a place.
+    function listItems(mut self, local: u32, start: u32): u32 {
+        let f = self.ck.forItems.at(local as usize)
+        let st = self.ck.forItemsType.at(local as usize)
+        let p = self.derefPlace(start)
+        var lt = self.usedType(start)
+        while self.kind(lt) == Kind.Ref { lt = self.ck.resolve(self.pointee(lt)) }
+        let recv = self.value(self.ck.types.ref(lt, self.ck.isMut(st)), Rvalue.Ref(p))
+        let inst = self.ck.forItemsInst.at(local as usize)
+        var targs: List[u32] = List.new()
+        for i in 0..inst.count { targs.push(self.ck.resolve(self.ck.instArgs.at((inst.start + i) as usize))) }
+        let got = self.temp(st)
+        self.call(f, targs.items(), false, lt, &[recv], self.place(got), st)
+        return self.project(self.place(got), Proj.Deref)
+    }
+
+    // for x in it: `next()` until it gives null. A value is kept in a variable of the loop
+    // (moved there); `&mut it` is used as it is.
+    function lowerForNext(mut self, local: u32, start: u32, body: u32, indexVar: u32, bodyB: u32, stepB: u32, endB: u32) {
+        let nf = self.ck.forNext.at(local as usize)
+        let st = self.usedType(start)
+        var structT = st
+        var recv = NONE
+        if self.kind(st) == Kind.Ref {
+            recv = self.toLocal(self.operand(start), st)
+            structT = self.ck.resolve(self.pointee(st))
+        } else {
+            let h = self.toLocal(self.operand(start), st)
+            let rt = self.ck.types.ref(st, true)
+            recv = self.toLocal(self.value(rt, Rvalue.Ref(self.place(h))), rt)
+        }
+        if !self.open() {
+            self.block = endB
+            return
+        }
+        var pos = NONE
+        if indexVar != NONE {
+            pos = self.temp(USIZE)
+            self.assign(self.place(pos), Rvalue.Use(self.constInt(USIZE, 0)))
+        }
+        var targs: List[u32] = List.new()
+        for a in self.ck.types.args(structT) { targs.push(a) }
+        for i in 0..targs.len() { targs.set(i, self.ck.resolve(targs.at(i))) }
+        let valueType = self.ck.resolve(self.ck.localTypes.at(local as usize))
+        let optT = self.ck.types.optional(valueType)
+        let testB = self.body.addBlock()
+        let itemB = self.body.addBlock()
+        self.goto(testB)
+        self.block = testB
+        let held = self.temp(optT)
+        self.call(nf, targs.items(), false, NONE, &[self.copy(self.place(recv))], self.place(held), optT)
+        let more = self.holds(held, optT)
+        self.terminate(Terminator.Branch(more, itemB, endB))
+        self.block = itemB
+        self.bindValue(local, held)
+        if indexVar != NONE {
+            let iv = self.localOf(indexVar)
+            self.assign(self.place(iv), Rvalue.Use(self.copy(self.place(pos))))
+        }
+        self.goto(bodyB)
+        self.block = stepB
+        if indexVar != NONE {
+            self.assign(self.place(pos), Rvalue.Wrapping(BinaryOp.Add, self.copy(self.place(pos)), self.constInt(USIZE, 1)))
+        }
+        self.goto(testB)
+    }
+
+    function lowerReturn(mut self, value: u32) {
+        let ret = self.body.retType
+        if value != NONE {
+            let op = self.operand(value)
+            if self.hasValue(self.usedType(value)) {
+                self.returnValue(op)
+                return
+            }
+        }
+        if self.kind(ret) == Kind.Result {
+            self.returnValue(self.tagged(ret, 0, NONE)) // success
+            return
+        }
+        if self.open() { self.dropDownTo(0) }
+        self.terminate(Terminator.Return(NONE))
+        self.dead()
+    }
+
+    // `await future`: poll it; while it waits, this function waits too (and its caller polls
+    // it again later). Then its result is taken (which frees it).
+    //
+    //     loop: done = fut.poll()          take: dest = fut.take()
+    //           if done goto take          (if this function's Future is dropped while it
+    //           suspend -> loop / cancel    waits: cleanup, then it ends)
+    function lowerAwait(mut self, dest0: u32, t: u32, value: u32) {
+        let ft = self.usedType(value)
+        let op = self.operand(value)
+        if !self.open() { return }
+        let s = self.ck.futureStruct()
+        if s == NONE || !self.ck.isFuture(ft) { return }
+        let poll = self.method(s, "poll")
+        let take = self.method(s, "take")
+        if poll == NONE || take == NONE { return }
+        var targs: List[u32] = List.new()
+        for a in self.ck.types.args(ft) { targs.push(a) }
+        let fut = self.temp(ft)
+        self.assign(self.place(fut), Rvalue.Use(op))
+        let loopB = self.body.addBlock()
+        let takeB = self.body.addBlock()
+        let waitB = self.body.addBlock()
+        self.goto(loopB)
+        self.block = loopB
+        let done = self.temp(BOOL)
+        let r = self.value(self.ck.types.ref(ft, true), Rvalue.Ref(self.place(fut)))
+        self.call(poll, targs.items(), false, ft, &[r], self.place(done), BOOL)
+        self.terminate(Terminator.Branch(self.copy(self.place(done)), takeB, waitB))
+        self.block = waitB
+        self.suspend(loopB)
+        self.block = takeB
+        let dest = if self.hasValue(t) { dest0 } else { NONE }
+        self.call(take, targs.items(), false, ft, &[self.copy(self.place(fut))], dest, t)
+    }
+
+    // The async function waits here; goes on at `next` when resumed. If its Future is dropped
+    // meanwhile, what it holds is cleaned up and it ends.
+    function suspend(mut self, next: u32) {
+        let cancel = self.body.addBlock()
+        self.terminate(Terminator.Suspend(next, cancel))
+        self.block = cancel
+        self.dropDownTo(0)
+        self.terminate(Terminator.Cancelled)
+        self.block = next
+    }
+
+    // `value?`: the value inside, or return the null / error.
+    function lowerTry(mut self, value: u32): u32 {
+        let t = self.usedType(value)
+        let held = self.toLocal(self.operand(value), t)
+        let ok = self.holds(held, t)
+        let okB = self.body.addBlock()
+        let failB = self.body.addBlock()
+        self.terminate(Terminator.Branch(ok, okB, failB))
+        self.block = failB
+        if self.kind(t) == Kind.Result && self.kind(self.body.retType) == Kind.Result {
+            self.traceCall("preludeTraceTry", self.ast.expr(value).span)
+        }
+        self.returnFailure(held, t)
+        self.block = okB
+        let inner = self.ck.resolve(self.pointee(t))
+        if !self.hasValue(inner) { return self.zero(inner) }
+        return self.value(inner, Rvalue.Use(self.copy(self.project(self.place(held), Proj.Value))))
+    }
+
+    // Leaves the function with error `op` (`return error(...)`).
+    function returnError(mut self, e: u32, op: u32) {
+        if self.kind(self.body.retType) == Kind.Result { self.traceCall("preludeTraceError", self.ast.expr(e).span) }
+        self.returnValue(self.tagged(self.body.retType, 1, op))
+    }
+
+    // `error(value)`; `error("text")`: an `Error` with that message (the prelude makes it).
+    function lowerError(mut self, e: u32, args: Range) {
+        let value = self.ast.ids.at(args.start as usize)
+        var op = self.operand(value)
+        if !self.open() { return }
+        let how = self.ck.errorText.at(value as usize)
+        if how != 0 {
+            let ret = self.body.retType
+            let et = self.ck.resolve(self.ck.types.get(ret).errorType)
+            let f = self.ck.preludeFunction(if how == 1 { "preludeErrorText" } else { "preludeErrorString" })
+            let made = self.temp(et)
+            self.call(f, &[], false, NONE, &[op], self.place(made), et)
+            op = self.copy(self.place(made))
+        }
+        self.returnError(e, op)
+    }
+
+    // Leaves the function with null (T?) or the error in local `held` (a T!E).
+    function returnFailure(mut self, held: u32, t: u32) {
+        let ret = self.body.retType
+        if self.kind(ret) == Kind.Optional {
+            self.returnValue(self.tagged(ret, 0, NONE))
+            return
+        }
+        var err = NONE
+        if self.kind(t) == Kind.Result {
+            let et = self.ck.resolve(self.ck.types.get(t).errorType)
+            err = self.value(et, Rvalue.Use(self.copy(self.project(self.place(held), Proj.Error))))
+        }
+        self.returnValue(self.tagged(ret, 1, err))
+    }
+
+    function lowerOrElse(mut self, dest0: u32, e: u32, value: u32, errorVar: u32, handler: u32) {
+        let t = self.usedType(value)
+        let held = self.toLocal(self.operand(value), t)
+        let ok = self.holds(held, t)
+        let okB = self.body.addBlock()
+        let failB = self.body.addBlock()
+        let end = self.body.addBlock()
+        self.terminate(Terminator.Branch(ok, okB, failB))
+        // The handler gives a replacement value or leaves (type never). If it gives no
+        // value at all, `f() or err { log(err) }` is a statement and the value is unused.
+        let ht = self.ty(handler)
+        let wants = self.hasValue(self.ty(e)) && (self.hasValue(ht) || self.kind(ht) == Kind.Never)
+        let dest = if wants { dest0 } else { NONE }
+        self.block = okB
+        if dest != NONE {
+            self.assign(dest, Rvalue.Use(self.copy(self.project(self.place(held), Proj.Value))))
+        }
+        self.goto(end)
+        self.block = failB
+        if errorVar != NONE {
+            let ev = self.localOf(errorVar)
+            if self.hasValue(self.body.locals.at(ev as usize).ty) {
+                self.assign(self.place(ev), Rvalue.Use(self.copy(self.project(self.place(held), Proj.Error))))
+            }
+        }
+        self.into(dest, handler)
+        self.goto(end)
+        self.block = end
+    }
+
+    // x.context(text): x as it is, or (when it failed) its `Error` with "text: " before the
+    // message. The error's route goes on.
+    function lowerContext(mut self, dest0: u32, e: u32, value: u32, text: u32) {
+        let t = self.usedType(value)
+        let held = self.toLocal(self.operand(value), t)
+        let ok = self.holds(held, t)
+        let okB = self.body.addBlock()
+        let failB = self.body.addBlock()
+        let end = self.body.addBlock()
+        let dest = if dest0 != NONE { dest0 } else { self.place(self.temp(t)) }
+        self.terminate(Terminator.Branch(ok, okB, failB))
+        self.block = okB
+        self.assign(dest, Rvalue.Use(self.copy(self.place(held))))
+        self.goto(end)
+        self.block = failB
+        let et = self.ck.resolve(self.ck.types.get(t).errorType)
+        let err = self.value(et, Rvalue.Use(self.copy(self.project(self.place(held), Proj.Error))))
+        let what = self.operand(text)
+        let made = self.temp(et)
+        self.call(self.ck.preludeFunction("preludeContext"), &[], false, NONE, &[err, what], self.place(made), et)
+        self.assign(dest, Rvalue.Use(self.tagged(t, 1, self.copy(self.place(made)))))
+        self.goto(end)
+        self.block = end
+    }
+
+    // a && b, a || b: b is computed only when needed.
+    function lowerLogical(mut self, dest0: u32, op: BinaryOp, lhs: u32, rhs: u32) {
+        let dest = if dest0 != NONE { dest0 } else { self.place(self.temp(BOOL)) }
+        let l = self.operand(lhs)
+        self.assign(dest, Rvalue.Use(l))
+        let rhsB = self.body.addBlock()
+        let end = self.body.addBlock()
+        if op == BinaryOp.And {
+            self.terminate(Terminator.Branch(l, rhsB, end))
+        } else {
+            self.terminate(Terminator.Branch(l, end, rhsB))
+        }
+        self.block = rhsB
+        self.into(dest, rhs)
+        self.goto(end)
+        self.block = end
+    }
+
+    function lowerAssign(mut self, op: BinaryOp, target: u32, value: u32) {
+        // The value first, then the place: `x = f()` where f changes what x refers to.
+        let v = self.operand(value)
+        if !self.open() { return }
+        if self.ck.mapAssign.at(target as usize) != 0 { // map[key] = value: its `set`
+            match self.ast.expr(target).node {
+                .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                    let key = self.operand(index)
+                    self.mapCall(target, base, true, &[key, v], NONE, UNIT)
+                }
+                _ => {}
+            }
+            return
+        }
+        let p = self.asPlace(target)
+        if op == BinaryOp.None {
+            if self.hasValue(self.usedType(value)) { self.assign(p, Rvalue.Use(v)) }
+            return
+        }
+        self.assign(p, Rvalue.Binary(op, self.copy(p), v))
+    }
+
+    // ---- match ---------------------------------------------------------------------------------
+
+    function lowerMatch(mut self, dest0: u32, e: u32, value: u32, arms: Range) {
+        let dest = if self.hasValue(self.ty(e)) { dest0 } else { NONE }
+        let p = self.derefPlace(value) // match through references: `match self`
+        if !self.open() { return }
+        let end = self.body.addBlock()
+        let optional = self.kind(self.placeTypeOf(p)) == Kind.Optional
+        for arm in self.ast.arms.items()[arms.start as usize..(arms.start + arms.count) as usize] {
+            let next = self.body.addBlock()
+            let w = if optional { self.ck.patOptional.at(arm.pattern as usize) } else { 0 }
+            if w == 1 { // null
+                let holds = self.holdsAt(p)
+                let yes = self.body.addBlock()
+                self.terminate(Terminator.Branch(holds, next, yes))
+                self.block = yes
+            } else if w == 2 { // a pattern for the value inside
+                self.branchIf(self.holdsAt(p), next)
+                self.pattern(arm.pattern, self.project(p, Proj.Value), next)
+            } else {
+                self.pattern(arm.pattern, p, next)
+            }
+            if arm.guard != NONE {
+                let g = self.operand(arm.guard)
+                let yes = self.body.addBlock()
+                self.terminate(Terminator.Branch(g, yes, next))
+                self.block = yes
+            }
+            self.into(dest, arm.body)
+            self.goto(end)
+            self.block = next
+        }
+        // No arm matched: the type checker proved this cannot happen.
+        self.terminate(Terminator.Unreachable)
+        self.block = end
+    }
+
+    // Tests the value at place `p` against pattern `pat`; goes to `fail` if it does not match,
+    // else on in the current block with the pattern's variables set.
+    function pattern(mut self, pat: u32, p: u32, fail: u32) {
+        let old = self.enter(self.ast.pattern(pat).span)
+        self.patternIn(pat, p, fail)
+        self.body.at = old
+    }
+
+    function patternIn(mut self, pat: u32, p: u32, fail: u32) {
+        let pt = self.ast.pattern(pat)
+        let t = self.ck.resolve(self.ck.patTypes.at(pat as usize))
+        var kind = pt.kind
+        if kind == PatternKind.Bind {
+            match self.hir.patterns.at(pat as usize) {
+                .Const(_) => kind = PatternKind.Literal, // a constant: compared with its value
+                .Local(v) => {
+                    // in `a | b` both alternatives name the first's variable
+                    let l = self.localOf(v)
+                    if self.ck.refBinding.at(v as usize) != 0 {
+                        // a part that is not Copy: borrowed
+                        self.assign(self.place(l), Rvalue.Ref(p))
+                    } else if self.hasValue(self.body.locals.at(l as usize).ty) {
+                        self.assign(self.place(l), Rvalue.Use(self.copy(p)))
+                    }
+                    return
+                }
+                _ => { return }
+            }
+        }
+        match kind {
+            .Wild | .Bind => {}
+            .Literal => {
+                let x = self.value(t, Rvalue.Use(self.copy(p)))
+                let c = self.patConst(t, self.ck.patLo.at(pat as usize))
+                self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, x, c)), fail)
+            }
+            .Range => {
+                let x = self.value(t, Rvalue.Use(self.copy(p)))
+                let lo = self.patConst(t, self.ck.patLo.at(pat as usize))
+                self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Ge, x, lo)), fail)
+                let hi = self.patConst(t, self.ck.patHi.at(pat as usize))
+                self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Le, x, hi)), fail)
+            }
+            .Variant => {
+                let which = self.ck.patResult.at(pat as usize)
+                if which != 0 { // .Ok(x) / .Error(e) on a T!E: its tag, then the value or the error
+                    let tag = self.value(U32, Rvalue.Tag(p))
+                    self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, tag, self.constInt(U32, (which - 1) as u64))), fail)
+                    for a in self.ast.idsOf(pt.args) {
+                        self.pattern(a, self.project(p, if which == 1 { Proj.Value } else { Proj.Error }), fail)
+                    }
+                    return
+                }
+                let pos = self.variantPos(self.ck.patVariant.at(pat as usize))
+                let tag = self.value(U32, Rvalue.Tag(p))
+                self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, tag, self.constInt(U32, pos as u64))), fail)
+                for i, a in self.ast.idsOf(pt.args) {
+                    self.pattern(a, self.project(p, Proj.VariantField(pos, i as u32)), fail)
+                }
+            }
+            .Or => {
+                let done = self.body.addBlock()
+                let alts = self.ast.idsOf(pt.args)
+                for i, a in alts {
+                    let next = if i + 1 == alts.len() { fail } else { self.body.addBlock() }
+                    self.pattern(a, p, next)
+                    self.goto(done)
+                    self.block = next
+                }
+                self.block = done
+            }
+        }
+    }
+
+    // Goes on if `cond` holds, else to `fail`.
+    function branchIf(mut self, cond: u32, fail: u32) {
+        let yes = self.body.addBlock()
+        self.terminate(Terminator.Branch(cond, yes, fail))
+        self.block = yes
+    }
+
+    function patConst(mut self, t: u32, bits: u64): u32 {
+        let k = self.kind(t)
+        if k == Kind.Bool { return self.constant(ConstKind.Bool, t, bits, 0.0, NONE, false) }
+        if k == Kind.Char { return self.constant(ConstKind.Char, t, bits, 0.0, NONE, false) }
+        return self.constant(ConstKind.Int, t, bits, 0.0, NONE, self.ck.types.get(t).isSigned)
+    }
+}

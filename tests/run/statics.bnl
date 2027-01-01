@@ -1,0 +1,42 @@
+// exit: 0
+// `static`: variables of the whole program. Every function sees the same one; using one is
+// unsafe (another thread or an interrupt handler could change it at the same time).
+import core.mem { volatileRead }
+
+static CALLS: u32 = 0
+static TOTAL: i64 = -5
+static SEEN: [4]bool = [false; 4]
+static GREETING: &str = "hello"
+public static LIMIT: usize = 3
+
+function count(n: i64) {
+    unsafe {
+        CALLS += 1
+        TOTAL = TOTAL + n
+        if n >= 0 && n < 4 { SEEN[n as usize] = true }
+    }
+}
+
+function main() {
+    for i in 0..LIMITS() { count(i as i64) }
+    count(10)
+    unsafe {
+        println("{CALLS} calls, total {TOTAL}, {GREETING}")
+        println("seen: {SEEN[0]} {SEEN[1]} {SEEN[2]} {SEEN[3]}")
+        GREETING = "bye"
+        let p = &mut CALLS as *mut u32
+        *p = 100
+        println("{volatileRead(&CALLS as *const u32)} {GREETING}")
+        LIMIT = 7
+        println("limit {LIMIT}")
+    }
+    // Its value now, however it is read (not the first value).
+    let a = unsafe { LIMIT }
+    let b: usize = unsafe { LIMIT }
+    let c = if a > 0 { unsafe { LIMIT } } else { 0 }
+    var d: usize = 0
+    unsafe { d = LIMIT }
+    println("{a} {b} {c} {d}")
+}
+
+function LIMITS(): usize { unsafe { return LIMIT } }

@@ -1,0 +1,510 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Building MIR (app.mir.build): the functions of Builder for cleanup (Drop), and the
+// Display, `==` and Hash the compiler makes.
+
+import app.basic.take { replace }
+import app.ast.ast { NONE, Range, BinaryOp }
+import app.types.types { Kind, UNIT, BOOL, USIZE, U32, U64, I64, I128 }
+import app.mir.mir { Body, Proj, Operand, ConstKind, Constant, Rvalue, StatementKind, Terminator }
+import app.mir.build { Builder }
+
+implement Builder {
+    // ---- cleanup (Drop) ----------------------------------------------------------------------------
+    // A variable, or a temporary whose type needs cleanup, belongs to the block it is made in.
+    // When the block ends (or `return` / `break` / `continue` leaves it), a Drop statement for
+    // it marks that it goes away (the borrow checker needs that) and runs its cleanup; code
+    // generation skips that if the value was moved (drop flags) or needs none.
+
+    function scope(mut self, l: u32) {
+        let x = self.body.locals.at(l as usize)
+        if x.name != NONE || self.ck.needsDrop(x.ty) { self.scoped.push(l) }
+    }
+
+    function anyCleanup(mut self): bool {
+        for l in self.scoped {
+            if self.ck.needsDrop(self.body.locals.at(l as usize).ty) { return true }
+        }
+        return false
+    }
+
+    function openScope(mut self) { self.scopes.push(self.scoped.len()) }
+
+    function closeScope(mut self) {
+        if let start = self.scopes.pop() {
+            if self.open() { self.dropDownTo(start) }
+            while self.scoped.len() > start { self.scoped.pop() }
+        }
+    }
+
+    // Drop statements for the scoped locals from the last down to position `to` (inner first).
+    function dropDownTo(mut self, to: usize) {
+        var i = self.scoped.len()
+        while i > to {
+            i -= 1
+            self.body.push(self.block, StatementKind.Drop(self.scoped.at(i)))
+        }
+    }
+
+    function place(mut self, local: u32): u32 { return self.body.addPlace(local, NONE, Range { start: 0, count: 0 }) }
+
+    // `p` with one more projection.
+    function project(mut self, p: u32, proj: Proj): u32 {
+        let base = self.body.places.at(p as usize)
+        let start = self.body.projs.len() as u32
+        for i in 0..base.proj.count { self.body.projs.push(self.body.projs.at((base.proj.start + i) as usize)) }
+        self.body.projs.push(proj)
+        return self.body.addPlace(base.local, base.constant, Range { start, count: base.proj.count + 1 })
+    }
+
+    function copy(mut self, p: u32): u32 { return self.body.addOperand(Operand.Copy(p)) }
+
+    function constant(mut self, kind: ConstKind, t: u32, bits: u64, f: f64, sym: u32, sext: bool): u32 {
+        let c = self.body.addConst(Constant { kind, ty: t, bits, f, sym, sext })
+        return self.body.addOperand(Operand.Const(c))
+    }
+    function constInt(mut self, t: u32, bits: u64): u32 { return self.constant(ConstKind.Int, t, bits, 0.0, NONE, false) }
+    function constBool(mut self, b: bool): u32 { return self.constant(ConstKind.Bool, BOOL, if b { 1 } else { 0 }, 0.0, NONE, false) }
+    function zero(mut self, t: u32): u32 { return self.constant(ConstKind.Zero, t, 0, 0.0, NONE, false) }
+
+    function open(self): bool {
+        return match self.body.blocks.at(self.block as usize).term {
+            .None => true,
+            _ => false,
+        }
+    }
+
+    // ---- Display made by the compiler ------------------------------------------------------------
+    // Every type has `Display`. For a type without `implement Display`, code generation uses
+    // `preludeShow[T](value: &T, out: &mut string)` (function f) with the body made here for
+    // the type t it is used with: a struct's name and fields, an enum's variant and its data,
+    // the items of an array or slice, `null` or the value of a T?. Each part is shown by its own
+    // `Display`, so this goes down into the parts' types (each made once, when used).
+
+    public function buildShow(mut self, f: u32, t: u32): Body {
+        self.body = Body.new(f, UNIT)
+        self.locals.clear()
+        self.loops.clear()
+        self.frees.clear()
+        self.scoped.clear()
+        self.scopes.clear()
+        self.env = NONE
+        let value = self.body.addLocal(self.ck.types.ref(t, false), NONE)
+        let out = self.body.addLocal(self.ck.types.ref(self.stringType, true), NONE)
+        self.body.params = 2
+        self.block = self.body.addBlock()
+        let vp = self.project(self.place(value), Proj.Deref) // the value itself
+        self.showPart(vp, t, out, true)
+        self.terminate(Terminator.Return(NONE))
+        return replace(&mut self.body, Body.new(NONE, UNIT))
+    }
+
+    // ---- `==` made by the compiler ---------------------------------------------------------------
+    // `preludeEquals[T](a: &T, b: &T): bool` (function f) with the body made here for the type
+    // t: a struct's fields, an enum's variant and its data, an array's items, compared one by
+    // one (each with `==`: a part that is a struct is compared by its own preludeEquals).
+
+    public function buildEquals(mut self, f: u32, t: u32): Body {
+        self.body = Body.new(f, BOOL)
+        self.locals.clear()
+        self.loops.clear()
+        self.frees.clear()
+        self.scoped.clear()
+        self.scopes.clear()
+        self.env = NONE
+        let a = self.body.addLocal(self.ck.types.ref(t, false), NONE)
+        let b = self.body.addLocal(self.ck.types.ref(t, false), NONE)
+        self.body.params = 2
+        self.block = self.body.addBlock()
+        let differ = self.body.addBlock()
+        let pa = self.project(self.place(a), Proj.Deref)
+        let pb = self.project(self.place(b), Proj.Deref)
+        let k = self.kind(self.ck.resolve(t))
+        let rt = self.ck.resolve(t)
+        if k == Kind.Struct {
+            let d = self.ast.structs.at(self.ck.types.get(rt).decl as usize)
+            for i in 0..d.fields.count {
+                self.equalPart(self.project(pa, Proj.Field(i)), self.project(pb, Proj.Field(i)), self.ck.fieldTypeIn(rt, d.fields.start + i), differ)
+            }
+        } else if k == Kind.Enum {
+            let d = self.ast.structs.at(self.ck.types.get(rt).decl as usize)
+            let tag = self.toLocal(self.value(U32, Rvalue.Tag(pa)), U32)
+            let other = self.value(U32, Rvalue.Tag(pb))
+            self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, self.copy(self.place(tag)), other)), differ)
+            let end = self.body.addBlock()
+            for v in 0..d.variants.count {
+                let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                if vd.fields.count == 0 { continue }
+                let yes = self.body.addBlock()
+                let no = self.body.addBlock()
+                let same = self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, self.copy(self.place(tag)), self.constInt(U32, v as u64)))
+                self.terminate(Terminator.Branch(same, yes, no))
+                self.block = yes
+                for i in 0..vd.fields.count {
+                    let ft = self.ck.fieldTypeIn(rt, vd.fields.start + i)
+                    self.equalPart(self.project(pa, Proj.VariantField(v, i)), self.project(pb, Proj.VariantField(v, i)), ft, differ)
+                }
+                self.goto(end)
+                self.block = no
+            }
+            self.goto(end)
+            self.block = end
+        } else if k == Kind.Array {
+            let elem = self.ck.resolve(self.pointee(rt))
+            let len = self.toLocal(self.value(USIZE, Rvalue.Len(pa)), USIZE)
+            let pos = self.temp(USIZE)
+            self.assign(self.place(pos), Rvalue.Use(self.constInt(USIZE, 0)))
+            let test = self.body.addBlock()
+            let item = self.body.addBlock()
+            let end = self.body.addBlock()
+            self.goto(test)
+            self.block = test
+            let more = self.value(BOOL, Rvalue.Binary(BinaryOp.Lt, self.copy(self.place(pos)), self.copy(self.place(len))))
+            self.terminate(Terminator.Branch(more, item, end))
+            self.block = item
+            self.equalPart(self.project(pa, Proj.Index(pos)), self.project(pb, Proj.Index(pos)), elem, differ)
+            self.assign(self.place(pos), Rvalue.Wrapping(BinaryOp.Add, self.copy(self.place(pos)), self.constInt(USIZE, 1)))
+            self.goto(test)
+            self.block = end
+        }
+        self.terminate(Terminator.Return(self.constant(ConstKind.Bool, BOOL, 1, 0.0, NONE, false)))
+        self.block = differ
+        self.terminate(Terminator.Return(self.constant(ConstKind.Bool, BOOL, 0, 0.0, NONE, false)))
+        return replace(&mut self.body, Body.new(NONE, UNIT))
+    }
+
+    // ---- `Hash` made by the compiler ------------------------------------------------------------
+    // `preludeHash[T](value: &T): u64` (function f) with the body made here for the type t:
+    // the hashes of its parts (each by its own `Hash`) combined, with an enum's variant.
+
+    public function buildHash(mut self, f: u32, t: u32): Body {
+        self.body = Body.new(f, U64)
+        self.locals.clear()
+        self.loops.clear()
+        self.frees.clear()
+        self.scoped.clear()
+        self.scopes.clear()
+        self.env = NONE
+        let value = self.body.addLocal(self.ck.types.ref(t, false), NONE)
+        self.body.params = 1
+        self.block = self.body.addBlock()
+        let h = self.temp(U64)
+        self.assign(self.place(h), Rvalue.Use(self.constInt(U64, 0x9e3779b97f4a7c15)))
+        let p = self.project(self.place(value), Proj.Deref)
+        let rt = self.ck.resolve(t)
+        let k = self.kind(rt)
+        if k == Kind.Struct {
+            let d = self.ast.structs.at(self.ck.types.get(rt).decl as usize)
+            for i in 0..d.fields.count { self.hashPart(h, self.project(p, Proj.Field(i)), self.ck.fieldTypeIn(rt, d.fields.start + i)) }
+        } else if k == Kind.Enum {
+            let d = self.ast.structs.at(self.ck.types.get(rt).decl as usize)
+            let tag = self.toLocal(self.value(U32, Rvalue.Tag(p)), U32)
+            self.hashBits(h, self.value(U64, Rvalue.Cast(self.copy(self.place(tag)), U64)))
+            let end = self.body.addBlock()
+            for v in 0..d.variants.count {
+                let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                if vd.fields.count == 0 { continue }
+                let yes = self.body.addBlock()
+                let no = self.body.addBlock()
+                let same = self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, self.copy(self.place(tag)), self.constInt(U32, v as u64)))
+                self.terminate(Terminator.Branch(same, yes, no))
+                self.block = yes
+                for i in 0..vd.fields.count { self.hashPart(h, self.project(p, Proj.VariantField(v, i)), self.ck.fieldTypeIn(rt, vd.fields.start + i)) }
+                self.goto(end)
+                self.block = no
+            }
+            self.goto(end)
+            self.block = end
+        } else if k == Kind.Array {
+            let elem = self.ck.resolve(self.pointee(rt))
+            let len = self.toLocal(self.value(USIZE, Rvalue.Len(p)), USIZE)
+            let pos = self.temp(USIZE)
+            self.assign(self.place(pos), Rvalue.Use(self.constInt(USIZE, 0)))
+            let test = self.body.addBlock()
+            let item = self.body.addBlock()
+            let end = self.body.addBlock()
+            self.goto(test)
+            self.block = test
+            let more = self.value(BOOL, Rvalue.Binary(BinaryOp.Lt, self.copy(self.place(pos)), self.copy(self.place(len))))
+            self.terminate(Terminator.Branch(more, item, end))
+            self.block = item
+            self.hashPart(h, self.project(p, Proj.Index(pos)), elem)
+            self.assign(self.place(pos), Rvalue.Wrapping(BinaryOp.Add, self.copy(self.place(pos)), self.constInt(USIZE, 1)))
+            self.goto(test)
+            self.block = end
+        }
+        self.terminate(Terminator.Return(self.copy(self.place(h))))
+        return replace(&mut self.body, Body.new(NONE, UNIT))
+    }
+
+    // h = combine(h, the hash of the part at place p, of type t).
+    function hashPart(mut self, h: u32, p: u32, t0: u32) {
+        let t = self.ck.resolve(t0)
+        if self.kind(t) == Kind.Optional { // null, or the value's hash
+            let tag = self.value(U32, Rvalue.Tag(p))
+            self.hashBits(h, self.value(U64, Rvalue.Cast(tag, U64)))
+            let inner = self.ck.resolve(self.pointee(t))
+            if !self.hasValue(inner) { return }
+            let yes = self.body.addBlock()
+            let end = self.body.addBlock()
+            self.terminate(Terminator.Branch(self.holdsAt(p), yes, end))
+            self.block = yes
+            self.hashPart(h, self.project(p, Proj.Value), inner)
+            self.goto(end)
+            self.block = end
+            return
+        }
+        if !self.hasValue(t) || self.hash == NONE { return }
+        var place = p
+        var pt = t
+        // `&str`: its own Hash; other references: what they point to
+        while self.kind(pt) == Kind.Ref {
+            let inner = self.ck.resolve(self.pointee(pt))
+            if self.kind(inner) == Kind.Str { break }
+            place = self.project(place, Proj.Deref)
+            pt = inner
+        }
+        let me = if self.kind(pt) == Kind.Ref { self.copy(place) } else { self.value(self.ck.types.ref(pt, false), Rvalue.Ref(place)) }
+        let recv = if self.kind(pt) == Kind.Ref { self.ck.resolve(self.pointee(pt)) } else { pt }
+        let part = self.temp(U64)
+        self.call(self.hash, &[], true, recv, &[me], self.place(part), U64)
+        self.hashBits(h, self.copy(self.place(part)))
+    }
+
+    // h = preludeHashCombine(h, bits).
+    function hashBits(mut self, h: u32, bits: u32) {
+        let f = self.preludeFunction("preludeHashCombine")
+        if f == NONE { return }
+        self.call(f, &[], false, NONE, &[self.copy(self.place(h)), bits], self.place(h), U64)
+    }
+
+    // Goes on if the parts at places pa and pb (of type t) are equal, else to `differ`.
+    function equalPart(mut self, pa: u32, pb: u32, t0: u32, differ: u32) {
+        let t = self.ck.resolve(t0)
+        if self.kind(t) == Kind.Optional { // both null, or both a value and the values equal
+            let ta = self.value(U32, Rvalue.Tag(pa))
+            let tb = self.value(U32, Rvalue.Tag(pb))
+            self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, ta, tb)), differ)
+            let inner = self.ck.resolve(self.pointee(t))
+            if !self.hasValue(inner) { return }
+            let yes = self.body.addBlock()
+            let end = self.body.addBlock()
+            self.terminate(Terminator.Branch(self.holdsAt(pa), yes, end))
+            self.block = yes
+            self.equalPart(self.project(pa, Proj.Value), self.project(pb, Proj.Value), inner, differ)
+            self.goto(end)
+            self.block = end
+            return
+        }
+        if !self.hasValue(t) { return }
+        self.branchIf(self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, self.copy(pa), self.copy(pb))), differ)
+    }
+
+    function showText(mut self, out: u32, text: &str) {
+        let c = self.textConstant(string.from(text))
+        self.call(self.stringPush, &[], false, NONE, &[self.copy(self.place(out)), c], NONE, UNIT)
+    }
+
+    // The value at place p, of type t, added to `out`. `whole`: p is the value being shown
+    // (its parts go to their own `Display`).
+    function showPart(mut self, p: u32, t0: u32, out: u32, whole: bool) {
+        let t = self.ck.resolve(t0)
+        let k = self.kind(t)
+        if !whole || k == Kind.Ref {
+            // a part: by its type's `Display` (through references: what they point to)
+            var place = p
+            var pt = t
+            while self.kind(pt) == Kind.Ref {
+                let inner = self.ck.resolve(self.pointee(pt))
+                if self.kind(inner) == Kind.Str {
+                    self.call(self.stringPush, &[], false, NONE, &[self.copy(self.place(out)), self.copy(place)], NONE, UNIT)
+                    return
+                }
+                place = self.project(place, Proj.Deref)
+                pt = inner
+            }
+            let me = self.value(self.ck.types.ref(pt, false), Rvalue.Ref(place))
+            self.call(self.format, &[], true, pt, &[me, self.copy(self.place(out))], NONE, UNIT)
+            return
+        }
+        match k {
+            .Str => {
+                let text = self.value(self.ck.types.ref(t, false), Rvalue.Ref(p))
+                self.call(self.stringPush, &[], false, NONE, &[self.copy(self.place(out)), text], NONE, UNIT)
+            }
+            .Struct => {
+                let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                self.showText(out, self.ast.str(d.name))
+                if d.fields.count == 0 { return }
+                self.showText(out, " {{ ")
+                for i in 0..d.fields.count {
+                    let fd = d.fields.start + i
+                    self.showText(out, if i > 0 { ", " } else { "" })
+                    let fdecl = self.ast.fieldDecls.at(fd as usize)
+                    var label = string.from(self.ast.str(fdecl.name))
+                    label.push(": ")
+                    self.showText(out, label.text())
+                    if fdecl.hidden { // `@hidden`: a password, a key
+                        self.showText(out, "***")
+                    } else {
+                        self.showPart(self.project(p, Proj.Field(i)), self.ck.fieldTypeIn(t, fd), out, false)
+                    }
+                }
+                self.showText(out, " }}")
+            }
+            .Enum => {
+                let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                let tag = self.toLocal(self.value(U32, Rvalue.Tag(p)), U32)
+                let end = self.body.addBlock()
+                for v in 0..d.variants.count {
+                    let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                    let yes = self.body.addBlock()
+                    let no = self.body.addBlock()
+                    let same = self.value(BOOL, Rvalue.Binary(BinaryOp.Eq, self.copy(self.place(tag)), self.constInt(U32, v as u64)))
+                    self.terminate(Terminator.Branch(same, yes, no))
+                    self.block = yes
+                    self.showText(out, self.ast.str(vd.name))
+                    if vd.fields.count > 0 {
+                        self.showText(out, "(")
+                        for i in 0..vd.fields.count {
+                            let fd = vd.fields.start + i
+                            if i > 0 { self.showText(out, ", ") }
+                            let name = self.ast.str(self.ast.fieldDecls.at(fd as usize).name)
+                            if name.len() > 0 && (name.bytes()[0] < '0' as u8 || name.bytes()[0] > '9' as u8) {
+                                var label = string.from(name)
+                                label.push(": ")
+                                self.showText(out, label.text())
+                            }
+                            self.showPart(self.project(p, Proj.VariantField(v, i)), self.ck.fieldTypeIn(t, fd), out, false)
+                        }
+                        self.showText(out, ")")
+                    }
+                    self.goto(end)
+                    self.block = no
+                }
+                self.goto(end)
+                self.block = end
+            }
+            .Array | .Slice => {
+                let elem = self.ck.resolve(self.pointee(t))
+                let len = self.toLocal(self.value(USIZE, Rvalue.Len(p)), USIZE)
+                let pos = self.temp(USIZE)
+                self.assign(self.place(pos), Rvalue.Use(self.constInt(USIZE, 0)))
+                self.showText(out, "[")
+                let test = self.body.addBlock()
+                let item = self.body.addBlock()
+                let comma = self.body.addBlock()
+                let show = self.body.addBlock()
+                let end = self.body.addBlock()
+                self.goto(test)
+                self.block = test
+                let more = self.value(BOOL, Rvalue.Binary(BinaryOp.Lt, self.copy(self.place(pos)), self.copy(self.place(len))))
+                self.terminate(Terminator.Branch(more, item, end))
+                self.block = item
+                let later = self.value(BOOL, Rvalue.Binary(BinaryOp.Ne, self.copy(self.place(pos)), self.constInt(USIZE, 0)))
+                self.terminate(Terminator.Branch(later, comma, show))
+                self.block = comma
+                self.showText(out, ", ")
+                self.goto(show)
+                self.block = show
+                self.showPart(self.project(p, Proj.Index(pos)), elem, out, false)
+                self.assign(self.place(pos), Rvalue.Wrapping(BinaryOp.Add, self.copy(self.place(pos)), self.constInt(USIZE, 1)))
+                self.goto(test)
+                self.block = end
+                self.showText(out, "]")
+            }
+            .Optional | .Result => {
+                let isOpt = k == Kind.Optional
+                let tag = self.value(U32, Rvalue.Tag(p))
+                let some = self.value(BOOL, Rvalue.Binary(if isOpt { BinaryOp.Ne } else { BinaryOp.Eq }, tag, self.constInt(U32, 0)))
+                let yes = self.body.addBlock()
+                let no = self.body.addBlock()
+                let end = self.body.addBlock()
+                self.terminate(Terminator.Branch(some, yes, no))
+                self.block = yes
+                let inner = self.ck.resolve(self.pointee(t))
+                if self.hasValue(inner) { self.showPart(self.project(p, Proj.Value), inner, out, false) } else { self.showText(out, "()") }
+                self.goto(end)
+                self.block = no
+                if isOpt {
+                    self.showText(out, "null")
+                } else {
+                    self.showText(out, "error: ")
+                    self.showPart(self.project(p, Proj.Error), self.ck.types.get(t).errorType, out, false)
+                }
+                self.goto(end)
+                self.block = end
+            }
+            .Ptr => {
+                let address = self.value(USIZE, Rvalue.Cast(self.copy(p), USIZE))
+                let f = self.preludeFunction("preludeShowAddress")
+                if f != NONE { self.call(f, &[], false, NONE, &[self.copy(self.place(out)), address], NONE, UNIT) }
+            }
+            .Int => { // i128 / u128: shown through 64 bits
+                let to = if t == I128 { I64 } else { U64 }
+                let n = self.toLocal(self.value(to, Rvalue.Cast(self.copy(p), to)), to)
+                self.showPart(self.place(n), to, out, false)
+            }
+            .Unit => self.showText(out, "()"),
+            .Fn | .CFn => self.showText(out, "function"),
+            _ => {}
+        }
+    }
+
+    function terminate(mut self, term: Terminator) {
+        if self.open() {
+            let blk = &mut self.body.blocks.itemsMut()[self.block as usize]
+            blk.term = term
+            blk.termSpan = self.body.at
+        }
+    }
+
+    function goto(mut self, b: u32) { self.terminate(Terminator.Goto(b)) }
+
+    // After return / break / ...: what follows is not reached; it goes into a new block.
+    function dead(mut self) { self.block = self.body.addBlock() }
+
+    function assign(mut self, p: u32, rv: Rvalue) {
+        let r = self.body.addRvalue(rv)
+        self.body.push(self.block, StatementKind.Assign(p, r))
+    }
+
+    // A new temporary holding `rv`; its value as an operand.
+    function value(mut self, t: u32, rv: Rvalue): u32 {
+        let l = self.temp(t)
+        let p = self.place(l)
+        self.assign(p, rv)
+        return self.copy(self.place(l))
+    }
+
+    // An operand as a local (a temporary unless it already is a local's value).
+    function toLocal(mut self, op: u32, t: u32): u32 {
+        match self.body.operands.at(op as usize) {
+            .Copy(p) => {
+                let pl = self.body.places.at(p as usize)
+                if pl.proj.count == 0 && pl.local != NONE { return pl.local }
+            }
+            _ => {}
+        }
+        let l = self.temp(t)
+        self.assign(self.place(l), Rvalue.Use(op))
+        return l
+    }
+
+    // Leaves the function with value `op`; the open blocks' locals are cleaned up first.
+    function returnValue(mut self, op: u32) {
+        if self.open() && self.anyCleanup() {
+            let l = self.body.addLocal(self.body.retType, NONE) // not scoped: it is returned
+            self.assign(self.place(l), Rvalue.Use(op))
+            self.dropDownTo(0)
+            self.terminate(Terminator.Return(self.copy(self.place(l))))
+        } else {
+            if self.open() { self.dropDownTo(0) }
+            self.terminate(Terminator.Return(op))
+        }
+        self.dead()
+    }
+
+    function tagged(mut self, t: u32, tag: u32, data: u32): u32 { return self.value(t, Rvalue.Tagged(t, tag, data)) }
+}

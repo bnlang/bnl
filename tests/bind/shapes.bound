@@ -1,0 +1,108 @@
+// Made by `bnl bind shapes.h` for x86_64-linux: the C declarations of the header
+// as Bnlang. C's `long` is 64 bits there; calling C is `unsafe`.
+
+// #define
+public const SHAPES_VERSION_MAJOR: i32 = 2
+public const SHAPES_VERSION: i32 = 131077
+public const SHAPES_NAME: &str = "shapes {{lib}}\n"
+public const SHAPES_PI: f64 = 3.14159
+public const SHAPES_SCALE: f32 = 0.5
+public const SHAPES_MASK: u32 = 4294967295
+public const SHAPES_NEG: i32 = -12
+public const SHAPES_BIG: i64 = 4294967296
+public const SHAPES_CAST: u32 = 44
+public const SHAPES_FLAGS: i32 = 3
+
+// enum shape_kind
+public const SHAPE_CIRCLE: i32 = 0
+public const SHAPE_RECT: i32 = 5
+public const SHAPE_POLY: i32 = 6
+public const SHAPE_LAST: i32 = 16
+
+// enum (no name)
+public const SHAPE_FILLED: i32 = 1
+public const SHAPE_HIDDEN: i32 = 2
+
+@repr("C")
+public struct shape_point {
+    public x: f64
+    public y: f64
+}
+
+@repr("C")
+public struct shape_rect {
+    public min: shape_point
+    public max: shape_point
+}
+
+// Only used through pointers: C does not show what is inside.
+public struct shape_poly {}
+
+// union shape_value: one of i, l, bytes (Bnlang has no unions: its bytes)
+@repr("C")
+public struct shape_value {
+    public bytes: [2]u64
+}
+
+// union shape_real: one of f, d (Bnlang has no unions: its bytes)
+@repr("C")
+public struct shape_real {
+    public bytes: [1]u64
+}
+
+@repr("C")
+public struct shape_info {
+    public kind: i32
+    public flags: u32
+    public name: [16]i8
+    public label: *const u8
+    public count: usize
+    public tag: i64
+    public value: shape_value
+    public pair: shape_info_pair
+    public visit: extern "C" function(*const shape_point, *mut u8): i32
+    public on_free: extern "C" function(*mut u8)
+    public next: *mut shape_info
+}
+implement Copy for shape_info {}
+
+@repr("C")
+public struct shape_info_pair {
+    public a: i32
+    public b: i32
+}
+
+// Only through pointers (bit fields).
+public struct shape_bits {}
+
+// Only through pointers (packed with #pragma pack).
+public struct shape_packed {}
+
+@link("shapes")
+public extern "C" function shape_version(): i32
+@link("shapes")
+public extern "C" function shape_name(kind: i32): *const u8
+@link("shapes")
+public extern "C" function shape_poly_new(capacity: usize): *mut shape_poly
+@link("shapes")
+public extern "C" function shape_poly_free(poly: *mut shape_poly)
+@link("shapes")
+public extern "C" function shape_poly_add(poly: *mut shape_poly, p: shape_point): i32
+@link("shapes")
+public extern "C" function shape_poly_bounds(poly: *mut shape_poly): shape_rect
+@link("shapes")
+public extern "C" function shape_poly_visit(poly: *mut shape_poly, visit: extern "C" function(*const shape_point, *mut u8): i32, user: *mut u8): i32
+@link("shapes")
+public extern "C" function shape_area(info: *const shape_info, cmp: extern "C" function(*const u8, *const u8): i32): f64
+@link("shapes")
+public extern "C" function shape_value_of(l: i64): shape_value
+@link("shapes")
+public extern "C" function shape_matrix(m: *mut [4]f64, flags: u8)
+@link("shapes")
+public extern "C" function shape_count(): i32
+
+// not bound: shape_real_of (a union of floating-point numbers, by value)
+// not bound: shape_printf (variadic: Bnlang cannot pass a varying number of arguments)
+// not bound: shape_bits_set (struct shape_bits cannot be a Bnlang struct)
+// not bound: shape_precise (long double)
+// not bound: match (`match` is a Bnlang keyword)

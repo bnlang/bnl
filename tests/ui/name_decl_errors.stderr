@@ -1,0 +1,209 @@
+error: module `shapes` has no `Missing`
+ --> tests/ui/name_decl_errors.bnl:4:37
+  |
+4 | import app.modules.shapes { Square, Missing, helper, LIMIT }
+  |                                     ^^^^^^^
+
+error: `helper` is private to module `shapes`
+ --> tests/ui/name_decl_errors.bnl:4:46
+  |
+4 | import app.modules.shapes { Square, Missing, helper, LIMIT }
+  |                                              ^^^^^^
+  = note: only `public` items can be used from other files
+  = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: `LIMIT` is private to module `shapes`
+ --> tests/ui/name_decl_errors.bnl:4:54
+  |
+4 | import app.modules.shapes { Square, Missing, helper, LIMIT }
+  |                                                      ^^^^^
+  = note: only `public` items can be used from other files
+  = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: `as` names the module, but `{ ... }` imports only some of its names
+ --> tests/ui/name_decl_errors.bnl:5:8
+  |
+5 | import app.modules.shapes as s { twice }
+  |        ^^^^^^^^^^^^^^^^^^
+  = help: rename the names instead: `{ name as other }`
+
+error: `twice` is imported more than once
+ --> tests/ui/name_decl_errors.bnl:6:28
+  |
+6 | import app.modules.names { twice }
+  |                            ^^^^^
+  = help: import one of them with another name: `as other`
+
+error: `Square` is imported more than once
+ --> tests/ui/name_decl_errors.bnl:7:28
+  |
+7 | import app.modules.names { Square }
+  |                            ^^^^^^
+  = help: import one of them with another name: `as other`
+
+error: `PI` is imported, but this file also defines `PI`
+ --> tests/ui/name_decl_errors.bnl:8:28
+  |
+8 | import app.modules.names { PI }
+  |                            ^^
+  = help: rename one of them, or import it with another name: `PI as other`
+
+error: `i32` is a built-in type name
+  --> tests/ui/name_decl_errors.bnl:11:8
+   |
+11 | struct i32 { v: u8 }
+   |        ^^^
+   = help: choose another name for the struct
+
+error: field `a` is defined more than once
+  --> tests/ui/name_decl_errors.bnl:13:23
+   |
+13 | struct Twice { a: u8, a: u8, swap: u8
+   |                       ^
+
+error: `swap` is both a field and a function of `Twice`
+  --> tests/ui/name_decl_errors.bnl:13:30
+   |
+13 | struct Twice { a: u8, a: u8, swap: u8
+   |                              ^^^^
+
+error: `Twice` already has a function `swap`
+  --> tests/ui/name_decl_errors.bnl:16:14
+   |
+16 |     function swap(self) { }
+   |              ^^^^
+
+error: variant `One` is defined more than once
+  --> tests/ui/name_decl_errors.bnl:19:17
+   |
+19 | enum Tag { One, One, Two }
+   |                 ^^^
+
+error: `ping` is defined more than once
+  --> tests/ui/name_decl_errors.bnl:22:10
+   |
+22 | function ping() { }
+   |          ^^^^
+   = help: give each function, type, interface and constant of a file a different name
+
+error: `name` is defined more than once here
+  --> tests/ui/name_decl_errors.bnl:28:14
+   |
+28 |     function name(self)
+   |              ^^^^
+
+error: functions in an interface must take `self` (for now)
+  --> tests/ui/name_decl_errors.bnl:31:27
+   |
+31 | interface Bare { function bare() }
+   |                           ^^^^
+   = help: write `function bare(self, ...)`
+
+error: `other` is not a function of interface `Named`
+  --> tests/ui/name_decl_errors.bnl:35:14
+   |
+35 |     function other(self) { }
+   |              ^^^^^
+   = help: its functions are: `name`, `name`
+
+error: `Eq` is built in: numbers and `char` have it
+  --> tests/ui/name_decl_errors.bnl:38:11
+   |
+38 | implement Eq for Twice { }
+   |           ^^
+   = note: other types cannot implement it yet (operator overloading comes later)
+
+error: an interface can only be implemented for a named type, like a struct, an enum or `i32`
+  --> tests/ui/name_decl_errors.bnl:40:21
+   |
+40 | implement Named for &Twice { }
+   |                     ^^^^^^
+
+error: an `extern` function cannot have type parameters
+  --> tests/ui/name_decl_errors.bnl:42:21
+   |
+42 | extern "C" function puts[T](text: *const u8): i32
+   |                     ^^^^
+
+error: `shapes` is a module, not a value
+  --> tests/ui/name_decl_errors.bnl:45:13
+   |
+45 |     let a = shapes
+   |             ^^^^^^
+   = help: use one of its items: `shapes.name`
+
+error: `shapes` is a module, not a function
+  --> tests/ui/name_decl_errors.bnl:46:5
+   |
+46 |     shapes()
+   |     ^^^^^^
+   = help: call one of its functions: `shapes.name(...)`
+
+error: function `shapes.twice` must be called: `shapes.twice(...)`
+  --> tests/ui/name_decl_errors.bnl:47:13
+   |
+47 |     let b = shapes.twice
+   |             ^^^^^^^^^^^^
+
+error: `shapes.Square` is a type, not a value
+  --> tests/ui/name_decl_errors.bnl:48:13
+   |
+48 |     let c = shapes.Square
+   |             ^^^^^^^^^^^^^
+   = help: create a value with `shapes.Square { ... }` or call one of its functions, e.g. `shapes.Square.new(...)`
+
+error: `shapes.Square` is a struct, not a function
+  --> tests/ui/name_decl_errors.bnl:49:5
+   |
+49 |     shapes.Square(1)
+   |     ^^^^^^^^^^^^^
+   = help: create a value with `shapes.Square { ... }`
+
+error: `shapes.Area` is a interface, not a function
+  --> tests/ui/name_decl_errors.bnl:50:5
+   |
+50 |     shapes.Area()
+   |     ^^^^^^^^^^^
+
+error: `Area` is an interface, not a type
+  --> tests/ui/name_decl_errors.bnl:51:12
+   |
+51 |     let d: shapes.Area = 1
+   |            ^^^^^^^^^^^
+   = help: use a type parameter with it as a bound: `function f[T: shapes.Area](x: T)`
+
+error: `shapes.twice` is a function, not a type
+  --> tests/ui/name_decl_errors.bnl:52:12
+   |
+52 |     let e: shapes.twice = 1
+   |            ^^^^^^^^^^^^
+
+error: `nothere` is not a module
+  --> tests/ui/name_decl_errors.bnl:53:12
+   |
+53 |     let f: nothere.Thing = 1
+   |            ^^^^^^^
+   = help: import it first: `import app.nothere`
+
+error: `Internal` is private to module `shapes`
+  --> tests/ui/name_decl_errors.bnl:54:20
+   |
+54 |     let g = shapes.Internal.v
+   |                    ^^^^^^^^
+   = note: only `public` items can be used from other files
+   = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: function `hidden` of `Square` is private to module `shapes`
+  --> tests/ui/name_decl_errors.bnl:56:19
+   |
+56 |     shapes.Square.hidden(&sq)
+   |                   ^^^^^^
+   = help: mark it `public` to use it from other files
+
+error: a file cannot import itself
+ --> tests/ui/modules/selfish.bnl:3:8
+  |
+3 | import "./selfish.bnl"
+  |        ^^^^^^^^^^^^^^^
+
+bnl0: 31 errors

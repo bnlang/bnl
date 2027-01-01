@@ -1,0 +1,46 @@
+error: cannot borrow `t` as mutable, because it is already borrowed
+  --> tests/ui/borrows_through_refs.bnl:16:5
+   |
+15 |     let r = t.get(0)
+   |             - `t` is borrowed here
+16 |     t.grow()
+   |     ^ borrowed as mutable here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot borrow `t` as mutable, because it is already borrowed
+  --> tests/ui/borrows_through_refs.bnl:22:10
+   |
+21 |     let r = t.get(0)
+   |             - `t` is borrowed here
+22 |     grow(t)
+   |          ^ borrowed as mutable here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot borrow `t` as mutable, because it is already borrowed
+  --> tests/ui/borrows_through_refs.bnl:28:5
+   |
+27 |     let r = &t.list
+   |              ------ `t.list` is borrowed here
+28 |     t.grow()
+   |     ^ borrowed as mutable here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot use `t`, because it is borrowed as mutable
+  --> tests/ui/borrows_through_refs.bnl:34:13
+   |
+33 |     let m = t.getMut(0)
+   |             - `t` is borrowed as mutable here
+34 |     println(t.size())
+   |             ^ used here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot borrow `self` as mutable, because it is already borrowed
+  --> tests/ui/borrows_through_refs.bnl:42:9
+   |
+41 |         let r = self.t.get(0)
+   |                 ------ `self.t` is borrowed here
+42 |         self.again()
+   |         ^^^^ borrowed as mutable here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+bnl0: 5 errors

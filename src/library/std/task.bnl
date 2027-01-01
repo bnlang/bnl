@@ -1,0 +1,718 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Running async functions: a runtime with tasks and timers, on the current thread.
+//
+//     import std.task
+//     import std.time { Duration }
+//
+//     async function fetchBoth(): u32 {
+//         let a = task.spawn(worker("a"))        // runs alongside, from now on
+//         await task.sleep(Duration.millis(50))
+//         await a.wait()
+//         let rs = await task.all(jobs)           // several futures at once: their results
+//         if let r = await task.timeout(Duration.seconds(2), slowJob()) { ... } // null: too slow
+//         return 1
+//     }
+//
+//     function main() {
+//         let n = task.block(fetchBoth())          // runs until fetchBoth ends
+//     }
+//
+// Tasks take turns: one runs until it waits (`await` of something not ready), then the
+// next. Nothing runs in parallel (for that, std.thread), so tasks need no locks; a task
+// that computes for long without waiting holds up the others (`await task.yieldNow()`).
+//
+// For futures that wait on something new (std.net's async parts): `wakeAt(instant)` or
+// `wake(task)` arranges to be polled again, then `suspendNow()` (core.future) waits.
+
+import alloc.heap
+import alloc.list { List }
+import alloc.map { Map }
+import core.future { Future, suspendNow }
+import core.mem { sizeOf, replace }
+import std.libc
+import std.linux
+import std.time
+import std.thread
+import std.time { Duration, Instant }
+
+// The runtime `block` runs (its address), or 0.
+static RUNTIME: usize = 0
+
+struct Timer {
+    at: Instant
+    task: usize
+}
+
+// A socket tasks wait on: the system tells when it is ready (epoll on Linux, kqueue on
+// macOS, an I/O completion port on Windows), each time it is asked, for that socket only:
+// a wait costs the same with 10 sockets as with 10000.
+struct Waiting {
+    handle: isize           // -1: the place is free
+    readers: List[usize]    // tasks waiting to read (or accept)
+    writers: List[usize]    // tasks waiting to write (or connect)
+    readOp: usize           // Windows: the poll request out for each side (its memory), or 0
+    writeOp: usize
+}
+
+struct Slot {
+    future: Future[()]?     // null once it has ended
+    waiters: List[usize]    // tasks waiting for it to end
+}
+
+struct Runtime {
+    slots: List[Slot]       // the spawned tasks (task k is slots[k - 1]; task 0 is block's future)
+    ready: List[usize]      // tasks to poll
+    timers: List[Timer]
+    waits: List[Waiting]    // the sockets tasks wait on (free places: `free`)
+    sockets: Map[isize, usize] // socket -> its place in waits
+    free: List[usize]
+    poller: isize           // the epoll or kqueue, or the completion port; -1: none yet
+    device: isize           // Windows: the socket driver, through which the port is told
+    changes: List[u8]       // macOS: what kevent is told with the next wait
+    current: usize          // the task being polled
+    rootWaiters: List[usize]
+}
+
+function runtime(): *mut Runtime {
+    unsafe {
+        let r = RUNTIME
+        if r == 0 { panic("std.task: this needs the runtime: run the async function with `task.block(...)`") }
+        return r as *mut Runtime
+    }
+}
+
+// A spawned task.
+public struct Task {
+    id: usize
+
+    // Waits until the task has ended.
+    public async function wait(self) {
+        let id = self.id
+        for {
+            let rt = runtime()
+            unsafe {
+                let s = &mut (*rt).slots.itemsMut()[id - 1]
+                if s.future == null { return }
+                s.waiters.push((*rt).current)
+            }
+            suspendNow()
+        }
+    }
+
+    // Whether the task has ended.
+    public function isDone(self): bool {
+        unsafe { return (*runtime()).slots.items()[self.id - 1].future == null }
+    }
+}
+
+// Runs `future` (and the tasks it spawns) until it ends; its result. Tasks still running
+// then are cancelled.
+public function block[T](future: Future[T]): T {
+    var rt = Runtime { slots: List.new(), ready: List.new(), timers: List.new(), waits: List.new(), sockets: Map.new(),
+                       free: List.new(), poller: -1, device: -1, changes: List.new(), current: 0, rootWaiters: List.new() }
+    var root = future
+    var saved: usize = 0
+    unsafe {
+        saved = RUNTIME
+        RUNTIME = &mut rt as *mut Runtime as usize
+    }
+    rt.ready.push(0)
+    var done = false
+    while !done {
+        while rt.ready.len() > 0 && !done {
+            // the tasks ready now, in order (those they wake run in the next round); a task
+            // woken by something it no longer waits on looks, and waits again
+            var batch = replace(&mut rt.ready, List.new())
+            for id in batch.items() {
+                if done { break }
+                rt.current = id
+                if id == 0 {
+                    if root.poll() { done = true }
+                    continue
+                }
+                // taken out while it runs: what it spawns may move the list
+                let rp = &mut rt as *mut Runtime
+                var taken: Future[()]? = null
+                unsafe { taken = replace(&mut (*rp).slots.itemsMut()[id - 1].future, null) }
+                if let f0 = taken {
+                    var f = f0
+                    if f.poll() {
+                        var ws = &mut rt.slots.itemsMut()[id - 1].waiters
+                        while let w = ws.pop() { rt.ready.push(w) }
+                    } else {
+                        rt.slots.itemsMut()[id - 1].future = f
+                    }
+                }
+            }
+        }
+        if done { break }
+        // nothing is ready: wait for a socket or the first timer
+        if rt.timers.len() == 0 && rt.sockets.len() == 0 {
+            panic("task.block: every task waits, and nothing will wake them (no timer, no I/O)")
+        }
+        var millis: i64 = -1
+        if rt.timers.len() > 0 {
+            var first = rt.timers.at(0).at
+            for t in rt.timers {
+                if t.at.nanosSince(first) < 0 { first = t.at }
+            }
+            let wait = first.nanosSince(time.now())
+            millis = if wait <= 0 { 0 } else { (wait + 999999) / 1000000 }
+        }
+        if rt.sockets.len() > 0 {
+            let ms: i32 = if millis > 2147483647 { 2147483647 } else { millis as i32 }
+            pollerWait(&mut rt, ms)
+        } else if millis > 0 {
+            time.sleepFor(Duration.millis(millis))
+        }
+        var i: usize = 0
+        while i < rt.timers.len() {
+            if rt.timers.at(i).at.hasPassed() {
+                let t = rt.timers.remove(i)
+                rt.ready.push(t.task)
+            } else {
+                i += 1
+            }
+        }
+    }
+    unsafe { RUNTIME = saved }
+    rt.slots.clear() // cancels the tasks still running
+    if rt.poller != -1 { pollerClose(&mut rt) }
+    return root.take()
+}
+
+// Starts `future` as a task of its own: it runs alongside, from the next turn on. What it
+// was given must be its own (not borrowed): it may run after this function has returned.
+@ownsArguments
+public function spawn(future: Future[()]): Task {
+    let rt = runtime()
+    unsafe {
+        (*rt).slots.push(Slot { future: future, waiters: List.new() })
+        let id = (*rt).slots.len()
+        (*rt).ready.push(id)
+        return Task { id }
+    }
+}
+
+// The task being polled (to `wake` it later).
+public function current(): usize {
+    unsafe { return (*runtime()).current }
+}
+
+// Polls `task` again soon.
+public function wake(task: usize) {
+    unsafe { (*runtime()).ready.push(task) }
+}
+
+// Polls the current task again at `at` (or soon after).
+public function wakeAt(at: Instant) {
+    let rt = runtime()
+    unsafe { (*rt).timers.push(Timer { at, task: (*rt).current }) }
+}
+
+// Polls the current task again when the socket `handle` can be read (or written to).
+public function wakeOn(handle: isize, forWrite: bool) {
+    let rt = runtime()
+    unsafe {
+        let task = (*rt).current
+        var slot: usize = 0
+        if let k = (*rt).sockets.get(handle) {
+            slot = k
+        } else {
+            let w = Waiting { handle, readers: List.new(), writers: List.new(), readOp: 0, writeOp: 0 }
+            if let k = (*rt).free.pop() {
+                slot = k
+                (*rt).waits.itemsMut()[k] = w
+            } else {
+                slot = (*rt).waits.len()
+                (*rt).waits.push(w)
+            }
+            (*rt).sockets.set(handle, slot)
+        }
+        let w = &mut (*rt).waits.itemsMut()[slot]
+        if forWrite {
+            if !w.writers.contains(&task) { w.writers.push(task) }
+        } else {
+            if !w.readers.contains(&task) { w.readers.push(task) }
+        }
+        // it cannot be watched (closed meanwhile, no system to ask): its tasks look again
+        let watched = ((*rt).poller != -1 || pollerOpen(&mut *rt)) && pollerArm(&mut *rt, slot, forWrite)
+        if !watched { ready(&mut *rt, slot, true, true) }
+    }
+}
+
+// The socket in `slot` can be read (or written to, or both): its tasks run again. The
+// place is given up when no task waits on it any more (and, on Windows, nothing is asked).
+function ready(rt: &mut Runtime, slot: usize, read: bool, write: bool) {
+    let w = &mut rt.waits.itemsMut()[slot]
+    if read { while let t = w.readers.pop() { rt.ready.push(t) } }
+    if write { while let t = w.writers.pop() { rt.ready.push(t) } }
+    if w.readers.len() == 0 && w.writers.len() == 0 && w.readOp == 0 && w.writeOp == 0 && w.handle != -1 {
+        let handle = w.handle
+        w.handle = -1
+        rt.sockets.remove(handle)
+        rt.free.push(slot)
+    }
+}
+
+// Waits for `d`; other tasks run meanwhile.
+public async function sleep(d: Duration) {
+    let until = time.now().plus(d)
+    while !until.hasPassed() {
+        wakeAt(until)
+        suspendNow()
+    }
+}
+
+// Runs `work` (something that holds up its thread: a long computation, a blocking call) on
+// a thread of its own, and waits for its result; other tasks run meanwhile.
+//
+//     let sum = await task.blocking(() => slowSum(data))   // data moved in (`move`)
+public async function blocking[R: Send](work: function(): R + Send): R {
+    let t = thread.spawn(work)
+    while !t.isFinished() {
+        wakeAt(time.now().plus(Duration.millis(1)))
+        suspendNow()
+    }
+    return t.join()
+}
+
+// Lets the other tasks that are ready run first.
+public async function yieldNow() {
+    wake(current())
+    suspendNow()
+}
+
+// Runs all the futures at once (taking turns); their results, in the same order.
+public async function all[T](futures: List[Future[T]]): List[T] {
+    var fs = futures
+    var done: List[bool] = List.new()
+    for k in 0..fs.len() { done.push(false) }
+    var left = fs.len()
+    for {
+        for i in 0..fs.len() {
+            if !done.at(i) && fs.itemsMut()[i].poll() {
+                done.set(i, true)
+                left -= 1
+            }
+        }
+        if left == 0 { break }
+        suspendNow()
+    }
+    var out: List[T] = List.new()
+    while fs.len() > 0 { out.push(fs.remove(0).take()) }
+    return out
+}
+
+// The future's result, or null if it takes longer than `limit` (it is cancelled then).
+public async function timeout[T](limit: Duration, future: Future[T]): T? {
+    let until = time.now().plus(limit)
+    var f = future
+    for {
+        if f.poll() { return f.take() }
+        if until.hasPassed() { return null }
+        wakeAt(until)
+        suspendNow()
+    }
+}
+
+// ---- Waiting on sockets, on each system -------------------------------------------------
+// pollerArm asks the system to tell once when the socket in `slot` can be read (or written
+// to); pollerWait waits (at most `millis`, -1: no limit) and wakes the tasks of each socket
+// it tells of. False from pollerArm: the socket cannot be watched.
+
+// Linux: epoll. One registration per socket for both sides, told once (EPOLLONESHOT), then
+// asked again for the side still waited on.
+@os("linux")
+const EPOLLIN: u32 = 0x1
+@os("linux")
+const EPOLLOUT: u32 = 0x4
+@os("linux")
+const EPOLLERR: u32 = 0x8
+@os("linux")
+const EPOLLHUP: u32 = 0x10
+@os("linux")
+const EPOLLRDHUP: u32 = 0x2000
+@os("linux")
+const EPOLLONESHOT: u32 = 0x40000000
+
+@os("linux")
+@arch("x86_64")
+const EPOLL_CREATE1: isize = 291
+@os("linux")
+@arch("x86_64")
+const EPOLL_CTL: isize = 233
+@os("linux")
+@arch("x86_64")
+const EPOLL_PWAIT: isize = 281
+@os("linux")
+@arch("x86")
+const EPOLL_CREATE1: isize = 329
+@os("linux")
+@arch("x86")
+const EPOLL_CTL: isize = 255
+@os("linux")
+@arch("x86")
+const EPOLL_PWAIT: isize = 319
+@os("linux")
+@arch("arm64")
+const EPOLL_CREATE1: isize = 20
+@os("linux")
+@arch("arm64")
+const EPOLL_CTL: isize = 21
+@os("linux")
+@arch("arm64")
+const EPOLL_PWAIT: isize = 22
+
+// struct epoll_event: the events (u32), then 8 bytes of ours: packed on x86 (12 bytes),
+// aligned on arm64 (16).
+@os("linux")
+@arch("arm64")
+const EVENT_SIZE: usize = 16
+@os("linux")
+@arch("arm64")
+const EVENT_DATA: usize = 8
+@os("linux")
+@arch("!arm64")
+const EVENT_SIZE: usize = 12
+@os("linux")
+@arch("!arm64")
+const EVENT_DATA: usize = 4
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize, e: isize, f: isize): isize
+
+@os("linux")
+function pollerOpen(rt: &mut Runtime): bool {
+    unsafe { rt.poller = bnl_syscall6(EPOLL_CREATE1, 0x80000, 0, 0, 0, 0, 0) } // EPOLL_CLOEXEC
+    return rt.poller >= 0
+}
+
+@os("linux")
+function pollerClose(rt: &mut Runtime) {
+    unsafe { bnl_syscall6(linux.CLOSE, rt.poller, 0, 0, 0, 0, 0) }
+    rt.poller = -1
+}
+
+@os("linux")
+function pollerArm(rt: &mut Runtime, slot: usize, forWrite: bool): bool {
+    let handle = rt.waits.items()[slot].handle
+    var events: u32 = EPOLLONESHOT
+    if rt.waits.items()[slot].readers.len() > 0 { events |= EPOLLIN | EPOLLRDHUP }
+    if rt.waits.items()[slot].writers.len() > 0 { events |= EPOLLOUT }
+    var e: [2]u64 = [0; 2]
+    unsafe {
+        *(e.ptr() as *mut u32) = events
+        *((e.ptr() as usize + EVENT_DATA) as *mut u64) = slot as u64
+        let at = e.ptr() as isize
+        var r = bnl_syscall6(EPOLL_CTL, rt.poller, 3, handle, at, 0, 0)       // MOD
+        if r == -2 { r = bnl_syscall6(EPOLL_CTL, rt.poller, 1, handle, at, 0, 0) } // ENOENT: ADD
+        if r == -17 { r = bnl_syscall6(EPOLL_CTL, rt.poller, 3, handle, at, 0, 0) } // EEXIST
+        return r >= 0
+    }
+}
+
+@os("linux")
+function pollerWait(rt: &mut Runtime, millis: i32) {
+    var events: [128]u64 = [0; 128] // 64 events (aligned, as the system wants)
+    var n: isize = 0
+    unsafe { n = bnl_syscall6(EPOLL_PWAIT, rt.poller, events.ptr() as usize as isize, (1024 / EVENT_SIZE) as isize, millis as isize, 0, 8) }
+    if n <= 0 { return } // nothing (or EINTR: the round comes again)
+    for k in 0..n as usize {
+        var got: u32 = 0
+        var slot: usize = 0
+        unsafe {
+            let e = events.ptr() as usize + k * EVENT_SIZE
+            got = *(e as *const u32)
+            slot = *((e + EVENT_DATA) as *const u64) as usize
+        }
+        if slot >= rt.waits.len() { continue }
+        let handle = rt.waits.items()[slot].handle
+        if handle == -1 { continue }
+        let gone = got & (EPOLLERR | EPOLLHUP) != 0
+        ready(rt, slot, gone || got & (EPOLLIN | EPOLLRDHUP) != 0, gone || got & EPOLLOUT != 0)
+        // told once: asked again for the side still waited on
+        let again = rt.waits.items()[slot].handle == handle &&
+                    (rt.waits.items()[slot].readers.len() > 0 || rt.waits.items()[slot].writers.len() > 0)
+        if again && !pollerArm(rt, slot, false) { ready(rt, slot, true, true) }
+    }
+}
+
+// macOS: kqueue. A filter for each side (EVFILT_READ -1, EVFILT_WRITE -2), told once
+// (EV_ONESHOT); the requests go with the next wait.
+@os("macos")
+extern "C" function kqueue(): i32
+@os("macos")
+extern "C" function kevent(kq: i32, changes: *const u8, nchanges: i32, events: *mut u8, nevents: i32, timeout: *const u8): i32
+
+// struct kevent: ident (8), filter (i16), flags (u16), fflags (u32), data (8), udata (8)
+@os("macos")
+const KEVENT_SIZE: usize = 32
+
+@os("macos")
+function pollerOpen(rt: &mut Runtime): bool {
+    unsafe { rt.poller = kqueue() as isize }
+    return rt.poller >= 0
+}
+
+@os("macos")
+function pollerClose(rt: &mut Runtime) {
+    unsafe { libc.close(rt.poller as i32) }
+    rt.poller = -1
+}
+
+@os("macos")
+function pollerArm(rt: &mut Runtime, slot: usize, forWrite: bool): bool {
+    let at = rt.changes.len()
+    for k in 0..KEVENT_SIZE { rt.changes.push(0) }
+    let handle = rt.waits.items()[slot].handle
+    unsafe {
+        let c = rt.changes.itemsMut().ptr() as usize + at
+        *(c as *mut u64) = handle as u64
+        *((c + 8) as *mut i16) = if forWrite { -2 } else { -1 }
+        *((c + 10) as *mut u16) = 0x0011 // EV_ADD | EV_ONESHOT
+        *((c + 24) as *mut u64) = slot as u64
+    }
+    return true
+}
+
+@os("macos")
+function pollerWait(rt: &mut Runtime, millis: i32) {
+    var events: [256]u64 = [0; 256] // 64 events (aligned, as the system wants)
+    var wait: [2]i64 = [millis as i64 / 1000, (millis as i64 % 1000) * 1000000]
+    let timeout = if millis < 0 { 0 as *const u8 } else { wait.ptr() as *const u8 }
+    var changes = replace(&mut rt.changes, List.new())
+    var n: i32 = 0
+    unsafe { n = kevent(rt.poller as i32, changes.items().ptr(), (changes.len() / KEVENT_SIZE) as i32, events.ptr() as *mut u8, 64, timeout) }
+    if n < 0 {
+        // a request failed with no room to say which: every task looks again for itself
+        if changes.len() > 0 { for slot in 0..rt.waits.len() { if rt.waits.items()[slot].handle != -1 { ready(rt, slot, true, true) } } }
+        return
+    }
+    for k in 0..n as usize {
+        var filter: i16 = 0
+        var flags: u16 = 0
+        var slot: usize = 0
+        unsafe {
+            let e = events.ptr() as usize + k * KEVENT_SIZE
+            filter = *((e + 8) as *const i16)
+            flags = *((e + 10) as *const u16)
+            slot = *((e + 24) as *const u64) as usize
+        }
+        if slot >= rt.waits.len() || rt.waits.items()[slot].handle == -1 { continue }
+        let failed = flags & 0x4000 != 0 // EV_ERROR: the socket cannot be watched
+        ready(rt, slot, failed || filter == -1, failed || filter == -2)
+    }
+}
+
+// Windows: an I/O completion port, told through the socket driver (AFD): a poll request
+// for each side of each socket, which completes on the port when that side is ready.
+@os("windows")
+@link("kernel32")
+extern "C" function CreateIoCompletionPort(file: isize, port: isize, key: usize, threads: u32): isize
+@os("windows")
+@link("kernel32")
+extern "C" function GetQueuedCompletionStatusEx(port: isize, entries: *mut u8, count: u32, removed: *mut u32, millis: u32, alertable: i32): i32
+@os("windows")
+@link("kernel32")
+extern "C" function SetFileCompletionNotificationModes(file: isize, flags: u8): i32
+@os("windows")
+@link("kernel32")
+extern "C" function CloseHandle(handle: isize): i32
+@os("windows")
+@link("ntdll")
+extern "C" function NtCreateFile(file: *mut isize, access: u32, attributes: *const u8, status: *mut u8, size: *const i64,
+                                 fileAttributes: u32, share: u32, disposition: u32, options: u32, ea: *const u8, eaSize: u32): i32
+@os("windows")
+@link("ntdll")
+extern "C" function NtDeviceIoControlFile(file: isize, event: isize, apc: usize, context: usize, status: *mut u8, code: u32,
+                                          input: *const u8, inputSize: u32, output: *mut u8, outputSize: u32): i32
+@os("windows")
+@link("ntdll")
+extern "C" function NtCancelIoFileEx(file: isize, request: *mut u8, status: *mut u8): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function WSAIoctl(s: usize, code: u32, input: *const u8, inputSize: u32, output: *mut u8, outputSize: u32,
+                             returned: *mut u32, overlapped: usize, completion: usize): i32
+
+// A poll request's memory: the I/O status (2 words), AFD_POLL_INFO at 16 (Timeout i64,
+// NumberOfHandles u32, Exclusive u32, Handle, Events u32, Status), its place at 48, its side
+// at 56.
+@os("windows")
+const OP_SIZE: usize = 64
+@os("windows")
+const AFD_RECEIVE: u32 = 0x1
+@os("windows")
+const AFD_SEND: u32 = 0x4
+@os("windows")
+const AFD_DISCONNECT: u32 = 0x8
+@os("windows")
+const AFD_ABORT: u32 = 0x10
+@os("windows")
+const AFD_LOCAL_CLOSE: u32 = 0x20
+@os("windows")
+const AFD_ACCEPT: u32 = 0x80
+@os("windows")
+const AFD_CONNECT_FAIL: u32 = 0x100
+
+@os("windows")
+function pollerOpen(rt: &mut Runtime): bool {
+    unsafe {
+        let port = CreateIoCompletionPort(-1, 0, 0, 0)
+        if port == 0 { return false }
+        // \Device\Afd\Bnl, as UTF-16, in a UNICODE_STRING, in OBJECT_ATTRIBUTES
+        var name: [16]u16 = [0; 16]
+        var k: usize = 0
+        for b in "\\Device\\Afd\\Bnl".bytes() {
+            name[k] = b as u16
+            k += 1
+        }
+        let p = sizeOf[usize]()
+        var text: [2]u64 = [0; 2] // Length u16, MaximumLength u16, (pad), Buffer
+        *(text.ptr() as *mut u16) = (k * 2) as u16
+        *((text.ptr() as usize + 2) as *mut u16) = (k * 2) as u16
+        *((text.ptr() as usize + p) as *mut usize) = name.ptr() as usize
+        var attributes: [6]u64 = [0; 6] // Length, RootDirectory, ObjectName, Attributes, ...
+        *(attributes.ptr() as *mut u32) = (if p == 8 { 48 } else { 24 }) as u32
+        *((attributes.ptr() as usize + 2 * p) as *mut usize) = text.ptr() as usize
+        var status: [2]u64 = [0; 2]
+        var device: isize = 0
+        // SYNCHRONIZE, share read + write, FILE_OPEN
+        let r = NtCreateFile(&mut device as *mut isize, 0x100000, attributes.ptr() as *const u8, status.ptr() as *mut u8, 0 as *const i64, 0, 3, 1, 0, 0 as *const u8, 0)
+        if r != 0 {
+            CloseHandle(port)
+            return false
+        }
+        if CreateIoCompletionPort(device, port, 0, 0) == 0 {
+            CloseHandle(device)
+            CloseHandle(port)
+            return false
+        }
+        SetFileCompletionNotificationModes(device, 2) // FILE_SKIP_SET_EVENT_ON_HANDLE
+        rt.poller = port
+        rt.device = device
+    }
+    return true
+}
+
+@os("windows")
+function pollerArm(rt: &mut Runtime, slot: usize, forWrite: bool): bool {
+    let pending = if forWrite { rt.waits.items()[slot].writeOp } else { rt.waits.items()[slot].readOp }
+    if pending != 0 { return true } // asked already
+    let handle = rt.waits.items()[slot].handle
+    let p = sizeOf[usize]()
+    var base: usize = 0
+    var returned: u32 = 0
+    unsafe {
+        // SIO_BASE_HANDLE: the driver's own socket (under any layered provider)
+        if WSAIoctl(handle as usize, 0x48000022, 0 as *const u8, 0, &mut base as *mut usize as *mut u8, p as u32, &mut returned as *mut u32, 0, 0) != 0 {
+            return false
+        }
+        let op = heap.allocate(OP_SIZE, 8)
+        for i in 0..OP_SIZE { *op.add(i) = 0 }
+        let a = op as usize
+        *(a as *mut i32) = 0x103 // STATUS_PENDING
+        *((a + 16) as *mut i64) = 0x7FFFFFFFFFFFFFFF
+        *((a + 24) as *mut u32) = 1
+        *((a + 32) as *mut usize) = base
+        let gone = AFD_ABORT | AFD_LOCAL_CLOSE | AFD_CONNECT_FAIL
+        *((a + 32 + p) as *mut u32) = gone | (if forWrite { AFD_SEND } else { AFD_RECEIVE | AFD_DISCONNECT | AFD_ACCEPT })
+        *((a + 48) as *mut usize) = slot
+        *((a + 56) as *mut u8) = if forWrite { 1 } else { 0 }
+        let info = (a + 16) as *mut u8
+        let size = (if p == 8 { 32 } else { 28 }) as u32
+        let r = NtDeviceIoControlFile(rt.device, 0, 0, a, op, 0x00012024, info as *const u8, size, info, size) // IOCTL_AFD_POLL
+        if r != 0 && r != 0x103 {
+            heap.release(op, OP_SIZE, 8)
+            return false
+        }
+        let wm = &mut rt.waits.itemsMut()[slot]
+        if forWrite { wm.writeOp = a } else { wm.readOp = a }
+    }
+    return true
+}
+
+@os("windows")
+function pollerWait(rt: &mut Runtime, millis: i32) {
+    var entries: [256]u64 = [0; 256] // OVERLAPPED_ENTRY: key, overlapped, internal, bytes
+    let size = 4 * sizeOf[usize]()
+    var removed: u32 = 0
+    var ok: i32 = 0
+    unsafe { ok = GetQueuedCompletionStatusEx(rt.poller, entries.ptr() as *mut u8, (2048 / size) as u32, &mut removed as *mut u32, millis as u32, 0) }
+    if ok == 0 { return } // the time is up
+    for k in 0..removed as usize {
+        var a: usize = 0
+        unsafe { a = *((entries.ptr() as usize + k * size + sizeOf[usize]()) as *const usize) }
+        if a == 0 { continue }
+        var slot: usize = 0
+        var forWrite = false
+        unsafe {
+            slot = *((a + 48) as *const usize)
+            forWrite = *((a + 56) as *const u8) == 1
+            heap.release(a as *mut u8, OP_SIZE, 8)
+        }
+        let w = &mut rt.waits.itemsMut()[slot]
+        if forWrite { w.writeOp = 0 } else { w.readOp = 0 }
+        ready(rt, slot, !forWrite, forWrite)
+    }
+}
+
+// Requests still out are cancelled, and their end waited for (the driver writes into their
+// memory until then).
+@os("windows")
+function pollerClose(rt: &mut Runtime) {
+    var out: usize = 0
+    for w in rt.waits.items() {
+        for a in [w.readOp, w.writeOp] {
+            if a != 0 {
+                var status: [2]u64 = [0; 2]
+                unsafe { NtCancelIoFileEx(rt.device, a as *mut u8, status.ptr() as *mut u8) }
+                out += 1
+            }
+        }
+    }
+    while out > 0 {
+        let before = out
+        var entries: [256]u64 = [0; 256]
+        let size = 4 * sizeOf[usize]()
+        var removed: u32 = 0
+        var ok: i32 = 0
+        unsafe { ok = GetQueuedCompletionStatusEx(rt.poller, entries.ptr() as *mut u8, (2048 / size) as u32, &mut removed as *mut u32, 1000, 0) }
+        if ok == 0 { break } // never: a cancelled request ends at once (if not, its memory is kept)
+        for k in 0..removed as usize {
+            unsafe {
+                let a = *((entries.ptr() as usize + k * size + sizeOf[usize]()) as *const usize)
+                if a != 0 {
+                    heap.release(a as *mut u8, OP_SIZE, 8)
+                    out -= 1
+                }
+            }
+        }
+        if out == before && removed == 0 { break }
+    }
+    unsafe {
+        CloseHandle(rt.device)
+        CloseHandle(rt.poller)
+    }
+    rt.poller = -1
+    rt.device = -1
+}
+
+@os("none")
+function pollerOpen(rt: &mut Runtime): bool { return false }
+@os("wasi")
+function pollerOpen(rt: &mut Runtime): bool { return false }
+@os("none")
+function pollerClose(rt: &mut Runtime) {}
+@os("wasi")
+function pollerClose(rt: &mut Runtime) {}
+@os("none")
+function pollerArm(rt: &mut Runtime, slot: usize, forWrite: bool): bool { return false }
+@os("wasi")
+function pollerArm(rt: &mut Runtime, slot: usize, forWrite: bool): bool { return false }
+@os("none")
+function pollerWait(rt: &mut Runtime, millis: i32) {}
+@os("wasi")
+function pollerWait(rt: &mut Runtime, millis: i32) {}

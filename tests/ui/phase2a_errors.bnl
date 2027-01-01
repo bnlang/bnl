@@ -1,0 +1,20 @@
+const LIMIT = 300
+const LOOP = LOOP + 1
+const BAD = 1 / 0
+const TOO_BIG: u8 = 255 + 1
+const FROM_CALL = main()
+
+function main() {
+    let small: u8 = LIMIT
+    let c = 70 as char
+    let n = 5000 as char
+    let flag = 1 as bool
+    let mix = 1.5 + 2i32
+    for i in 0..10 {
+        i = 3
+    }
+    for x in 0.0..1.0 { }
+    var y = 2
+    const Z = y * 2
+    LIMIT = 1
+}

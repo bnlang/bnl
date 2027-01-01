@@ -1,0 +1,84 @@
+http://example.com -> http |  | example.com | 80 | / |  |  | example.com:80 | / | http://example.com/
+HTTP://Example.COM:8080/a/b?x=1&y=2#top -> http |  | example.com | 8080 | /a/b | x=1&y=2 | top | example.com:8080 | /a/b?x=1&y=2 | http://example.com:8080/a/b?x=1&y=2#top
+https://user:pw@host/p -> https | user:pw | host | 443 | /p |  |  | host:443 | /p | https://user:pw@host/p
+http://[::1]:9000/ -> http |  | ::1 | 9000 | / |  |  | [::1]:9000 | / | http://[::1]:9000/
+http://192.168.1.1/search?q=bnl%20lang -> http |  | 192.168.1.1 | 80 | /search | q=bnl%20lang |  | 192.168.1.1:80 | /search?q=bnl%20lang | http://192.168.1.1/search?q=bnl%20lang
+bad [example.com]: invalid input
+bad [http://]: invalid input
+bad [http:///path]: invalid input
+bad [http://host:99999/]: invalid input
+bad [http://host:8x/]: invalid input
+bad [://x]: invalid input
+bad [http://a b/]: invalid input
+g -> http://a/b/c/g
+./g -> http://a/b/c/g
+g/ -> http://a/b/c/g/
+/g -> http://a/g
+//g -> http://g/
+?y -> http://a/b/c/d;p?y
+g?y -> http://a/b/c/g?y
+#s -> http://a/b/c/d;p?q#s
+g#s -> http://a/b/c/g#s
+.. -> http://a/b/
+../ -> http://a/b/
+../g -> http://a/b/g
+../.. -> http://a/
+../../g -> http://a/g
+../../../g -> http://a/g
+./../g -> http://a/b/g
+g/./h -> http://a/b/c/g/h
+g/../h -> http://a/b/c/h
+https://other.org/x -> https://other.org/x
+a%20b%26c%3Dd%2F%C3%A4 -> a b&c=d/ä
+decode: a % without two hex digits
+[x] = [1]
+[name] = [Mina Khan]
+[empty] = []
+[flag] = []
+[enc] = [ব]
+b = two
+true
+q=bnl%20lang&page=2
+POST /notes?x=1 HTTP/1.1\r
+Host: example.com:8080\r
+User-Agent: bnl-http/1\r
+Content-Type: text/plain; charset=utf-8\r
+X-Test: yes\r
+Content-Length: 5\r
+Connection: close\r
+\r
+hello|
+encode: a line break in header Bad
+200 OK [hello, world] true
+cut: unexpected end
+limit: the body is bigger than the limit
+HEAD: 200 body 0
+200 GET http://a/
+400 GET http://x/
+400 GET http://x/
+505 GET http://x/
+400 GET http://x/
+400 GET http://x/
+400 GET http://x/
+400 POST http://a/
+501 POST http://a/
+413 POST http://a/
+200 GET http://localhost/
+0 GET http://x/
+200 OK true [hello from bnl
+]
+201 [POST posted text]
+200 [hello Mina Khan]
+200 [new page, from old]
+200 true [{"ok": true}]
+200 100000 bytes
+404 false
+302 to true
+served 9
+https to a closed port: connection refused
+ftp: invalid input
+same connection: 200 [hello from bnl
+] then 201 [POST chunked] served true
+bad request: true true
+too big: true
+HTTP/1.0: true true

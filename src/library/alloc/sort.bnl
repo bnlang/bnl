@@ -1,0 +1,56 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Sorting, smallest first: numbers, `char`, text (`&str`, `string`, by code point), or anything
+// with `Ord`; or in any order with `sortBy`. Heapsort: in place, O(n log n) always, no extra
+// memory (not stable).
+//
+//     import alloc.sort { sort, sortBy }
+//     sort(names.itemsMut())
+//     sortBy(people.itemsMut(), (a, b) => a.age < b.age)   // youngest first
+
+public function sort[T: Ord](items: &mut []T) {
+    sortBy(items, (a, b) => *a < *b)
+}
+
+// Sorts so that for each two neighbours `a`, `b`, before(b, a) is false. `before(a, b)`: must
+// `a` come before `b`?
+public function sortBy[T](items: &mut []T, before: function(&T, &T): bool) {
+    let n = items.len()
+    if n < 2 { return }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDown(items, start, n, &before)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        swap(items, 0, end)
+        siftDown(items, 0, end, &before)
+    }
+}
+
+// Exchanges the items at `i` and `j`.
+public function swap[T](items: &mut []T, i: usize, j: usize) {
+    if i == j { return }
+    let a = &mut items[i] as *mut T // checks both positions
+    let b = &mut items[j] as *mut T
+    unsafe { // moved, not copied: nothing is cleaned up
+        let t = *a
+        *a = *b
+        *b = t
+    }
+}
+
+function siftDown[T](items: &mut []T, start: usize, end: usize, before: &function(&T, &T): bool) {
+    var root = start
+    for {
+        var child = root * 2 + 1
+        if child >= end { return }
+        if child + 1 < end && (*before)(&items[child], &items[child + 1]) { child += 1 }
+        if !(*before)(&items[root], &items[child]) { return }
+        swap(items, root, child)
+        root = child
+    }
+}

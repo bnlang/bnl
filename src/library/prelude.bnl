@@ -1,0 +1,1126 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The prelude: functions every Bnlang program can use without importing anything.
+// bnl builds this file into itself and compiles it together with each program.
+// Items marked @os(...) are only compiled for that operating system.
+
+// ---- Writing to the console ------------------------------------------------
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetStdHandle(which: u32): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteFile(file: *mut u8, data: *const u8, length: u32,
+                              written: *mut u32, overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function ExitProcess(code: u32): never
+
+// Writes bytes to the console, as they are (not buffered): stream 1 is standard output, 2 is
+// standard error.
+@os("windows")
+function preludeSystemWrite(stream: u32, bytes: &[]u8) {
+    // STD_OUTPUT_HANDLE is (u32)-11, STD_ERROR_HANDLE is (u32)-12.
+    let which: u32 = if stream == 2 { 4294967284 } else { 4294967285 }
+    var written: u32 = 0
+    unsafe {
+        let handle = GetStdHandle(which)
+        if preludeWriteConsole(handle, bytes) { return }
+        WriteFile(handle, bytes.ptr(), bytes.len() as u32, &mut written as *mut u32, 0 as *mut u8)
+    }
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetConsoleMode(console: *mut u8, mode: *mut u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function MultiByteToWideChar(codePage: u32, flags: u32, text: *const u8, length: i32,
+                                        wide: *mut u16, wideLength: i32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteConsoleW(console: *mut u8, text: *const u16, length: u32,
+                                  written: *mut u32, reserved: *mut u8): i32
+
+// Writes UTF-8 text to a console window as UTF-16: a console would show UTF-8 bytes in its
+// own code page ("রহিম" as "αª░αª╣..."). False if `handle` is not a console (a file, a pipe:
+// those get the bytes as they are).
+@os("windows")
+function preludeWriteConsole(handle: *mut u8, bytes: &[]u8): bool {
+    var mode: u32 = 0
+    unsafe { if GetConsoleMode(handle, &mut mode as *mut u32) == 0 { return false } }
+    var wide: [4096]u16 = [0; 4096]
+    var at: usize = 0
+    while at < bytes.len() {
+        var end = if bytes.len() - at > 4096 { at + 4096 } else { bytes.len() }
+        if end < bytes.len() {
+            while end > at && (bytes[end] & 0xC0) == 0x80 { end -= 1 } // not inside a character
+            if end == at { end = at + 1 }
+        }
+        let part = &bytes[at..end]
+        var written: u32 = 0
+        unsafe {
+            let n = MultiByteToWideChar(65001, 0, part.ptr(), part.len() as i32, wide.ptr() as *mut u16, 4096)
+            if n > 0 { WriteConsoleW(handle, wide.ptr(), n as u32, &mut written as *mut u32, 0 as *mut u8) }
+        }
+        at = end
+    }
+    return true
+}
+
+@os("windows")
+function preludeExit(code: u32): never {
+    unsafe { ExitProcess(code) }
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetUnhandledExceptionFilter(filter: *mut u8): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetThreadStackGuarantee(size: *mut u32): i32
+
+// Run before `main` (the compiler calls it): a crash prints what happened instead of the
+// program ending without a word, and the stack keeps room to print it after an overflow.
+@os("windows")
+function preludeStart() {
+    var reserve: u32 = 65536
+    unsafe {
+        SetThreadStackGuarantee(&mut reserve as *mut u32)
+        SetUnhandledExceptionFilter(mem.functionAddress(preludeCrashed))
+    }
+}
+
+// An exception nothing handled (`info`: the system's EXCEPTION_POINTERS): says which, as a
+// panic does, and exits with code 101.
+@os("windows")
+@system
+function preludeCrashed(info: *mut u8): u32 {
+    var code: u32 = 0
+    unsafe { code = **(info as *const *const u32) }
+    preludeWriteTo(2, "panic: ".bytes())
+    if code == 0xC00000FD {
+        preludeWriteTo(2, "stack overflow (a function calls itself too deeply, or a local variable is too big)".bytes())
+    } else if code == 0xC0000005 {
+        preludeWriteTo(2, "invalid memory access (in unsafe code or a C library)".bytes())
+    } else {
+        var hex: [8]u8 = [0; 8]
+        for i in 0..8 {
+            let d = ((code >> ((7 - i) * 4) as u32) & 15) as u8
+            hex[i] = if d < 10 { '0' as u8 + d } else { 'A' as u8 + d - 10 }
+        }
+        preludeWriteTo(2, "the program crashed (exception 0x".bytes())
+        preludeWriteTo(2, &hex)
+        preludeWriteTo(2, ")".bytes())
+    }
+    preludeWriteTo(2, "\n".bytes())
+    if code != 0xC00000FD { preludeCallStack() }
+    preludeExit(101)
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function SwitchToThread(): i32
+
+// Linux: as on Windows; the handler runs on a stack of its own (std.linux.onCrash).
+@os("linux")
+function preludeStart() {
+    unsafe {
+        let room = bnl_syscall6(linux.MMAP, 0, linux.SIGNAL_STACK_SIZE as isize, 3, 0x22, -1, 0) // private, anonymous
+        if room < 0 && room > -4096 { return }
+        linux.useSignalStack(room, linux.SIGNAL_STACK_SIZE)
+        linux.onCrash(mem.functionAddress(preludeSignalled))
+    }
+}
+
+// SIGSEGV (11) or SIGBUS: a failed address near the stack pointer is the stack running out
+// (its guard; functions touch each page of a big frame in order).
+@os("linux")
+@system
+function preludeSignalled(signal: i32, info: *mut u8, context: *mut u8) {
+    var address: usize = 0
+    var sp: usize = 0
+    unsafe {
+        address = *(info.add(linux.FAULT_ADDRESS_AT) as *const usize)
+        sp = *(context.add(linux.STACK_POINTER_AT) as *const usize)
+    }
+    let distance = if address > sp { address - sp } else { sp - address }
+    preludeWriteTo(2, "panic: ".bytes())
+    if signal == 11 && distance < 65536 {
+        preludeWriteTo(2, "stack overflow (a function calls itself too deeply, or a local variable is too big)\n".bytes())
+    } else {
+        preludeWriteTo(2, "invalid memory access (in unsafe code or a C library)\n".bytes())
+        preludeCallStack()
+    }
+    preludeExit(101)
+}
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize, e: isize, f: isize): isize
+
+// Whether standard output is a console window (else a file or a pipe).
+@os("windows")
+function preludeIsConsole(): bool {
+    var mode: u32 = 0
+    unsafe { return GetConsoleMode(GetStdHandle(4294967285), &mut mode as *mut u32) != 0 }
+}
+
+@os("windows")
+function preludeYield() {
+    unsafe { SwitchToThread() }
+}
+
+// A system call with up to 3 arguments; defined in the start code for Linux.
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+function preludeSystemWrite(stream: u32, bytes: &[]u8) {
+    unsafe {
+        bnl_syscall3(linux.WRITE, stream as isize, bytes.ptr() as isize, bytes.len() as isize)
+    }
+}
+
+@os("linux")
+function preludeExit(code: u32): never {
+    unsafe { bnl_syscall3(linux.EXIT_GROUP, code as isize, 0, 0) }
+    for {}
+}
+
+@os("linux")
+function preludeIsConsole(): bool {
+    var terminal: [64]u8 = [0; 64]
+    unsafe { return bnl_syscall3(linux.IOCTL, 1, 0x5401, terminal.ptr() as isize) == 0 } // TCGETS
+}
+
+@os("linux")
+function preludeYield() {
+    unsafe { bnl_syscall3(linux.SCHED_YIELD, 0, 0, 0) }
+}
+
+@os("macos")
+function preludeSystemWrite(stream: u32, bytes: &[]u8) {
+    unsafe { libc.write(stream as i32, bytes.ptr(), bytes.len()) }
+}
+
+@os("macos")
+function preludeExit(code: u32): never {
+    unsafe { libc.exit(code as i32) }
+}
+
+@os("macos")
+function preludeIsConsole(): bool {
+    unsafe { return libc.isatty(1) != 0 }
+}
+
+@os("macos")
+function preludeYield() {
+    unsafe { libc.sched_yield() }
+}
+
+// A microcontroller (no operating system): the program writes and exits through
+// semihosting, which QEMU and a debugger (a debug probe) answer. Without a debugger
+// attached, printing stops the processor: on a board, print through the chip's own
+// serial port (UART) instead.
+@os("none")
+extern "C" function bnl_semihost(operation: usize, argument: usize): isize
+
+// Two words, 0 at the start: the semihosting handles of standard output and error, plus 1.
+@os("none")
+extern "C" function bnl_console_state(): *mut isize
+
+@os("none")
+function preludeSystemWrite(stream: u32, bytes: &[]u8) {
+    unsafe {
+        let handle = bnl_console_state().add(if stream == 2 { 1 } else { 0 })
+        if *handle == 0 {
+            // SYS_OPEN of ":tt", the console: mode "w" (4) is standard output, "a" (8) standard error.
+            let name: [4]u8 = [':' as u8, 't' as u8, 't' as u8, 0]
+            let open: [3]usize = [name.ptr() as usize, if stream == 2 { 8 } else { 4 }, 3]
+            *handle = bnl_semihost(0x01, open.ptr() as usize) + 1
+        }
+        let write: [3]usize = [(*handle - 1) as usize, bytes.ptr() as usize, bytes.len()]
+        bnl_semihost(0x05, write.ptr() as usize) // SYS_WRITE
+    }
+}
+
+@os("none")
+function preludeExit(code: u32): never {
+    // SYS_EXIT_EXTENDED: the application ended (0x20026), with this exit code (two 32-bit
+    // words: the processor's on the 32-bit chips; AVR's start code reads them too).
+    let exit: [2]u32 = [0x20026, code]
+    unsafe { bnl_semihost(0x20, exit.ptr() as usize) }
+    for {}
+}
+
+// A board's console: written at once, nothing kept.
+@os("none")
+function preludeIsConsole(): bool { return true }
+
+@os("none")
+function preludeYield() {}
+
+// WebAssembly (WASI): the runtime's fd_write and proc_exit.
+@os("wasi") @link("wasi_snapshot_preview1")
+extern "C" function fd_write(fd: u32, pieces: *const usize, count: usize, written: *mut usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+extern "C" function proc_exit(code: u32): never
+
+@os("wasi")
+function preludeSystemWrite(stream: u32, bytes: &[]u8) {
+    var at: usize = 0
+    while at < bytes.len() {
+        let piece: [2]usize = [unsafe { bytes.ptr().add(at) } as usize, bytes.len() - at]
+        var written: usize = 0
+        if unsafe { fd_write(stream, piece.ptr(), 1, &mut written) } != 0 || written == 0 { return }
+        at += written
+    }
+}
+
+@os("wasi")
+function preludeExit(code: u32): never { unsafe { proc_exit(code) } }
+
+// Kept and written in 64 KB pieces (and when the program ends, reads input or prints to
+// standard error).
+@os("wasi")
+function preludeIsConsole(): bool { return false }
+
+@os("wasi")
+function preludeYield() {}
+
+// For the runtime after a trap (a failed check in a release build, running out of stack):
+// what print kept is written then too (a runner calls it: bnl run's, or the page's).
+@os("wasi") @export("bnl_flush")
+function preludeFlushAfterTrap() { flush() }
+
+// Memory for the page to put text in before calling an `extern "js"` function with it
+// (the page's runner, app.js, does): `size` bytes, given back with bnl_free.
+@os("wasi") @export("bnl_alloc")
+function preludeJsAlloc(size: usize): *mut u8 { return heap.allocate(if size == 0 { 1 } else { size }, 1) }
+
+@os("wasi") @export("bnl_free")
+function preludeJsFree(memory: *mut u8, size: usize) { heap.release(memory, if size == 0 { 1 } else { size }, 1) }
+
+// The low 128 bits of a * b (LLVM calls it for u64 multiplications checked for overflow;
+// WebAssembly has no such instruction): from 32-bit pieces.
+@os("wasi") @export("__multi3")
+function preludeMulti3(a: u128, b: u128): u128 {
+    let aLow = a as u64
+    let bLow = b as u64
+    let a0 = aLow & 0xFFFFFFFF
+    let a1 = aLow >> 32
+    let b0 = bLow & 0xFFFFFFFF
+    let b1 = bLow >> 32
+    let p00 = a0.wrappingMul(b0) // (unchecked: a check would call this again)
+    let p01 = a0.wrappingMul(b1)
+    let p10 = a1.wrappingMul(b0)
+    let p11 = a1.wrappingMul(b1)
+    let middle = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    let low = (p00 & 0xFFFFFFFF) | (middle << 32)
+    var high = p11 + (p01 >> 32) + (p10 >> 32) + (middle >> 32)
+    high = high.wrappingAdd(((a >> 64) as u64).wrappingMul(bLow)).wrappingAdd(aLow.wrappingMul((b >> 64) as u64))
+    return ((high as u128) << 64) | low as u128
+}
+
+// ---- Standard output, buffered -----------------------------------------------
+// To a file or a pipe, what print and println write is kept and handed to the system in
+// 64 KB pieces (one system call for many lines). To a console each call is written at once,
+// so every line shows as it is printed. What is kept is written when `main` ends, before
+// anything goes to standard error (a panic, an error from main, eprintln), before input is
+// read and before another program starts; `flush()` writes it at once.
+
+@os("!none")
+const OUT_SIZE: usize = 65536
+@os("none")
+const OUT_SIZE: usize = 256 // (not used: a board's console is written at once)
+static OUT_BUFFER: usize = 0  // the 64 KB, made at the first buffered write
+static OUT_LENGTH: usize = 0  // how much of it is in use
+static OUT_MODE: u32 = 0      // 0: not known yet, 1: a console (written at once), 2: kept
+static OUT_LOCK: u32 = 0      // 1 while a thread uses the buffer
+
+function preludeLockOut() {
+    var tries: u32 = 0
+    unsafe {
+        while atomicCompareSwap(&mut OUT_LOCK as *mut u32, 0, 1) != 0 {
+            tries += 1
+            if tries > 64 { preludeYield() }
+        }
+    }
+}
+
+// For standard error: the lock if it comes soon (false if not: a panic while the buffer is
+// in use must still be shown).
+function preludeTryLockOut(): bool {
+    unsafe {
+        for tries in 0..1000 {
+            if atomicCompareSwap(&mut OUT_LOCK as *mut u32, 0, 1) == 0 { return true }
+            if tries > 64 { preludeYield() }
+        }
+    }
+    return false
+}
+
+function preludeUnlockOut() {
+    unsafe { atomicStore(&mut OUT_LOCK as *mut u32, 0) }
+}
+
+// Writes what is kept (the lock is held).
+function preludeFlushKept() {
+    unsafe {
+        if OUT_LENGTH == 0 { return }
+        let kept = preludeBytesAt(OUT_BUFFER as *const u8, OUT_LENGTH)
+        OUT_LENGTH = 0
+        preludeSystemWrite(1, kept)
+    }
+}
+
+// Keeps bytes for standard output (the lock is held): written when the buffer is full.
+function preludeKeep(bytes: &[]u8) {
+    unsafe {
+        if bytes.len() > OUT_SIZE - OUT_LENGTH { preludeFlushKept() }
+        if bytes.len() >= OUT_SIZE { // too big to keep: as it is
+            preludeSystemWrite(1, bytes)
+            return
+        }
+        if OUT_BUFFER == 0 { OUT_BUFFER = heap.allocate(OUT_SIZE, 1) as usize }
+        let to = (OUT_BUFFER + OUT_LENGTH) as *mut u8
+        for i in 0..bytes.len() { *to.add(i) = bytes[i] }
+        OUT_LENGTH += bytes.len()
+    }
+}
+
+// Writes to standard output: `bytes`, then a line break if `newline`.
+function preludeOut(bytes: &[]u8, newline: bool) {
+    unsafe {
+        if OUT_MODE == 0 { OUT_MODE = if preludeIsConsole() { 1 } else { 2 } }
+        if OUT_MODE == 1 { // a console: at once, one write for a short line
+            if newline && bytes.len() < 256 {
+                var line: [256]u8 = [0; 256]
+                for i in 0..bytes.len() { line[i] = bytes[i] }
+                line[bytes.len()] = '\n' as u8
+                preludeSystemWrite(1, &line[0..bytes.len() + 1])
+                return
+            }
+            preludeSystemWrite(1, bytes)
+            if newline { preludeSystemWrite(1, "\n".bytes()) }
+            return
+        }
+    }
+    preludeLockOut()
+    preludeKeep(bytes)
+    if newline { preludeKeep("\n".bytes()) }
+    preludeUnlockOut()
+}
+
+// Writes what print and println have kept for standard output, now. The program does it by
+// itself when it ends, before writing to standard error, before reading input and before
+// starting another program.
+@alias("খালিকরুন")
+public function flush() {
+    unsafe { if OUT_LENGTH == 0 { return } }
+    preludeLockOut()
+    preludeFlushKept()
+    preludeUnlockOut()
+}
+
+// Writes bytes: stream 1 is standard output (kept, as print does), 2 is standard error
+// (at once, after what standard output kept, so the two come in order).
+function preludeWriteTo(stream: u32, bytes: &[]u8) {
+    if stream == 1 {
+        preludeOut(bytes, false)
+        return
+    }
+    preludeFlushBeforeError()
+    preludeSystemWrite(stream, bytes)
+}
+
+// What standard output kept, written before something goes to standard error.
+function preludeFlushBeforeError() {
+    unsafe { if OUT_LENGTH == 0 { return } }
+    if !preludeTryLockOut() { return }
+    preludeFlushKept()
+    preludeUnlockOut()
+}
+
+function preludeWrite(bytes: &[]u8) {
+    preludeOut(bytes, false)
+}
+
+// Stops the program at once: prints `panic: message` to standard error and exits with
+// code 101. For mistakes in the program (a bug), not for errors it should handle (`T!`).
+@alias("আতঙ্ক")
+public function panic(message: &str): never {
+    preludeWriteTo(2, "panic: ".bytes())
+    preludeWriteTo(2, message.bytes())
+    preludeWriteTo(2, "\n".bytes())
+    preludeCallStack()
+    preludeExit(101)
+}
+
+// A call of `panic` (the compiler calls this instead): `panic: message at main.bnl:3:5`.
+function preludePanicAt(message: &str, at: &str): never {
+    preludeWriteTo(2, "panic: ".bytes())
+    preludeWriteTo(2, message.bytes())
+    if at.len() > 0 {
+        preludeWriteTo(2, " at ".bytes())
+        preludeWriteTo(2, at.bytes())
+    }
+    preludeWriteTo(2, "\n".bytes())
+    preludeCallStack()
+    preludeExit(101)
+}
+
+// Stops the program (as `panic` does) when `condition` is false, saying where and what:
+// `panic: assert failed: main.bnl:12: total == 6`. For tests (`bnl test`) and for checks a
+// program makes of itself. নিশ্চিতকরুন is the same in Bangla.
+@intrinsic
+public function assert(condition: bool)
+
+@intrinsic
+public function নিশ্চিতকরুন(condition: bool)
+
+// A runtime check failed (the compiler calls this): `panic: index out of bounds at main.bnl:3:5`.
+function preludeCheckFailed(what: &str): never {
+    preludeWriteTo(2, "panic: ".bytes())
+    preludeWriteTo(2, what.bytes())
+    preludeWriteTo(2, "\n".bytes())
+    preludeCallStack()
+    preludeExit(101)
+}
+
+// `main` (or a test) returned an error (the compiler calls this; the program then exits with
+// 1): the message, then where it failed and each `?` that passed it up.
+function preludeMainError(message: &str) {
+    preludeWriteTo(2, "error: ".bytes())
+    preludeWriteTo(2, message.bytes())
+    preludeWriteTo(2, "\n".bytes())
+    unsafe {
+        let count = TRACE_COUNT
+        for i in 0..count {
+            if i >= TRACE_SITES.len() {
+                var more = "  ... {count - i} more\n"
+                preludeWriteTo(2, more.bytes())
+                break
+            }
+            let at = TRACE_SITES[i] as *const u8
+            var n: usize = 0
+            while *at.add(n) != 0 { n += 1 }
+            var site = preludeBytesAt(at, n)
+            // the library's own steps are left out; where it threw is shown, shorter
+            let prefix = "<bnl>/library/".bytes()
+            var library = site.len() > prefix.len()
+            if library {
+                for k in 0..prefix.len() {
+                    if site[k] != prefix[k] { library = false }
+                }
+            }
+            if library && i > 0 { continue }
+            if library { site = &site[prefix.len()..] }
+            preludeWriteTo(2, (if i == 0 { "  failed at " } else { "  passed up at " }).bytes())
+            preludeWriteTo(2, site)
+            if library { preludeWriteTo(2, " (library)".bytes()) }
+            preludeWriteTo(2, "\n".bytes())
+        }
+    }
+}
+
+// ---- Formats in strings ("{x:>8}", "{price:.2}"; the compiler calls these) ----
+
+// Pads what was written to `out` from byte `start` on to `width` characters: align 1 left,
+// 2 right, 3 centered; `zero`: with 0s after any sign (numbers), else spaces.
+function preludePad(out: &mut string, start: usize, width: usize, align: u8, zero: bool) {
+    let b = out.bytes()
+    var chars: usize = 0
+    for k in start..b.len() {
+        if b[k] < 0x80 || b[k] >= 0xC0 { chars += 1 }
+    }
+    if chars >= width { return }
+    let missing = width - chars
+    if align == 1 && !zero {
+        for k in 0..missing { out.pushByte(' ' as u8) }
+        return
+    }
+    // the part, taken out; padding first (or around it), then the part again
+    var part: List[u8] = List.new()
+    for k in start..b.len() { part.push(b[k]) }
+    out.truncate(start)
+    var at: usize = 0
+    if zero {
+        if part.len() > 0 && (part.at(0) == '-' as u8 || part.at(0) == '+' as u8) {
+            out.pushByte(part.at(0))
+            at = 1
+        }
+        for k in 0..missing { out.pushByte('0' as u8) }
+    } else {
+        let before = if align == 3 { missing / 2 } else { missing }
+        for k in 0..before { out.pushByte(' ' as u8) }
+    }
+    for k in at..part.len() { out.pushByte(part.at(k)) }
+    if align == 3 && !zero {
+        for k in 0..missing - missing / 2 { out.pushByte(' ' as u8) }
+    }
+}
+
+// x with `digits` digits after the point, rounded: 3.14159 with 2 is "3.14".
+function preludeFormatFixed(out: &mut string, x: f64, digits: usize) {
+    if x != x {
+        out.push("NaN")
+        return
+    }
+    var v = x
+    if v < 0.0 {
+        out.pushByte('-' as u8)
+        v = 0.0 - v
+    }
+    if v > 1.0e18 { // too big for the digits below: as usual
+        out.add(v)
+        return
+    }
+    var scale: f64 = 1.0
+    for k in 0..digits { scale = scale * 10.0 }
+    let scaled = v * scale + 0.5
+    if scaled > 1.8e19 {
+        out.add(v)
+        return
+    }
+    let n = scaled as u64
+    let p = (scale as u64)
+    out.add(n / p)
+    if digits == 0 { return }
+    out.pushByte('.' as u8)
+    var frac = n % p
+    var digitsOut = string.new()
+    for k in 0..digits {
+        digitsOut.pushByte(('0' as u8) + (frac % 10) as u8)
+        frac = frac / 10
+    }
+    let d = digitsOut.bytes()
+    var k = d.len()
+    while k > 0 {
+        k -= 1
+        out.pushByte(d[k])
+    }
+}
+
+// The error trace: where the last error was made, then each `?` that passed it up. Each
+// entry is the address of a constant "FILE:LINE" text the compiler made (ended by a 0 byte).
+static TRACE_SITES: [16]usize = [0; 16]
+static TRACE_COUNT: usize = 0
+
+function preludeTraceError(at: &str) {
+    unsafe { TRACE_COUNT = 0 }
+    preludeTraceTry(at)
+}
+
+function preludeTraceTry(at: &str) {
+    unsafe {
+        let n = TRACE_COUNT
+        if n < TRACE_SITES.len() { TRACE_SITES[n] = at.ptr() as usize }
+        TRACE_COUNT = n + 1
+    }
+}
+
+function preludeBytesAt(at: *const u8, n: usize): &[]u8 {
+    unsafe { return mem.sliceOf(at, n) }
+}
+
+function preludeAssertFailed(what: &str): never {
+    preludeWriteTo(2, "panic: assert failed: ".bytes())
+    preludeWriteTo(2, what.bytes())
+    preludeWriteTo(2, "\n".bytes())
+    preludeCallStack()
+    preludeExit(101)
+}
+
+// ---- The call stack of a panic (with --debug) ---------------------------------------
+
+static TRACE_ON: bool = false
+
+// A program built with --debug (the compiler calls this at its start): a panic also prints
+// the functions it happened in, read from the debug info.
+function preludeTraceOn() { unsafe { TRACE_ON = true } }
+
+// 64-bit Windows: the call stack through dbghelp.dll (in every Windows; loaded only now),
+// which reads the program's .pdb: `  in area (main.bnl:27)`, `  called from main (main.bnl:64)`,
+// functions inlined by the optimizer too. The prelude's own functions (the panic itself) are
+// left out.
+@os("windows")
+@arch("x86_64")
+function preludeCallStack() {
+    unsafe {
+        if !TRACE_ON { return }
+        let help = LoadLibraryA("dbghelp.dll\0".ptr())
+        if help == 0 as *mut u8 { return }
+        let options = GetProcAddress(help, "SymSetOptions\0".ptr())
+        let start = GetProcAddress(help, "SymInitialize\0".ptr())
+        let inlined = GetProcAddress(help, "SymAddrIncludeInlineTrace\0".ptr())
+        let query = GetProcAddress(help, "SymQueryInlineTrace\0".ptr())
+        let symbol = GetProcAddress(help, "SymFromInlineContext\0".ptr())
+        let line = GetProcAddress(help, "SymGetLineFromInlineContext\0".ptr())
+        let plainSymbol = GetProcAddress(help, "SymFromAddr\0".ptr())
+        let plainLine = GetProcAddress(help, "SymGetLineFromAddr64\0".ptr())
+        if options == 0 as *mut u8 || start == 0 as *mut u8 || inlined == 0 as *mut u8 || query == 0 as *mut u8 ||
+           symbol == 0 as *mut u8 || line == 0 as *mut u8 || plainSymbol == 0 as *mut u8 || plainLine == 0 as *mut u8 { return }
+        let setOptions = options as extern "C" function(u32): u32
+        let initialize = start as extern "C" function(*mut u8, *const u8, i32): i32
+        let inlineCount = inlined as extern "C" function(*mut u8, u64): u32
+        let inlineQuery = query as extern "C" function(*mut u8, u64, u32, u64, u64, *mut u32, *mut u32): i32
+        var trace = CallTrace {
+            process: GetCurrentProcess(),
+            symbolAt: symbol as extern "C" function(*mut u8, u64, u32, *mut u64, *mut u8): i32,
+            lineAt: line as extern "C" function(*mut u8, u64, u32, u64, *mut u32, *mut u8): i32,
+            plainSymbolAt: plainSymbol as extern "C" function(*mut u8, u64, *mut u64, *mut u8): i32,
+            plainLineAt: plainLine as extern "C" function(*mut u8, u64, *mut u32, *mut u8): i32,
+            dir: [0; 260], dirLength: 0, first: true,
+        }
+        setOptions(0x2 | 0x10) // undecorated names, source lines
+        if initialize(trace.process, 0 as *const u8, 1) == 0 { return }
+        trace.dirLength = GetCurrentDirectoryA(260, trace.dir.ptr() as *mut u8) as usize
+        var frames: [64]*mut u8 = [0 as *mut u8; 64]
+        let n = RtlCaptureStackBackTrace(0, 64, frames.ptr() as *mut *mut u8, 0 as *mut u32) as usize
+        // After a crash, the stack starts in the system's exception handling: from the code
+        // that crashed (after KiUserExceptionDispatcher) on.
+        var from: usize = 0
+        for i in 0..n {
+            if trace.nameIs(frames[i] as u64 - 1, "KiUserExceptionDispatcher") { from = i + 1 }
+        }
+        for i in from..n {
+            let address = frames[i] as u64 - 1 // in the call, not after it
+            let count = inlineCount(trace.process, address)
+            var context: u32 = 0
+            var index: u32 = 0
+            if count > 0 && inlineQuery(trace.process, address, 0, address, address, &mut context, &mut index) != 0 {
+                for k in 0..count { if !trace.show(address, context + k) { return } }
+            }
+            if !trace.show(address, NOT_INLINED) { return }
+        }
+    }
+}
+
+const NOT_INLINED: u32 = 0xFFFFFFFF
+
+// What preludeCallStack uses to print one function of the stack.
+@os("windows")
+@arch("x86_64")
+struct CallTrace {
+    process: *mut u8
+    symbolAt: extern "C" function(*mut u8, u64, u32, *mut u64, *mut u8): i32
+    lineAt: extern "C" function(*mut u8, u64, u32, u64, *mut u32, *mut u8): i32
+    plainSymbolAt: extern "C" function(*mut u8, u64, *mut u64, *mut u8): i32
+    plainLineAt: extern "C" function(*mut u8, u64, *mut u32, *mut u8): i32
+    dir: [260]u8
+    dirLength: usize
+    first: bool
+
+    // Whether the function at `address` is called `name`.
+    function nameIs(mut self, address: u64, name: &str): bool {
+        unsafe {
+            var info: [76]u64 = [0; 76]
+            let p = info.ptr() as *mut u8
+            *(p as *mut u32) = 88
+            *(p.add(80) as *mut u32) = 400
+            var offset: u64 = 0
+            if (self.plainSymbolAt)(self.process, address, &mut offset, p) == 0 { return false }
+            return mem.textOf(p.add(84) as *const u8, *(p.add(76) as *const u32) as usize) == name
+        }
+    }
+
+    // The function at `address` (`context`: which of the functions inlined there, or
+    // NOT_INLINED: the one it is in) and its file and line. False at the program's start (the end).
+    function show(mut self, address: u64, context: u32): bool {
+        unsafe {
+            var info: [76]u64 = [0; 76] // SYMBOL_INFO (88 bytes) and its name
+            let p = info.ptr() as *mut u8
+            *(p as *mut u32) = 88
+            *(p.add(80) as *mut u32) = 400
+            var offset: u64 = 0
+            let found = if context == NOT_INLINED { (self.plainSymbolAt)(self.process, address, &mut offset, p) }
+                        else { (self.symbolAt)(self.process, address, context, &mut offset, p) }
+            if found == 0 { return self.first }
+            let name = mem.textOf(p.add(84) as *const u8, *(p.add(76) as *const u32) as usize)
+            if name == "__bnl_entry" { return false }
+            if preludeStartsWith(name, "prelude") || name == "panic" || name == "থামান" { return true }
+            var line: [5]u64 = [0; 5] // IMAGEHLP_LINE64
+            let lp = line.ptr() as *mut u8
+            *(lp as *mut u32) = 40
+            var column: u32 = 0
+            let known = if context == NOT_INLINED { (self.plainLineAt)(self.process, address, &mut column, lp) }
+                        else { (self.lineAt)(self.process, address, context, 0, &mut column, lp) }
+            if known == 0 && !self.first { return false } // the system's code (a thread's start): the end
+            preludeWriteTo(2, if self.first { "  in ".bytes() } else { "  called from ".bytes() })
+            self.first = false
+            preludeWriteTo(2, name.bytes())
+            if known != 0 {
+                let file = *(lp.add(24) as *const *const u8)
+                var length: usize = 0
+                while *file.add(length) != 0 { length += 1 }
+                var shown = mem.textOf(file, length)
+                let library = preludeFind(shown, "\\library\\")
+                if library < shown.len() && preludeFind(shown, "\\bnl\\source\\") < library {
+                    shown = &shown[library + 9..]
+                } else if self.dirLength > 0 && length > self.dirLength + 1 &&
+                          preludeSameBytes(&shown.bytes()[0..self.dirLength], preludeBytesAt(self.dir.ptr(), self.dirLength)) {
+                    shown = &shown[self.dirLength + 1..]
+                }
+                var slashed: [260]u8 = [0; 260] // with `/`, as paths are shown everywhere
+                let m = if shown.len() < 260 { shown.len() } else { 260 }
+                for c in 0..m { slashed[c] = if shown.bytes()[c] == '\\' as u8 { '/' as u8 } else { shown.bytes()[c] } }
+                preludeWriteTo(2, " (".bytes())
+                preludeWriteTo(2, &slashed[0..m])
+                preludeWriteTo(2, ":".bytes())
+                var digits: [10]u8 = [0; 10]
+                var k: usize = 10
+                var number = *(lp.add(16) as *const u32)
+                while true {
+                    k -= 1
+                    digits[k] = '0' as u8 + (number % 10) as u8
+                    number /= 10
+                    if number == 0 { break }
+                }
+                preludeWriteTo(2, &digits[k..])
+                preludeWriteTo(2, ")".bytes())
+            }
+            preludeWriteTo(2, "\n".bytes())
+            return true
+        }
+    }
+}
+
+@os("windows")
+@arch("x86")
+function preludeCallStack() {}
+
+@os("linux")
+function preludeCallStack() {}
+
+@os("macos")
+function preludeCallStack() {}
+
+@os("none")
+function preludeCallStack() {}
+
+@os("wasi")
+function preludeCallStack() {}
+
+function preludeStartsWith(text: &str, start: &str): bool {
+    return text.len() >= start.len() && preludeSameBytes(&text.bytes()[0..start.len()], start.bytes())
+}
+
+// Where `part` is in `text`, or text.len().
+function preludeFind(text: &str, part: &str): usize {
+    let t = text.bytes()
+    let p = part.bytes()
+    if p.len() > t.len() { return t.len() }
+    for i in 0..t.len() - p.len() + 1 {
+        if preludeSameBytes(&t[i..i + p.len()], p) { return i }
+    }
+    return t.len()
+}
+
+// Whether a and b are the same, ignoring the case of ASCII letters (Windows paths).
+function preludeSameText(a: &str, b: &[]u8): bool { return preludeSameBytes(a.bytes(), b) }
+
+function preludeSameBytes(x: &[]u8, b: &[]u8): bool {
+    if x.len() != b.len() { return false }
+    for i in 0..x.len() {
+        var c = x[i]
+        var d = b[i]
+        if c >= 'A' as u8 && c <= 'Z' as u8 { c += 32 }
+        if d >= 'A' as u8 && d <= 'Z' as u8 { d += 32 }
+        if c != d { return false }
+    }
+    return true
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function LoadLibraryA(name: *const u8): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetProcAddress(module: *mut u8, name: *const u8): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetCurrentProcess(): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetCurrentDirectoryA(size: u32, buffer: *mut u8): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut u8, hash: *mut u32): u16
+
+// `Display` of a type without `implement Display`: code generation gives this function a
+// body of its own for each type it is used with (mir/build.bnl `buildShow`): a struct's name
+// and fields, an enum's variant and its data, the items of an array, `null` or the value.
+function preludeShow[T](value: &T, out: &mut string) {}
+
+// `==` on a struct, an enum with data or an array (the compiler calls this): its body is made
+// for each type it is used with (mir/build.bnl `buildEquals`): equal when every part is.
+function preludeEquals[T](a: &T, b: &T): bool { return false }
+
+// `Hash` for a struct, enum or array without its own (the compiler calls this; a `Map` key):
+// its parts' hashes combined (mir/build.bnl `buildHash`).
+function preludeHash[T](value: &T): u64 { return 0 }
+
+function preludeHashCombine(h: u64, part: u64): u64 {
+    var x = h ^ part.wrappingAdd(0x9e3779b97f4a7c15).wrappingAdd(h << 6).wrappingAdd(h >> 2)
+    x = (x ^ (x >> 30)).wrappingMul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrappingMul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+// A raw pointer shown: its address, in hexadecimal (`0x7ff6a2c01000`).
+function preludeShowAddress(out: &mut string, address: usize) {
+    var digits: [16]u8 = [0; 16]
+    var at = digits.len()
+    var rest = address as u64
+    for {
+        at -= 1
+        let d = (rest % 16) as u8
+        digits[at] = if d < 10 { '0' as u8 + d } else { 'a' as u8 + d - 10 }
+        rest /= 16
+        if rest == 0 { break }
+    }
+    out.push("0x")
+    for k in at..digits.len() { out.pushByte(digits[k]) }
+}
+
+// Prints a value (text as it is; any other value as "{value}" shows it), without a line
+// break.
+@alias("লিখুন")
+public function print(text: &str) {
+    preludeWrite(text.bytes())
+}
+
+// Prints a value followed by a line break: `println("total: {n}")`, `println(n)`, `println(point)`.
+@alias("লাইনলিখুন")
+public function println(text: &str) {
+    preludeOut(text.bytes(), true)
+}
+
+// Prints to standard error (for messages about problems), without / with a line break; any
+// value, as `print` does.
+@alias("ত্রুটিলিখুন")
+public function eprint(text: &str) {
+    preludeWriteTo(2, text.bytes())
+}
+
+@alias("ত্রুটিলাইনলিখুন")
+public function eprintln(text: &str) {
+    preludeFlushBeforeError()
+    preludeSystemWrite(2, text.bytes())
+    preludeSystemWrite(2, "\n".bytes())
+}
+
+
+// Prints a whole number in decimal, without a line break.
+public function printInt(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var at = digits.len()
+    let negative = n < 0
+    // -(n + 1) + 1 avoids overflow for the smallest i64.
+    var rest = n as u64
+    if negative {
+        rest = (0 - (n + 1)) as u64 + 1
+    }
+    for {
+        at -= 1
+        digits[at] = (rest % 10) as u8 + '0' as u8
+        rest /= 10
+        if rest == 0 {
+            break
+        }
+    }
+    if negative {
+        at -= 1
+        digits[at] = '-' as u8
+    }
+    preludeWrite(&digits[at..])
+}
+
+// ---- Text --------------------------------------------------------------------
+
+// `string` (text that can grow) and `Display` (types that can be shown as text, as in
+// `"x = {x}"`) are part of every program.
+public import alloc.string { string, Display }
+
+// ---- Closures ------------------------------------------------------------------
+
+import alloc.heap
+
+// Lists and maps are part of every program too (no import needed).
+public import alloc.list { List }
+public import alloc.map { Map }
+import core.text { TextMethods } // text methods: `s.trim()`, `s.split(",")`
+import core.mem
+import core.atomic { atomicCompareSwap, atomicStore }
+import std.libc
+import std.linux
+
+// Memory for the variables a closure holds (the compiler calls these).
+function preludeAllocate(size: usize, align: usize): *mut u8 { return heap.allocate(size, align) }
+function preludeRelease(memory: *mut u8, size: usize, align: usize) { heap.release(memory, size, align) }
+
+// ---- Async ---------------------------------------------------------------------
+
+// What calling an `async function` gives (library/core/future.bnl).
+public import core.future { Future }
+
+// ---- Errors ----------------------------------------------------------------
+
+// The error of `T!` (a result without a named error type): a message for people, and its
+// kind for code (`ErrorKind.NotFound`, ... ; `Other` when there is none to tell).
+//
+//     return error("the list is empty")
+//     return error(Error.of(ErrorKind.TimedOut, "no answer from {host}"))
+//     let text = fs.readFile(path) or err {
+//         if err.is(ErrorKind.NotFound) { return default() }
+//         return error(err)
+//     }
+//
+// Use your own type for errors that carry more: `T!ParseError`, with
+// `enum ParseError { Empty, TooLong }`.
+@alias("ত্রুটি")
+public struct Error {
+    @alias("বার্তা") public message: string // its own copy: "cannot read {path}" can be made where it fails
+    public kind: ErrorKind
+
+    // An error with this message (of kind `Other`).
+    @alias("নতুন")
+    public function new(message: &str): Error {
+        return Error { message: string.from(message), kind: ErrorKind.Other }
+    }
+
+    // An error of this kind, with this message.
+    public function of(kind: ErrorKind, message: &str): Error {
+        return Error { message: string.from(message), kind: kind }
+    }
+
+    // Whether the error is of this kind.
+    public function is(self, kind: ErrorKind): bool { return self.kind == kind }
+}
+
+// Ends the function with this error: `return error("not found")` (an `Error` with this
+// message), `return error(Error.of(ErrorKind.NotFound, "no {name}"))`, `return error(ParseError.Empty)`.
+@intrinsic
+@alias("ব্যর্থ")
+public function error[E](value: E): never
+
+function preludeErrorText(message: &str): Error { return Error.new(message) }
+function preludeErrorString(message: string): Error { return Error { message, kind: ErrorKind.Other } }
+
+// `x.context(text)` on a failed x: the error with "text: " before its message.
+function preludeContext(err: Error, text: &str): Error {
+    var message = string.from(text)
+    message.push(": ")
+    message.push(err.message.text())
+    return Error { message, kind: err.kind }
+}
+
+// "{err}": its message.
+implement Display for Error {
+    function format(self, out: &mut string) { out.push(self.message.text()) }
+}
+
+// What went wrong, for code that reacts to it (retry after `TimedOut`, ...). The library
+// gives these for files, the network and parsing; the message says it for people.
+public enum ErrorKind {
+    Other,              // none of these
+    NotFound,           // a file, folder or name that is not there
+    PermissionDenied,
+    AlreadyExists,
+    InvalidInput,       // a wrong argument: a bad path, port, ...
+    InvalidData,        // what was read is not right: not UTF-8, bad base64, a bad date, ...
+    UnexpectedEnd,      // the input ended before all that was needed came
+    TimedOut,
+    Interrupted,
+    WouldBlock,
+    ConnectionRefused,
+    ConnectionReset,
+    ConnectionAborted,
+    NotConnected,
+    AddressInUse,
+    AddressNotAvailable,
+    BrokenPipe,         // the other side is gone: nothing more can be written
+    HostNotFound,
+    NetworkUnreachable,
+    Unsupported,        // not on this system
+}
+
+implement Display for ErrorKind {
+    function format(self, out: &mut string) {
+        out.push(match *self {
+            .Other => "other",
+            .NotFound => "not found",
+            .PermissionDenied => "permission denied",
+            .AlreadyExists => "already exists",
+            .InvalidInput => "invalid input",
+            .InvalidData => "invalid data",
+            .UnexpectedEnd => "unexpected end",
+            .TimedOut => "timed out",
+            .Interrupted => "interrupted",
+            .WouldBlock => "would block",
+            .ConnectionRefused => "connection refused",
+            .ConnectionReset => "connection reset",
+            .ConnectionAborted => "connection aborted",
+            .NotConnected => "not connected",
+            .AddressInUse => "address in use",
+            .AddressNotAvailable => "address not available",
+            .BrokenPipe => "broken pipe",
+            .HostNotFound => "host not found",
+            .NetworkUnreachable => "network unreachable",
+            .Unsupported => "unsupported",
+        })
+    }
+}
+
+// ---- Built-in interfaces ----------------------------------------------------
+// Bounds for type parameters: `function max[T: Ord](a: T, b: T): T`. Numbers and `char`
+// have them already; other types cannot implement them yet (that comes with operator
+// overloading).
+
+// `==` and `!=`: numbers, `char` and `bool`.
+public interface Eq {}
+// `<`, `<=`, `>`, `>=` (and `==`, `!=`): numbers and `char`.
+public interface Ord {}
+// `+`, `-`, `*`, `/`, `%`: numbers.
+public interface Num {}
+
+// Values of a Copy type are copied when used; other values are moved (the old variable
+// cannot be used afterwards). Numbers, `bool`, `char`, references, and structs and enums
+// made only of Copy fields are Copy by themselves. A struct holding a raw pointer usually owns
+// memory, so it is Copy only when it says so: `implement Copy for Handle {}`.
+public interface Copy {}
+
+// Values of a Send type may go to another thread (std.thread, std.channel). Most types are
+// Send by themselves; not: references (they may outlive what they point to), `shared`, and
+// values holding them. `implement Send for T {}` says a type is Send anyway (for types built
+// on raw pointers that are safe to move between threads).
+public interface Send {}
+
+// ---- Text --------------------------------------------------------------------
+
+// Compares two texts byte by byte: below 0 if `a` comes first, 0 if they are equal, above
+// 0 if `b` comes first. `==`, `!=`, `<`, ... on `&str` call this. Comparing UTF-8 bytes
+// orders text by Unicode code point.
+function preludeCompareText(a: &str, b: &str): i32 {
+    let x = a.bytes()
+    let y = b.bytes()
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } }
+    }
+    if x.len() == y.len() { return 0 }
+    return if x.len() < y.len() { -1 } else { 1 }
+}

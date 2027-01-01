@@ -1,0 +1,19 @@
+error: expected an expression, found `}` (the end of the value)
+ --> tests/ui/interp_parse_errors.bnl:5:19
+  |
+5 |     println("{n + }")
+  |                   ^
+
+error: expected `}` after the value in the string, found name `n`
+ --> tests/ui/interp_parse_errors.bnl:6:17
+  |
+6 |     println("{n n}")
+  |                 ^
+
+error: a range has no positions: use one name, `for x in a..b`
+ --> tests/ui/interp_parse_errors.bnl:7:9
+  |
+7 |     for i, x in 0..3 { }
+  |         ^
+
+bnl0: 3 errors

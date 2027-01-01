@@ -1,0 +1,32 @@
+> 1 + 2 * 3
+7
+> (1 + 2) * 3
+9
+> x = 2 ^ 3 ^ 2
+= 512
+> y = x / 7 - -4
+= 77
+> x % 100 + y
+89
+> answer = (x - y) * 2 % 97
+= 94
+> answer
+94
+> x = x + 1
+= 513
+> x
+513
+> 10 / (5 - 5)
+error: division by zero
+> 2 + * 3
+error: expected a number, a name or `(` at column 5
+> z + 1
+error: unknown name `z`
+> 1 $ 2
+error: unexpected character `$` at column 3
+> (1 + 2
+error: expected `)` at column 7
+> 3 4
+error: expected an operator or the end of the line at column 3
+> 99999999 * 99999999 * 99999999
+error: the number is too big

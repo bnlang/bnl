@@ -1,0 +1,21 @@
+// exit: 0
+// `[x; N]` for big arrays, with values that are not constants: filled in place.
+
+struct Cell { a: i32, b: u8 }
+
+function main() {
+    let letter = 'A' as u8
+    var bytes: [65536]u8 = ['A' as u8; 65536]
+    let more: [70000]u8 = [letter; 70000]
+    let n: i64 = 7
+    let wide: [5000]i64 = [n * 3; 5000]
+    let on = n > 3
+    let flags: [1000]bool = [on; 1000]
+    let cells: [300]Cell = [Cell { a: n as i32, b: letter }; 300]
+    bytes[65535] = 'z' as u8
+    var sum: i64 = 0
+    for x in wide { sum += x }
+    var count = 0
+    for f in flags { if f { count += 1 } }
+    println("{bytes[0]} {bytes[65535]} {more[69999]} {sum} {count} {cells[299].a} {cells[0].b}")
+}

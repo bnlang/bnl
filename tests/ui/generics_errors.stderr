@@ -1,0 +1,103 @@
+error: `area` does not match interface `Area`
+  --> tests/ui/generics_errors.bnl:11:14
+   |
+11 |     function area(self): i32 { return 1 }
+   |              ^^^^
+   = note: the interface needs: `function area(self): f64`
+   = note: this is:             `function area(self): i32`
+
+error: `area` of interface `Area` is missing here
+  --> tests/ui/generics_errors.bnl:14:1
+   |
+14 | implement Area for Blob {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: add `function area(self): f64 { ... }`
+
+error: `Area` is already implemented for `Square`
+  --> tests/ui/generics_errors.bnl:17:1
+   |
+17 | implement Area for Square {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: keep one `implement Area for Square` block
+
+error: `Square` is not an interface
+  --> tests/ui/generics_errors.bnl:21:11
+   |
+21 | implement Square for Blob {}
+   |           ^^^^^^
+   = note: `Square` is a struct; bounds and `implement` name an `interface`
+
+error: `+` cannot be used with values of type `T`
+  --> tests/ui/generics_errors.bnl:29:12
+   |
+29 |     return a + b
+   |            ^^^^^
+   = help: add a bound to the type parameter: `T: Num`
+
+error: `==` cannot compare values of type `T`
+  --> tests/ui/generics_errors.bnl:33:12
+   |
+33 |     return a == b
+   |            ^^^^^^
+   = help: add a bound to the type parameter: `T: Eq`
+
+error: type parameter `S` has no function `perimeter`
+  --> tests/ui/generics_errors.bnl:37:14
+   |
+37 |     return s.perimeter()
+   |              ^^^^^^^^^
+   = note: a type parameter has only the functions of its bounds (interfaces)
+
+error: `Square` does not implement `Ord`, which `T` needs in `max`
+  --> tests/ui/generics_errors.bnl:45:13
+   |
+45 |     let a = max(Square { side: 1.0 }, Square { side: 2.0 })
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: mismatched types: expected an integer, found a float number
+  --> tests/ui/generics_errors.bnl:46:20
+   |
+46 |     let b = max(1, 2.5)
+   |                    ^^^ this is a float number
+
+error: cannot work out the type `T` for `nothing`
+  --> tests/ui/generics_errors.bnl:48:13
+   |
+48 |     let d = nothing()
+   |             ^^^^^^^^^
+   = help: write the types: `nothing[...](...)`
+
+error: `Box` needs type arguments: `Box[T]`
+  --> tests/ui/generics_errors.bnl:49:12
+   |
+49 |     let e: Box = Box { value: 1 }
+   |            ^^^
+   = help: e.g. `Box[i32]`
+
+error: `Box` takes 1 type argument, but 2 were given
+  --> tests/ui/generics_errors.bnl:50:12
+   |
+50 |     let f: Box[i32, i32] = Box { value: 1 }
+   |            ^^^^^^^^^^^^^
+
+error: `max` takes 1 type argument, but 2 were given
+  --> tests/ui/generics_errors.bnl:51:13
+   |
+51 |     let g = max[i32, i32](1, 2)
+   |             ^^^
+
+error: `Area` is an interface, not a type
+  --> tests/ui/generics_errors.bnl:52:12
+   |
+52 |     let h: Area = Square { side: 1.0 }
+   |            ^^^^
+   = help: use a type parameter with it as a bound: `function f[T: Area](x: T)`
+
+error: mismatched types: an integer + `bool`
+  --> tests/ui/generics_errors.bnl:53:13
+   |
+53 |     let i = Box { value: 1 }.value + true
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: both sides must have the same type
+
+bnl0: 15 errors

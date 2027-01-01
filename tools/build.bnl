@@ -1,0 +1,301 @@
+// Builds bnl from the toolchain that scripts/bootstrap put in build/ (see docs/compiler/building.md):
+//
+//     stage0 -> stage1 -> stage2 -> stage3     for this computer; stage2 and stage3 must be identical
+//     stage2 -> stage2/<system>                for each --target
+//     tests                                    with this computer's stage2
+//
+// Run by stage0, through scripts/build.ps1 (Windows) or scripts/build.sh (Linux, macOS):
+//
+//     scripts/build.ps1                               this computer
+//     scripts/build.ps1 --target all                  and every other system
+//     scripts/build.ps1 --target linux-x64,windows-x86
+//     scripts/build.ps1 --skip-tests                  build only
+//     scripts/build.ps1 --quick                       stage1 only, tested: for trying a change
+//
+// Results: build/stage1/<system>/, build/stage2/<system>/, build/stage3/<system>/, each with
+// bnl, the bnl-backend library and bnl-ld. build/stage2/<system>/ is what gets used and released.
+//
+// stage0 runs this program, so it may use only what stage0 has (docs/compiler/building.md, rule 1).
+
+import std.fs
+import std.process
+import alloc.list { List }
+import core.text
+
+// The systems bnl runs on, and bnl's --target for each.
+const SYSTEMS: [7]&str = ["windows-x64", "windows-x86", "linux-x64", "linux-x86", "linux-arm64", "macos-arm64", "macos-x64"]
+const TARGETS: [7]&str = ["x86_64-windows", "x86-windows", "x86_64-linux", "x86-linux", "arm64-linux", "arm64-macos", "x86_64-macos"]
+
+// This computer.
+@os("windows")
+@arch("x86_64")
+function host(): &str { return "windows-x64" }
+
+@os("windows")
+@arch("x86")
+function host(): &str { return "windows-x86" }
+
+@os("linux")
+@arch("x86_64")
+function host(): &str { return "linux-x64" }
+
+@os("linux")
+@arch("x86")
+function host(): &str { return "linux-x86" }
+
+@os("linux")
+@arch("arm64")
+function host(): &str { return "linux-arm64" }
+
+@os("macos")
+@arch("arm64")
+function host(): &str { return "macos-arm64" }
+
+@os("macos")
+@arch("x86_64")
+function host(): &str { return "macos-x64" }
+
+// What happened to one system, for the summary.
+struct Outcome {
+    system: string
+    note: string
+    failed: bool
+}
+
+function main() {
+    let args = process.args()
+    var targets: List[string] = List.new()
+    var skipTests = false
+    var quick = false
+    var i: usize = 1
+    while i < args.len() {
+        let a = args.at(i)
+        if a == "--target" && i + 1 < args.len() {
+            i += 1
+            addTargets(&mut targets, args.at(i))
+        } else if text.startsWith(a, "--target=") {
+            addTargets(&mut targets, &a[9..])
+        } else if a == "--skip-tests" {
+            skipTests = true
+        } else if a == "--quick" {
+            quick = true
+        } else {
+            eprintln("build: unknown option `{a}`; use --target SYSTEMS|all, --skip-tests, --quick")
+            process.exit(2)
+        }
+        i += 1
+    }
+    for t in targets {
+        if index(t.text()) == SYSTEMS.len() {
+            eprintln("build: unknown system `{t}`; the systems: windows-x64, windows-x86, linux-x64, linux-x86, linux-arm64, macos-arm64, macos-x64, or all")
+            process.exit(2)
+        }
+    }
+    if quick && targets.len() > 0 {
+        eprintln("build: --quick builds only stage1, for this computer: leave out --target")
+        process.exit(2)
+    }
+    let failed = run(&targets, skipTests, quick) or err {
+        eprintln("build: {err.message}")
+        process.exit(1)
+    }
+    if failed { process.exit(1) }
+}
+
+// Adds "a,b,c" or "all" to `targets` (this computer and repeats are left out).
+function addTargets(targets: &mut List[string], list: &str) {
+    for part in text.split(list, ",") {
+        let name = text.trim(part)
+        if name == "all" {
+            for s in SYSTEMS { addTargets(targets, s) }
+            continue
+        }
+        if name.len() == 0 || name == host() { continue }
+        var seen = false
+        for t in targets {
+            if t.text() == name { seen = true }
+        }
+        if !seen { targets.push(string.from(name)) }
+    }
+}
+
+// The position of `system` in SYSTEMS (SYSTEMS.len() if it is not there).
+function index(system: &str): usize {
+    for k in 0..SYSTEMS.len() {
+        if SYSTEMS[k] == system { return k }
+    }
+    return SYSTEMS.len()
+}
+
+function exeName(system: &str): &str {
+    return if text.startsWith(system, "windows") { "bnl.exe" } else { "bnl" }
+}
+
+function libName(system: &str): &str {
+    if text.startsWith(system, "windows") { return "bnl-backend.dll" }
+    if text.startsWith(system, "macos") { return "libbnl-backend.dylib" }
+    return "libbnl-backend.so"
+}
+
+function ldName(system: &str): &str {
+    return if text.startsWith(system, "windows") { "bnl-ld.exe" } else { "bnl-ld" }
+}
+
+// Builds; true if a test failed.
+function run(targets: &List[string], skipTests: bool, quick: bool): bool! {
+    if !fs.exists("src/compiler/main.bnl") { return error("run this from the repository (through scripts/build.ps1 or scripts/build.sh)") }
+    let me = host()
+
+    // The source must have LF line endings (docs/compiler/building.md, "Line endings").
+    for file in ["src/compiler/main.bnl", "src/library/prelude.bnl"] {
+        let source = fs.readFile(file)?
+        if text.contains(source.text(), "\r\n") {
+            return error("{file} has CRLF line endings, so bnl would not match the release.\nClone again with LF: git clone -c core.autocrlf=false <url> (docs/compiler/building.md, \"Line endings\")")
+        }
+    }
+
+    // The toolchain, from scripts/bootstrap.
+    let conf = fs.readFile("toolchain.conf")?
+    let stage0Version = value(conf.text(), "stage0.version")?
+    let backendVersion = value(conf.text(), "backend.version")?
+    let stage0 = "build/stage0/{stage0Version}/{exeName(me)}"
+    if !fs.isFile(stage0.text()) { return error("{stage0} is missing: run scripts/bootstrap first") }
+    var systems: List[&str] = List.new()
+    systems.push(me)
+    for t in targets { systems.push(t.text()) }
+    for s in systems {
+        for f in [libName(s), ldName(s)] {
+            let file = "build/backend/{backendVersion}/{s}/{f}"
+            if !fs.isFile(file.text()) {
+                var hint = string.from("scripts/bootstrap")
+                if s != me { hint.push(" --target {s}") }
+                return error("{file} is missing: run {hint} first (it downloads what toolchain.conf names)")
+            }
+        }
+    }
+    println("build: stage0 is bnl {stage0Version}, bnl-backend {backendVersion}; this computer: {me}")
+
+    // The library built into bnl (src/compiler/resolve/library_files.bnl), made from src/library/.
+    step("embedding src/library/ (stage0)", stage0.text(),
+             &["run", "--color=never", "tools/embed_library.bnl", "--", "src/library", "src/compiler/resolve/library_files.bnl"])?
+
+    // stage1 -> stage2 -> stage3, for this computer.
+    let last = if quick { 1 } else { 3 }
+    var previous = string.from(stage0.text())
+    for n in 1..last + 1 {
+        let out = stageDir(n, me, backendVersion.text())?
+        let exe = "{out}/{exeName(me)}"
+        step("stage{n} (built by stage{n - 1})", previous.text(),
+                 &["build", "--release", "--color=never", "-o", exe.text(), "src/compiler/main.bnl"])?
+        previous = exe
+    }
+    if !quick {
+        let two = "build/stage2/{me}/{exeName(me)}"
+        let three = "build/stage3/{me}/{exeName(me)}"
+        let a = fs.readBytes(two.text())?
+        let b = fs.readBytes(three.text())?
+        if !same(a.items(), b.items()) {
+            return error("stage2 and stage3 differ: the compiler does not reproduce itself")
+        }
+        println("build: stage2 == stage3 (identical {exeName(me)})")
+    }
+
+    // stage2 for the other systems, built by this computer's stage2.
+    let stage = if quick { 1 } else { 2 }
+    let compiler = "build/stage{stage}/{me}/{exeName(me)}"
+    for t in targets {
+        let s = t.text()
+        let out = stageDir(2, s, backendVersion.text())?
+        let exe = "{out}/{exeName(s)}"
+        step("stage2 for {s}", compiler.text(),
+                 &["build", "--release", "--color=never", "--target", TARGETS[index(s)], "-o", exe.text(), "src/compiler/main.bnl"])?
+    }
+
+    // The tests, with this computer's stage2 (the other systems are tested on their own).
+    var outcomes: List[Outcome] = List.new()
+    for s in systems {
+        var note = string.from("built; test it on {s}")
+        var bad = false
+        if s == me {
+            if skipTests {
+                note = string.from("built, not tested (--skip-tests)")
+            } else {
+                let bnl = "build/stage{stage}/{s}/{exeName(s)}"
+                for program in ["tools/test.bnl", "tools/test_packages.bnl"] {
+                    println("build: {program} with {bnl}")
+                    let code = process.call(bnl.text(), &["run", "--color=never", program, "--", "--bin", bnl.text()])?
+                    if code != 0 { bad = true }
+                }
+                note = string.from(if bad { "tests FAILED" } else { "tests passed" })
+            }
+        }
+        outcomes.push(Outcome { system: string.from(s), note, failed: bad })
+    }
+
+    var failed = false
+    println("\nbuild: done")
+    for o in outcomes {
+        let dir = "build/stage{stage}/{o.system}/"
+        println("  {o.system.text():<12} {dir.text():<26} {o.note.text()}")
+        if o.failed { failed = true }
+    }
+    return failed
+}
+
+// build/stage<n>/<system>/, with the bnl-backend files bnl needs next to it.
+function stageDir(n: i32, system: &str, backendVersion: &str): string! {
+    let dir = "build/stage{n}/{system}"
+    fs.createDirAll(dir.text())?
+    for f in [libName(system), ldName(system)] {
+        let from = "build/backend/{backendVersion}/{system}/{f}"
+        let to = "{dir}/{f}"
+        copyFile(from.text(), to.text())?
+    }
+    return dir
+}
+
+// Prints `what`, runs `program` on this console and stops if it fails.
+function step(what: &str, program: &str, args: &[]&str): ! {
+    println("build: {what}")
+    let code = process.call(program, args)?
+    if code != 0 { return error("failed: {what} (exit code {code})") }
+}
+
+// The value of `key = value` in toolchain.conf.
+function value(conf: &str, key: &str): string! {
+    for line in text.lines(conf) {
+        let l = text.trim(line)
+        if text.startsWith(l, "#") { continue }
+        if let eq = text.find(l, "=") {
+            if text.trim(&l[0..eq]) == key { return string.from(text.trim(&l[eq + 1..])) }
+        }
+    }
+    return error("toolchain.conf has no `{key}`")
+}
+
+function same(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        if a[k] != b[k] { return false }
+    }
+    return true
+}
+
+// Copies a file (on Linux and macOS keeping its mode: bnl-ld must stay a program).
+@os("windows")
+function copyFile(from: &str, to: &str): ! {
+    let data = fs.readBytes(from)?
+    fs.writeBytes(to, data.items())?
+}
+
+@os("linux")
+function copyFile(from: &str, to: &str): ! {
+    let code = process.call("/bin/cp", &["-p", from, to])?
+    if code != 0 { return error("cannot copy {from} to {to}") }
+}
+
+@os("macos")
+function copyFile(from: &str, to: &str): ! {
+    let code = process.call("/bin/cp", &["-p", from, to])?
+    if code != 0 { return error("cannot copy {from} to {to}") }
+}

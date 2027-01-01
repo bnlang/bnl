@@ -1,0 +1,269 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The systems bnl compiles for, as data: Windows (x86_64, x86), Linux (x86_64, x86, arm64;
+// static, no C library), macOS (arm64, x86_64; through libSystem), wasm32-wasi, and
+// microcontrollers with no system (Cortex-M, RISC-V, AVR). A chip (`--target rp2040`) is a
+// family with its memory and start-up parts, from a package's chip file (see chipTarget).
+
+import core.text
+
+public struct Target {
+    public name: &str      // as given to --target: "x86_64-windows"
+    public triple: &str    // LLVM's name: "x86_64-pc-windows-msvc"
+    public cpu: &str       // the baseline processor
+    public features: &str  // LLVM's processor features ("+m,+c"), or ""
+    public moreFeatures: &str // a chip's own, added to them ("+f,+zba"), or ""
+    public arch: &str      // "x86_64", "x86", "arm64", "arm" (Cortex-M), "riscv32", "avr" or "wasm32"
+    public pointerBits: u32 // 64, or 32: the size of usize, isize and addresses
+    public os: &str        // "windows", "linux", "macos", "wasi" or "none" (`@os("...")`)
+    public exeSuffix: &str // ".exe" or ""
+    public objSuffix: &str // ".obj" or ".o"
+    // A microcontroller's chip (a chip file), else all "" and 0:
+    public chip: &str      // its name ("rp2040", `@chip("...")`), or "" (QEMU, a board with a debugger)
+    public flash: &str     // where its program goes, "ADDRESS:SIZE" (--flash)
+    public ram: &str       // its RAM, "ADDRESS:SIZE" (--ram)
+    public assembly: &str  // more start-up code: what goes first in flash (`.head`), ...
+    public output: &str    // "elf", "bin", "uf2" or "esp" (an ESP32 image)
+    public outputId: u32   // the UF2 family, or the ESP32 chip id
+    // a loader puts the whole program in RAM (ESP32): no copying at the start
+    public loaded: bool
+    // RISC-V: a vector table of addresses (mtvec mode 3: WCH's chips), not jumps
+    public vectorAddresses: bool
+    // how `bnl run` starts it: "qemu", "drive NAME", "stm32", "command PROGRAM ARGS"
+    public run: &str
+
+    public function isWindows(self): bool { return self.os == "windows" }
+    public function isMacos(self): bool { return self.os == "macos" }
+    public function isLinux(self): bool { return self.os == "linux" }
+    public function isNone(self): bool { return self.os == "none" } // a microcontroller
+    // Cortex-M0, M0+
+    public function isArmV6m(self): bool { return text.startsWith(self.triple, "thumbv6m") }
+    public function isRiscv(self): bool { return self.arch == "riscv32" }
+    public function isAvr(self): bool { return self.arch == "avr" }
+    public function isWasm(self): bool { return self.os == "wasi" } // WebAssembly with WASI
+}
+
+function system(name: &str, triple: &str, cpu: &str, arch: &str, bits: u32, os: &str, exe: &str, obj: &str): Target {
+    return Target { name, triple, cpu, features: "", arch, pointerBits: bits, os, exeSuffix: exe, objSuffix: obj,
+                    chip: "", flash: "", ram: "", assembly: "", output: "", outputId: 0, loaded: false,
+                    vectorAddresses: false, run: "", moreFeatures: "" }
+}
+
+// A microcontroller family: its default memory is QEMU's board for it (`bnl run`).
+function family(name: &str, triple: &str, cpu: &str, features: &str, arch: &str, flash: &str, ram: &str): Target {
+    return Target { name, triple, cpu, features, arch, pointerBits: 32, os: "none", exeSuffix: ".elf", objSuffix: ".o",
+                    chip: "", flash, ram, assembly: "", output: "elf", outputId: 0, loaded: false,
+                    vectorAddresses: false, run: "qemu", moreFeatures: "" }
+}
+
+public function findTarget(name: &str): Target? {
+    if name == "x86_64-windows" { return system(name, "x86_64-pc-windows-msvc", "x86-64", "x86_64", 64, "windows", ".exe", ".obj") }
+    // Pentium 4 and later (SSE2)
+    if name == "x86-windows" { return system(name, "i686-pc-windows-msvc", "pentium4", "x86", 32, "windows", ".exe", ".obj") }
+    if name == "x86_64-linux" { return system(name, "x86_64-unknown-linux-gnu", "x86-64", "x86_64", 64, "linux", "", ".o") }
+    if name == "x86-linux" { return system(name, "i686-unknown-linux-gnu", "pentium4", "x86", 32, "linux", "", ".o") }
+    // ARMv8.0 and later (Cortex-A53, A72, A76, Neoverse)
+    if name == "arm64-linux" { return system(name, "aarch64-unknown-linux-gnu", "generic", "arm64", 64, "linux", "", ".o") }
+    if name == "arm64-macos" { return system(name, "arm64-apple-macosx11.0.0", "apple-m1", "arm64", 64, "macos", "", ".o") }
+    if name == "x86_64-macos" { return system(name, "x86_64-apple-macosx10.15.0", "x86-64", "x86_64", 64, "macos", "", ".o") }
+    // WebAssembly for WASI (preview 1): run by wasmtime or any WASI runtime
+    if name == "wasm32-wasi" { return system(name, "wasm32-unknown-wasi", "generic", "wasm32", 32, "wasi", ".wasm", ".o") }
+    // Floating point in software on all of them (the FPUs of the M4, M7 and M33 are not used).
+    // ARMv6-M: fewer instructions (no division, no atomics); QEMU: the micro:bit (16 KB of RAM)
+    if name == "thumbv6m-none" { return family(name, "thumbv6m-none-eabi", "cortex-m0plus", "", "arm", "0x00000000:256K", "0x20000000:16K") }
+    // QEMU: MPS2 boards (AN385: a Cortex-M3, AN386: M4, AN505: M33), 4 MB at 0x0 and 0x20000000
+    if name == "thumbv7m-none" { return family(name, "thumbv7m-none-eabi", "cortex-m3", "", "arm", "0x00000000:256K", "0x20000000:64K") }
+    if name == "thumbv7em-none" { return family(name, "thumbv7em-none-eabi", "generic", "", "arm", "0x00000000:256K", "0x20000000:64K") }
+    if name == "thumbv8m.main-none" { return family(name, "thumbv8m.main-none-eabi", "cortex-m33", "-fpregs,-mve,-dsp", "arm", "0x10000000:256K", "0x38000000:64K") }
+    // QEMU: the `virt` board (RAM at 0x80000000)
+    if name == "riscv32imc-none" { return family(name, "riscv32-unknown-none-elf", "generic-rv32", "+m,+c,+zicsr,+zifencei", "riscv32", "0x80000000:1M", "0x80100000:1M") }
+    if name == "riscv32imac-none" { return family(name, "riscv32-unknown-none-elf", "generic-rv32", "+m,+a,+c,+zicsr,+zifencei", "riscv32", "0x80000000:1M", "0x80100000:1M") }
+    if name == "riscv32ec-none" { return family(name, "riscv32-unknown-none-elf", "generic-rv32", "+e,+c,+zicsr,+zifencei", "riscv32", "0x80000000:1M", "0x80100000:1M") }
+    // 8-bit AVR (16-bit addresses: usize is 16 bits); QEMU: the Arduino Mega's ATmega1280
+    // (128 KB of flash, 8 KB of RAM at 0x200, seen at 0x800200 in the program's file). (Not
+    // the ATmega2560: with its 3-byte return addresses LLVM reads arguments on the stack wrong.)
+    if name == "avr-none" {
+        var t = family(name, "avr-unknown-unknown", "atmega1280", "", "avr", "0x00000000:128K", "0x00800200:8K")
+        t.pointerBits = 16
+        return t
+    }
+    return null
+}
+
+public const TARGET_NAMES = " x86_64-windows x86-windows x86_64-linux x86-linux arm64-linux arm64-macos x86_64-macos wasm32-wasi thumbv6m-none thumbv7m-none thumbv7em-none thumbv8m.main-none riscv32imc-none riscv32imac-none riscv32ec-none avr-none"
+
+// A chip from its chip file `source` (`name`.chip, from a package's chips/ folder), with
+// `assembly`: the file its `assembly` line names, read. A chip file is `key = value` lines
+// (`#` starts a comment):
+//
+//     family = thumbv6m-none        # a microcontroller target above
+//     cpu = cortex-m0plus           # (if not the family's) LLVM's name of the processor
+//     features = +f,+zba            # instructions it has beyond the family's (LLVM's names)
+//     flash = 0x10000000:2048K      # where the program goes (ADDRESS:SIZE; --flash)
+//     ram = 0x20000000:264K         # the RAM (--ram)
+//     assembly = rp2040.s           # more start-up code, next to the chip file (optional):
+//                                   # `.head` goes first in flash, `.after_vectors` after the
+//                                   # vector table; a `bnl_chip_start` function runs first
+//     output = uf2 0xe48bff56       # elf (default), bin (flash's bytes from its start),
+//                                   # uf2 FAMILY, or esp CHIP-ID (an ESP32 image, put in RAM)
+//     vectors = addresses           # RISC-V: the vector table holds addresses (mtvec mode 3,
+//                                   # as WCH's chips have it), not jumps (the default)
+//     run = drive RPI-RP2           # qemu, drive NAME (a USB drive to copy the file to), stm32
+//                                   # (STM32CubeProgrammer or dfu-util), or command PROGRAM ARGS
+//                                   # ({file}: the program's file)
+//
+// The text the Target keeps is `source`'s and `assembly`'s. An error message on a bad file.
+public function chipTarget(name: &str, source: &str, assembly: &str): Target! {
+    var t = family("", "", "", "", "", "", "")
+    var found = false
+    for line in text.split(source, "\n") {
+        var l = line
+        if let hash = text.find(l, "#") { l = &l[0..hash] }
+        l = text.trim(l)
+        if l.len() == 0 { continue }
+        let eq = text.find(l, "=") or { return error("`{l}`: a chip file has `key = value` lines") }
+        let key = text.trim(&l[0..eq])
+        let value = text.trim(&l[eq + 1..])
+        if key == "family" {
+            let f = findTarget(value) or { return error("unknown family `{value}`") }
+            if !f.isNone() { return error("`{value}` is not a microcontroller family") }
+            let keep = t
+            t = f
+            if keep.cpu.len() > 0 { t.cpu = keep.cpu }
+            t.moreFeatures = keep.moreFeatures
+            if keep.flash.len() > 0 { t.flash = keep.flash }
+            if keep.ram.len() > 0 { t.ram = keep.ram }
+            t.output = keep.output
+            t.outputId = keep.outputId
+            t.loaded = keep.loaded
+            t.vectorAddresses = keep.vectorAddresses
+            t.run = keep.run
+            found = true
+        } else if key == "cpu" { t.cpu = value
+        } else if key == "features" { t.moreFeatures = value
+        } else if key == "flash" { t.flash = value
+        } else if key == "ram" { t.ram = value
+        } else if key == "assembly" { // read by the caller
+        } else if key == "output" {
+            let words = text.split(value, " ")
+            let kind = words.at(0)
+            if kind != "elf" && kind != "bin" && kind != "uf2" && kind != "esp" { return error("unknown output `{kind}`: elf, bin, uf2 FAMILY or esp CHIP-ID") }
+            t.output = kind
+            if kind == "uf2" || kind == "esp" {
+                if words.len() < 2 { return error("`output = {kind}` needs a number: `output = {kind} {if kind == "uf2" { "0xe48bff56" } else { "5" }}`") }
+                t.outputId = number(words.at(1)) or { return error("`{words.at(1)}` is not a number") }
+                t.loaded = kind == "esp"
+            }
+        } else if key == "vectors" {
+            if value != "jumps" && value != "addresses" { return error("`vectors = {value}`: jumps (the default) or addresses") }
+            t.vectorAddresses = value == "addresses"
+        } else if key == "run" {
+            t.run = value
+        } else {
+            return error("unknown key `{key}`: family, cpu, features, flash, ram, assembly, output, vectors, run")
+        }
+    }
+    if !found { return error("it has no `family = ...` line") }
+    t.name = name
+    t.chip = name
+    t.assembly = assembly
+    if t.output.len() == 0 { t.output = "elf" }
+    t.exeSuffix = if t.output == "elf" { ".elf" } else if t.output == "bin" { ".bin" } else if t.output == "uf2" { ".uf2" } else { ".bin" }
+    if t.run.len() == 0 { t.run = "qemu" }
+    return t
+}
+
+// The file a chip file's `assembly = FILE` line names, or "".
+public function chipAssemblyFile(source: &str): &str {
+    for line in text.split(source, "\n") {
+        var l = line
+        if let hash = text.find(l, "#") { l = &l[0..hash] }
+        let eq = text.find(l, "=") or { continue }
+        if text.trim(&l[0..eq]) == "assembly" { return text.trim(&l[eq + 1..]) }
+    }
+    return ""
+}
+
+// "0x1A", "26": the number.
+function number(s: &str): u32? {
+    var n: u32 = 0
+    if text.startsWith(s, "0x") || text.startsWith(s, "0X") {
+        if s.len() == 2 { return null }
+        for b in (&s[2..]).bytes() {
+            let d: u32 = if b >= '0' as u8 && b <= '9' as u8 { (b - '0' as u8) as u32 }
+                         else if b >= 'a' as u8 && b <= 'f' as u8 { (b - 'a' as u8 + 10) as u32 }
+                         else if b >= 'A' as u8 && b <= 'F' as u8 { (b - 'A' as u8 + 10) as u32 } else { return null }
+            n = n.wrappingMul(16).wrappingAdd(d)
+        }
+        return n
+    }
+    if s.len() == 0 { return null }
+    for b in s.bytes() {
+        if b < '0' as u8 || b > '9' as u8 { return null }
+        n = n.wrappingMul(10).wrappingAdd((b - '0' as u8) as u32)
+    }
+    return n
+}
+
+// The system bnl runs on.
+public function hostTarget(): Target {
+    return findTarget(hostName()) or {
+        system("", "", "", "", 64, "", "", "")
+    }
+}
+
+// The processors `--cpu` takes for an architecture (LLVM's names), with `native`.
+public function cpuNames(arch: &str): &str {
+    if arch == "x86_64" || arch == "x86" {
+        return "native x86-64 x86-64-v2 x86-64-v3 x86-64-v4 core2 nehalem sandybridge haswell broadwell skylake skylake-avx512 cascadelake icelake-client icelake-server tigerlake alderlake raptorlake meteorlake arrowlake lunarlake sapphirerapids emeraldrapids graniterapids znver1 znver2 znver3 znver4 znver5"
+    }
+    if arch == "arm64" {
+        return "native generic cortex-a53 cortex-a55 cortex-a57 cortex-a72 cortex-a73 cortex-a75 cortex-a76 cortex-a77 cortex-a78 cortex-a510 cortex-a710 cortex-a715 cortex-a720 cortex-x1 cortex-x2 cortex-x3 cortex-x4 neoverse-n1 neoverse-n2 neoverse-v1 neoverse-v2 apple-m1 apple-m2 apple-m3 apple-m4"
+    }
+    return ""
+}
+
+public function knownCpu(arch: &str, name: &str): bool {
+    for n in text.split(cpuNames(arch), " ") {
+        if n == name { return true }
+    }
+    return false
+}
+
+// Can a program built for `target` run on this computer? (64-bit Windows and Linux run
+// 32-bit programs.)
+public function runsHere(target: &Target): bool {
+    let host = hostTarget()
+    return target.name == host.name || (target.name == "x86-windows" && host.name == "x86_64-windows") ||
+           (target.name == "x86-linux" && host.name == "x86_64-linux")
+}
+
+// The system bnl itself runs on: the default target.
+@os("windows")
+@arch("x86_64")
+function hostName(): &str { return "x86_64-windows" }
+
+@os("windows")
+@arch("x86")
+function hostName(): &str { return "x86-windows" }
+
+@os("linux")
+@arch("x86_64")
+function hostName(): &str { return "x86_64-linux" }
+
+@os("linux")
+@arch("x86")
+function hostName(): &str { return "x86-linux" }
+
+@os("linux")
+@arch("arm64")
+function hostName(): &str { return "arm64-linux" }
+
+@os("macos")
+@arch("arm64")
+function hostName(): &str { return "arm64-macos" }
+
+@os("macos")
+@arch("x86_64")
+function hostName(): &str { return "x86_64-macos" }

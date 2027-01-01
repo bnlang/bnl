@@ -1,0 +1,21 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Part of a program `bnl test` builds: which `@test` function it runs. `bnl test` starts the
+// program once per test, with the test's number in BNL_TEST, so a test that stops (a failed
+// `assert`, a panic) does not stop the others.
+
+import std.env
+
+// The number of the test to run; none (the program was not started by `bnl test`): u32's largest.
+public function testIndex(): u32 {
+    if let v = env.get("BNL_TEST") {
+        var n: u32 = 0
+        for b in v.bytes() {
+            if b < '0' as u8 || b > '9' as u8 { return 4294967295 }
+            n = n * 10 + (b - '0' as u8) as u32
+        }
+        return n
+    }
+    return 4294967295
+}

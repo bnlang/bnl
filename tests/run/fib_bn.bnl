@@ -1,0 +1,10 @@
+// exit: 55
+// fib.bnl in Bangla.
+
+ফাংশন main(): i32 {
+    ফেরত fib(১০)
+}
+
+ফাংশন fib(n: i32): i32 {
+    ফেরত যদি n < ২ { n } নাহলে { fib(n - ১) + fib(n - ২) }
+}

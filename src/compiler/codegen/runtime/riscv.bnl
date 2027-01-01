@@ -1,0 +1,491 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The start code and runtime pieces for RISC-V microcontrollers: assembly that codegen.bnl
+// adds to each program.
+
+// RISC-V (riscv32...-none), no operating system: the start code, as CORTEX_M_RUNTIME. Only
+// the registers x0 to x15 are used, so that it is the same for RV32E (16 registers). Traps
+// go through bnl_vectors (vectored mode: exceptions to the first entry, interrupt N to entry
+// N). The rest is what LLVM's code calls on RV32: memcpy, memset, and the multiplications and
+// divisions the processor lacks (32-bit ones without the M extension, 64-bit divisions).
+public const RISCV_RUNTIME = "
+    # first in flash: where the processor (or QEMU) starts
+    .section .head,\"ax\",@progbits
+    .option push
+    .option norvc
+    j bnl_reset
+    .option pop
+
+    .text
+    .globl bnl_reset
+    .type bnl_reset,@function
+bnl_reset:
+    la sp, __stack_top
+    la t0, bnl_vectors
+    ori t0, t0, 1
+    csrw mtvec, t0
+    la a0, __data_start
+    la a1, __data_end
+    la a2, __data_load
+1:
+    bgeu a0, a1, 2f
+    lw a3, 0(a2)
+    sw a3, 0(a0)
+    addi a0, a0, 4
+    addi a2, a2, 4
+    j 1b
+2:
+    la a0, __bss_start
+    la a1, __bss_end
+3:
+    bgeu a0, a1, 4f
+    sw zero, 0(a0)
+    addi a0, a0, 4
+    j 3b
+4:
+    .weak bnl_chip_start
+    lui a0, %hi(bnl_chip_start)    # the chip package's set-up, if any
+    addi a0, a0, %lo(bnl_chip_start)
+    beqz a0, 6f
+    jalr a0
+6:
+    csrsi mstatus, 8               # interrupts on, as on Cortex-M (each kind still off in mie)
+    call __bnl_entry
+    j bnl_exit
+
+    # An exception (a runtime check's `unimp`, a bad memory access): exit code 132.
+    .type bnl_fault,@function
+bnl_fault:
+    la sp, __stack_top
+    li a0, 132
+    j bnl_exit
+
+    # An interrupt without an `@interrupt` function: exit code 134.
+    .type bnl_unexpected,@function
+bnl_unexpected:
+    la sp, __stack_top
+    li a0, 134
+    j bnl_exit
+
+    .globl bnl_console_state
+bnl_console_state:
+    la a0, bnl_console
+    ret
+    .globl bnl_heap_state
+bnl_heap_state:
+    la a0, bnl_heap
+    ret
+    .globl bnl_heap_start
+bnl_heap_start:
+    la a0, __heap_start
+    ret
+    .globl bnl_heap_end
+bnl_heap_end:
+    la a0, __heap_end
+    ret
+    .globl bnl_wait_for_interrupt
+bnl_wait_for_interrupt:
+    wfi
+    ret
+    .globl bnl_enable_interrupts
+bnl_enable_interrupts:
+    csrsi mstatus, 8
+    ret
+    .globl bnl_disable_interrupts
+bnl_disable_interrupts:
+    csrci mstatus, 8
+    ret
+    # bnl_interrupts_save(): holds interrupts back; gives what mstatus.MIE was (for restore).
+    .globl bnl_interrupts_save
+bnl_interrupts_save:
+    csrrci a0, mstatus, 8
+    andi a0, a0, 8
+    ret
+    .globl bnl_interrupts_restore
+bnl_interrupts_restore:
+    csrs mstatus, a0
+    ret
+    .globl bnl_barrier
+bnl_barrier:
+    fence
+    fence.i
+    ret
+    .globl bnl_riscv_mie_set
+bnl_riscv_mie_set:
+    csrs mie, a0
+    ret
+    .globl bnl_riscv_mie_clear
+bnl_riscv_mie_clear:
+    csrc mie, a0
+    ret
+    .globl bnl_riscv_cycles
+bnl_riscv_cycles:
+    csrr a0, mcycle
+    ret
+
+    # memmove / memcpy(to, from, count): words when both are aligned, else bytes; from the
+    # end when `to` is above `from` and they overlap.
+    .section .text.memmove,\"ax\",@progbits
+    .globl memmove
+    .globl memcpy
+memmove:
+memcpy:
+    mv a3, a0
+    sub a4, a0, a1
+    bltu a4, a2, 5f
+    or a4, a0, a1
+    andi a4, a4, 3
+    bnez a4, 2f
+    li a5, 4
+1:
+    bltu a2, a5, 2f
+    lw a4, 0(a1)
+    sw a4, 0(a3)
+    addi a1, a1, 4
+    addi a3, a3, 4
+    addi a2, a2, -4
+    j 1b
+2:
+    beqz a2, 9f
+    lbu a4, 0(a1)
+    sb a4, 0(a3)
+    addi a1, a1, 1
+    addi a3, a3, 1
+    addi a2, a2, -1
+    j 2b
+5:
+    add a1, a1, a2
+    add a3, a3, a2
+6:
+    beqz a2, 9f
+    addi a1, a1, -1
+    addi a3, a3, -1
+    lbu a4, 0(a1)
+    sb a4, 0(a3)
+    addi a2, a2, -1
+    j 6b
+9:
+    ret
+
+    # memset(to, byte, count)
+    .section .text.memset,\"ax\",@progbits
+    .globl memset
+memset:
+    mv a3, a0
+1:
+    beqz a2, 9f
+    sb a1, 0(a3)
+    addi a3, a3, 1
+    addi a2, a2, -1
+    j 1b
+9:
+    ret
+
+    # a0 * a1 (32 bits), without the M extension
+    .section .text.__mulsi3,\"ax\",@progbits
+    .globl __mulsi3
+__mulsi3:
+    mv a2, a0
+    li a0, 0
+1:
+    andi a3, a1, 1
+    beqz a3, 2f
+    add a0, a0, a2
+2:
+    srli a1, a1, 1
+    slli a2, a2, 1
+    bnez a1, 1b
+    ret
+
+    # a0 / a1 (unsigned, 32 bits); the remainder in a1
+    .section .text.__udivsi3,\"ax\",@progbits
+    .globl __udivsi3
+__udivsi3:
+    mv a2, a1
+    mv a1, a0
+    li a0, -1
+    beqz a2, 5f
+    li a3, 1
+    bgeu a2, a1, 2f
+1:
+    blez a2, 2f
+    slli a2, a2, 1
+    slli a3, a3, 1
+    bgtu a1, a2, 1b
+2:
+    li a0, 0
+3:
+    bltu a1, a2, 4f
+    sub a1, a1, a2
+    or a0, a0, a3
+4:
+    srli a3, a3, 1
+    srli a2, a2, 1
+    bnez a3, 3b
+5:
+    ret
+
+    .globl __umodsi3
+__umodsi3:
+    mv t0, ra
+    jal __udivsi3
+    mv a0, a1
+    jr t0
+
+    .globl __divsi3
+__divsi3:
+    mv t0, ra
+    li t1, 0
+    bgez a0, 1f
+    neg a0, a0
+    xori t1, t1, 1
+1:
+    bgez a1, 2f
+    neg a1, a1
+    xori t1, t1, 1
+2:
+    jal __udivsi3
+    beqz t1, 3f
+    neg a0, a0
+3:
+    jr t0
+
+    .globl __modsi3
+__modsi3:
+    mv t0, ra
+    bgez a1, 1f
+    neg a1, a1
+1:
+    bgez a0, 2f
+    neg a0, a0
+    jal __udivsi3
+    neg a0, a1
+    jr t0
+2:
+    jal __udivsi3
+    mv a0, a1
+    jr t0
+
+    # a0:a1 * a2:a3 (64 bits, low word first), without the M extension
+    .section .text.__muldi3,\"ax\",@progbits
+    .globl __muldi3
+__muldi3:
+    li t1, 0
+    li t2, 0
+1:
+    or a4, a2, a3
+    beqz a4, 3f
+    andi a4, a2, 1
+    beqz a4, 2f
+    add t1, t1, a0
+    sltu a4, t1, a0
+    add t2, t2, a1
+    add t2, t2, a4
+2:
+    srli a4, a0, 31
+    slli a1, a1, 1
+    or a1, a1, a4
+    slli a0, a0, 1
+    slli a4, a3, 31
+    srli a2, a2, 1
+    or a2, a2, a4
+    srli a3, a3, 1
+    j 1b
+3:
+    mv a0, t1
+    mv a1, t2
+    ret
+
+    # 64-bit unsigned division of a0:a1 by a2:a3, one bit at a time: the quotient in a0:a1,
+    # the remainder in a4:a5
+    .macro BNL_UDIV64
+    li a4, 0
+    li a5, 0
+    li t0, 64
+1:
+    srli t2, a5, 31          # the remainder's top bit, shifted out below
+    srli t1, a4, 31
+    slli a5, a5, 1
+    or a5, a5, t1
+    srli t1, a1, 31
+    slli a4, a4, 1
+    or a4, a4, t1
+    srli t1, a0, 31
+    slli a1, a1, 1
+    or a1, a1, t1
+    slli a0, a0, 1
+    bnez t2, 3f
+    bltu a5, a3, 4f
+    bne a5, a3, 3f
+    bltu a4, a2, 4f
+3:
+    sltu t1, a4, a2
+    sub a4, a4, a2
+    sub a5, a5, a3
+    sub a5, a5, t1
+    ori a0, a0, 1
+4:
+    addi t0, t0, -1
+    bnez t0, 1b
+    .endm
+
+    .section .text.__udivdi3,\"ax\",@progbits
+    .globl __udivdi3
+__udivdi3:
+    BNL_UDIV64
+    ret
+
+    .section .text.__umoddi3,\"ax\",@progbits
+    .globl __umoddi3
+__umoddi3:
+    BNL_UDIV64
+    mv a0, a4
+    mv a1, a5
+    ret
+
+    # -(a0:a1)
+    .macro BNL_NEG64
+    snez t1, a0
+    neg a0, a0
+    neg a1, a1
+    sub a1, a1, t1
+    .endm
+
+    .section .text.__divdi3,\"ax\",@progbits
+    .globl __divdi3
+__divdi3:
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    sw s0, 8(sp)
+    li s0, 0
+    bgez a1, 1f
+    BNL_NEG64
+    xori s0, s0, 1
+1:
+    bgez a3, 2f
+    mv a4, a0
+    mv a5, a1
+    mv a0, a2
+    mv a1, a3
+    BNL_NEG64
+    mv a2, a0
+    mv a3, a1
+    mv a0, a4
+    mv a1, a5
+    xori s0, s0, 1
+2:
+    call __udivdi3
+    beqz s0, 3f
+    BNL_NEG64
+3:
+    lw ra, 12(sp)
+    lw s0, 8(sp)
+    addi sp, sp, 16
+    ret
+
+    .section .text.__moddi3,\"ax\",@progbits
+    .globl __moddi3
+__moddi3:
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    sw s0, 8(sp)
+    li s0, 0
+    bgez a1, 1f
+    BNL_NEG64
+    li s0, 1
+1:
+    bgez a3, 2f
+    mv a4, a0
+    mv a5, a1
+    mv a0, a2
+    mv a1, a3
+    BNL_NEG64
+    mv a2, a0
+    mv a3, a1
+    mv a0, a4
+    mv a1, a5
+2:
+    call __umoddi3
+    beqz s0, 3f
+    BNL_NEG64
+3:
+    lw ra, 12(sp)
+    lw s0, 8(sp)
+    addi sp, sp, 16
+    ret
+
+    .bss
+    .p2align 2
+bnl_console:
+    .zero 8
+bnl_heap:
+    .zero 8
+    .text
+"
+
+// RISC-V in QEMU: bnl_exit and bnl_semihost (printing) through semihosting: the call is
+// `ebreak` between these two instructions, uncompressed.
+public const RISCV_SEMIHOSTING = "
+    .text
+    .globl bnl_exit
+bnl_exit:
+    addi sp, sp, -16
+    li a1, 0x20026
+    sw a1, 0(sp)
+    sw a0, 4(sp)
+    li a0, 0x20
+    mv a1, sp
+    jal bnl_semihost
+5:
+    wfi
+    j 5b
+
+    .globl bnl_semihost
+    .p2align 4
+bnl_semihost:
+    .option push
+    .option norvc
+    slli zero, zero, 0x1f
+    ebreak
+    srai zero, zero, 7
+    .option pop
+    ret
+"
+
+// RISC-V on a board: as BOARD_PARTS.
+public const RISCV_BOARD_PARTS = "
+    .text
+    .globl bnl_exit
+bnl_exit:
+    csrci mstatus, 8
+5:
+    wfi
+    j 5b
+
+    .weak bnl_console_write
+    .globl bnl_semihost
+bnl_semihost:
+    li a2, 5
+    bne a0, a2, 1f
+    lui a2, %hi(bnl_console_write)
+    addi a2, a2, %lo(bnl_console_write)
+    beqz a2, 1f
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    lw a0, 4(a1)
+    lw a1, 8(a1)
+    jalr a2
+    lw ra, 12(sp)
+    addi sp, sp, 16
+1:
+    li a0, 0
+    ret
+"
+
+public const RISCV_NO_RANDOM = "
+    .text
+bnl_random_fill:
+    li a0, 0
+    ret
+"

@@ -1,0 +1,521 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Parsing (app.parse.parser): the functions of Parser for items.
+
+import alloc.list { List }
+import app.basic.utf8 { decode, isIdentStart, isIdentContinue, normalizeIdentifier }
+import app.lex.token { TokenKind, attributeIndex, attributeEnglish }
+import app.lex.lexer { unescape }
+import app.ast.ast {
+    Word, WORD_ATTRIBUTE, TypeAliasDecl, Module, Span, Range, NONE, join, emptyRange, namedType,
+    newLocal, Attribute, Param, SelfKind, FunctionDecl, FieldDecl, VariantDecl, StructDecl,
+    ImportItem, ImportDecl, ConstDecl, CLOSURE_NONE,
+}
+import app.parse.parser { Parser, spanOf, store }
+
+implement Parser {
+    // ---- items ------------------------------------------------------------------------------
+
+    public function parseModule(mut self): Module {
+        var functions: List[u32] = List.new()
+        var consts: List[u32] = List.new()
+        var typeAliases: List[u32] = List.new()
+        var structs: List[u32] = List.new()
+        var interfaces: List[u32] = List.new()
+        var impls: List[u32] = List.new()
+        var imports: List[u32] = List.new()
+        for {
+            self.skipNewlines()
+            if self.at(TokenKind.Eof) { break }
+
+            let start = self.peekSpan()
+            if self.at(TokenKind.KwImport) || (self.at(TokenKind.KwPublic) && self.kind(1) == TokenKind.KwImport) {
+                // `public import`: importers see these names too
+                let reexport = self.eat(TokenKind.KwPublic)
+                let d = self.parseImport(start, reexport)
+                if d != NONE { imports.push(d) }
+                continue
+            }
+            let attrList = self.parseAttributes()
+            var intrinsic = false // @intrinsic: built into the compiler, no body
+            for a in attrList {
+                if self.ast.str(a.name) == "intrinsic" { intrinsic = true }
+            }
+            let attrs = store(&mut self.ast.attrs, attrList)
+            let isPublic = self.eat(TokenKind.KwPublic)
+            if self.at(TokenKind.KwExtern) {
+                self.advance()
+                // "js": the functions of a WebAssembly program's page, which also take text
+                self.externJs = self.at(TokenKind.StringLit) && self.peek(0).value.text() == "js"
+                if self.at(TokenKind.StringLit) && (self.peek(0).value.text() == "C" || self.externJs) {
+                    self.advance()
+                } else {
+                    self.errorExpected("`\"C\"` or `\"js\"` after `extern`")
+                    if self.at(TokenKind.StringLit) { self.advance() }
+                }
+                if !self.at(TokenKind.KwFunction) {
+                    self.errorExpected("`function` after `extern \"C\"`")
+                    self.recoverToLineEnd()
+                    self.externJs = false
+                    continue
+                }
+                let f = self.parseFunction(isPublic, start, true, false, attrs)
+                self.externJs = false
+                if f != NONE { functions.push(f) }
+                continue
+            }
+            if self.at(TokenKind.KwFunction) || self.asyncFunction() {
+                let isAsync = self.eat(TokenKind.KwAsync)
+                let f = self.parseFunction(isPublic, start, false, intrinsic, attrs)
+                if f != NONE {
+                    if isAsync { self.ast.functions.itemsMut()[f as usize].isAsync = true }
+                    functions.push(f)
+                }
+                continue
+            }
+            if self.at(TokenKind.KwInterface) {
+                let d = self.parseInterface(isPublic, start, attrs)
+                if d != NONE { interfaces.push(d) }
+                continue
+            }
+            if self.at(TokenKind.KwImplement) {
+                if isPublic { self.error(start, "`implement` blocks cannot be `public`") }
+                let d = self.parseImpl(start, attrs)
+                if d != NONE { impls.push(d) }
+                continue
+            }
+            if self.at(TokenKind.KwStruct) || self.at(TokenKind.KwEnum) {
+                let s = self.parseStruct(isPublic, start, attrs)
+                if s != NONE { structs.push(s) }
+                continue
+            }
+            if self.at(TokenKind.KwType) {
+                let d = self.parseTypeAlias(isPublic, start, attrs)
+                if d != NONE { typeAliases.push(d) }
+                continue
+            }
+            if self.at(TokenKind.KwConst) || self.at(TokenKind.KwStatic) {
+                let isStatic = self.at(TokenKind.KwStatic)
+                let c = self.parseConst(isPublic, start, attrs)
+                if c != NONE { consts.push(c) }
+                if !self.at(TokenKind.Newline) && !self.at(TokenKind.Semi) && !self.at(TokenKind.Eof) {
+                    self.errorExpected(if isStatic { "a line break after the static" } else { "a line break after the constant" })
+                    self.recoverToLineEnd()
+                }
+                continue
+            }
+            self.errorExpected("`function`, `struct`, `enum`, `interface`, `implement`, `type`, `const`, `static` or `extern`")
+            // Skip to the next line that could start an item.
+            self.recoverToLineEnd()
+            if self.at(TokenKind.RBrace) { self.advance() }
+        }
+        return Module {
+            functions: self.ast.list(functions), consts: self.ast.list(consts),
+            structs: self.ast.list(structs), interfaces: self.ast.list(interfaces),
+            impls: self.ast.list(impls), imports: self.ast.list(imports),
+            typeAliases: self.ast.list(typeAliases),
+        }
+    }
+
+    // type Name = T
+    function parseTypeAlias(mut self, isPublic: bool, start: Span, attrs: Range): u32 {
+        self.advance() // type
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected("a name for the type")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let nameSpan = self.peekSpan()
+        let name = self.takeName()
+        if self.at(TokenKind.LBracket) {
+            self.error(self.peekSpan(), "a type alias cannot have type parameters (yet)")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        if !self.expect(TokenKind.Eq, "`=` and the type, like `type Count = u32`") {
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let target = self.parseType()
+        if !self.at(TokenKind.Newline) && !self.at(TokenKind.Semi) && !self.at(TokenKind.Eof) {
+            self.errorExpected("a line break after the type")
+            self.recoverToLineEnd()
+        }
+        self.ast.typeAliases.push(TypeAliasDecl { span: join(start, self.prevSpan()), name, nameSpan, isPublic, attrs, target })
+        return self.ast.typeAliases.len() as u32 - 1
+    }
+
+    // import app.net.http [as h] [{ a, b as c }]   or   import "./file.bnl" [as f] [{ ... }]
+    function parseImport(mut self, start: Span, isPublic: bool): u32 {
+        self.advance() // import
+        var d = ImportDecl {
+            span: start, path: emptyRange(), file: 0, pathSpan: start, alias: 0, hasItems: false,
+            isPublic, items: emptyRange(),
+        }
+        let pstart = self.peekSpan()
+        if self.at(TokenKind.StringLit) {
+            let t = self.advance()
+            var file = unescape(t.value.text())
+            d.file = self.ast.intern(file.text())
+        } else if self.at(TokenKind.Ident) {
+            var path: List[u32] = List.new()
+            path.push(self.takeName())
+            while self.eat(TokenKind.Dot) {
+                if !self.at(TokenKind.Ident) {
+                    self.errorExpected("a module name after `.`")
+                    self.recoverToLineEnd()
+                    return NONE
+                }
+                path.push(self.takeName())
+            }
+            d.path = self.ast.list(path)
+        } else {
+            self.errorExpected("a module to import, like `app.utils` or `\"./utils.bnl\"`")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        d.pathSpan = join(pstart, self.prevSpan())
+        if self.eat(TokenKind.KwAs) {
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a name after `as`")
+                self.recoverToLineEnd()
+                return NONE
+            }
+            d.alias = self.takeName()
+        }
+        if self.at(TokenKind.LBrace) {
+            self.advance()
+            d.hasItems = true
+            var items: List[ImportItem] = List.new()
+            for {
+                while self.at(TokenKind.Newline) || self.at(TokenKind.Comma) { self.advance() }
+                if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+                if !self.at(TokenKind.Ident) {
+                    self.errorExpected("a name to import")
+                    self.recoverToLineEnd()
+                    break
+                }
+                var item = ImportItem { name: 0, span: self.peekSpan(), alias: 0 }
+                item.name = self.takeName()
+                if self.eat(TokenKind.KwAs) {
+                    if self.at(TokenKind.Ident) {
+                        item.alias = self.takeName()
+                    } else {
+                        self.errorExpected("a name after `as`")
+                    }
+                }
+                items.push(item)
+                if !self.at(TokenKind.Comma) && !self.at(TokenKind.Newline) && !self.at(TokenKind.RBrace) {
+                    self.errorExpected("`,` or `}}` after the name")
+                    self.recoverToLineEnd()
+                    break
+                }
+            }
+            self.expect(TokenKind.RBrace, "`}}` to end the list of names")
+            d.items = store(&mut self.ast.importItems, items)
+        }
+        d.span = join(start, self.prevSpan())
+        if !self.at(TokenKind.Newline) && !self.at(TokenKind.Eof) && !self.at(TokenKind.Semi) {
+            self.errorExpected("the end of the line after the import")
+            self.recoverToLineEnd()
+        }
+        self.ast.imports.push(d)
+        return self.ast.imports.len() as u32 - 1
+    }
+
+    // `@alias("নাম")`: the name, as a name written in code is kept (Bangla in its NFC form),
+    // which must be a name (letters, digits, `_`; not a keyword).
+    function aliasName(mut self, sym: u32, span: Span): u32 {
+        var fixed = normalizeIdentifier(self.ast.str(sym).bytes())
+        let b = fixed.bytes()
+        var ok = b.len() > 0
+        var i: usize = 0
+        while ok && i < b.len() {
+            let d = decode(b, i)
+            ok = d.ok && (if i == 0 { isIdentStart(d.cp) } else { isIdentContinue(d.cp) })
+            i += d.len
+        }
+        if ok && self.keywords.find(fixed.text()) != null { ok = false }
+        if !ok {
+            self.error(span, "`@alias` needs a name (letters, digits and `_`, not a keyword): `@alias(\"নাম\")`")
+            return sym
+        }
+        return self.ast.intern(fixed.text())
+    }
+
+    // @name or @name("text"), each on its own line or before the item.
+    function parseAttributes(mut self): List[Attribute] {
+        var attrs: List[Attribute] = List.new()
+        while self.at(TokenKind.At) {
+            let start = spanOf(self.advance())
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a decorator name after `@`")
+                self.recoverToLineEnd()
+                self.skipNewlines()
+                continue
+            }
+            var a = Attribute { name: 0, span: start, arg: 0, hasArg: false }
+            a.name = self.takeName()
+            let nameSpan = self.prevSpan()
+            if let i = attributeIndex(self.ast.str(a.name)) { // `@পরীক্ষা` is `@test`
+                a.name = self.ast.intern(attributeEnglish(i))
+                if self.ast.recordWords { self.ast.words.push(Word { lo: nameSpan.lo, hi: nameSpan.hi, index: WORD_ATTRIBUTE + i as u32 }) }
+            }
+            a.span = join(start, nameSpan)
+            if self.eat(TokenKind.LParen) {
+                if self.at(TokenKind.StringLit) {
+                    let argSpan = self.peekSpan()
+                    a.arg = self.takeName()
+                    a.hasArg = true
+                    if self.ast.str(a.name) == "alias" { a.arg = self.aliasName(a.arg, argSpan) }
+                } else {
+                    self.errorExpected("a string, like `@os(\"windows\")`")
+                }
+                self.expect(TokenKind.RParen, "`)`")
+                a.span = join(start, self.prevSpan())
+            }
+            attrs.push(a)
+            self.skipNewlines()
+        }
+        return attrs
+    }
+
+    // struct Name { field: Type   function method(self) { ... } }   (also `enum`)
+    function parseStruct(mut self, isPublic: bool, start: Span, attrs: Range): u32 {
+        let isEnum = self.advance().kind == TokenKind.KwEnum
+        let what = if isEnum { "enum" } else { "struct" }
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected(if isEnum { "an enum name" } else { "a struct name" })
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let nameSpan = self.peekSpan()
+        let name = self.takeName()
+        var typeParams = emptyRange()
+        if self.at(TokenKind.LBracket) { typeParams = self.parseGenericParams() }
+        if !self.at(TokenKind.LBrace) {
+            self.errorExpected(if isEnum { "`{{` to start the enum" } else { "`{{` to start the struct" })
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let open = spanOf(self.advance())
+
+        var fields: List[FieldDecl] = List.new()
+        var variants: List[VariantDecl] = List.new()
+        var methods: List[u32] = List.new()
+        for {
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Semi) || self.at(TokenKind.Comma) { self.advance() }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+            let mstart = self.peekSpan()
+            let hasAttrs = self.at(TokenKind.At)
+            var mattrs = emptyRange()
+            if hasAttrs { // a method's decorators
+                let attrs = self.parseAttributes()
+                mattrs = store(&mut self.ast.attrs, attrs)
+            }
+            let pub = self.eat(TokenKind.KwPublic)
+            if self.at(TokenKind.KwFunction) || self.asyncFunction() {
+                let isAsync = self.eat(TokenKind.KwAsync)
+                let f = self.parseFunction(pub, mstart, false, false, mattrs)
+                if f != NONE {
+                    if isAsync { self.ast.functions.itemsMut()[f as usize].isAsync = true }
+                    methods.push(f)
+                }
+                continue
+            }
+            var alias = NONE
+            var hidden = false
+            if hasAttrs { // a field or variant: only `@alias`, and `@hidden` on a field
+                alias = self.ast.aliasOf(mattrs)
+                for k in 0..mattrs.count {
+                    let a = self.ast.attrs.at((mattrs.start + k) as usize)
+                    let an = self.ast.str(a.name)
+                    if an == "hidden" && !a.hasArg && !isEnum {
+                        hidden = true
+                    } else if an != "alias" || !a.hasArg {
+                        self.error(a.span, "a field can only have `@alias(\"...\")` and `@hidden`, a variant `@alias(\"...\")`; other decorators go on a method (`function`)")
+                    }
+                }
+            }
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected(if isEnum { "a variant name or `function`" } else { "a field name or `function`" })
+                self.recoverToLineEnd()
+                continue
+            }
+            if isEnum {
+                if pub {
+                    self.error(mstart, "enum variants cannot be marked `public`")
+                    self.diag.note("a variant is visible wherever its enum is")
+                }
+                let vstart = self.peekSpan()
+                let vname = self.takeName()
+                var vf: List[FieldDecl] = List.new()
+                if self.at(TokenKind.LParen) && !self.parseVariantFields(&mut vf) { self.recoverToLineEnd() }
+                let vfields = store(&mut self.ast.fieldDecls, vf)
+                variants.push(VariantDecl { name: vname, span: join(vstart, self.prevSpan()), fields: vfields, alias })
+                if !self.at(TokenKind.Newline) && !self.at(TokenKind.Semi) && !self.at(TokenKind.Comma) &&
+                   !self.at(TokenKind.RBrace) {
+                    self.errorExpected("a line break or `,` after the variant")
+                    self.recoverToLineEnd()
+                }
+                continue
+            }
+            var f = FieldDecl { name: 0, span: self.peekSpan(), isPublic: pub, typeExpr: NONE, alias, hidden }
+            f.name = self.takeName()
+            if self.expect(TokenKind.Colon, "`:` and a type after the field name") { f.typeExpr = self.parseType() }
+            fields.push(f)
+            if !self.at(TokenKind.Newline) && !self.at(TokenKind.Semi) && !self.at(TokenKind.Comma) &&
+               !self.at(TokenKind.RBrace) {
+                self.errorExpected("a line break or `,` after the field")
+                self.recoverToLineEnd()
+            }
+        }
+        let close = self.peekSpan()
+        if !self.eat(TokenKind.RBrace) {
+            self.error(open, "unclosed `{{`")
+            self.diag.label("this {what} is never closed")
+            self.diag.help("add a `}}`")
+        }
+        let s = StructDecl {
+            span: join(start, close), name, nameSpan, isPublic, isEnum, attrs, typeParams,
+            fields: store(&mut self.ast.fieldDecls, fields), variants: store(&mut self.ast.variants, variants),
+            methods: self.ast.list(methods),
+        }
+        self.ast.structs.push(s)
+        return self.ast.structs.len() as u32 - 1
+    }
+
+    // `(radius: f64, other: T)` or `(f64, T)` after a variant name.
+    function parseVariantFields(mut self, fields: &mut List[FieldDecl]): bool {
+        self.advance() // (
+        while !self.at(TokenKind.RParen) && !self.at(TokenKind.Eof) && !self.at(TokenKind.Newline) {
+            var f = FieldDecl { name: 0, span: self.peekSpan(), isPublic: false, typeExpr: NONE, alias: NONE, hidden: false }
+            if self.at(TokenKind.Ident) && self.kind(1) == TokenKind.Colon {
+                f.name = self.takeName()
+                self.advance() // :
+            }
+            f.typeExpr = self.parseType()
+            if f.typeExpr == NONE { return false }
+            if f.name == 0 { f.span = self.ast.typeExpr(f.typeExpr).span }
+            fields.push(f)
+            if !self.eat(TokenKind.Comma) { break }
+        }
+        return self.expect(TokenKind.RParen, "`)` or `,` after the variant's data")
+    }
+
+    // `const NAME: T = value`, or `static NAME: T = value` (a global variable; its type is
+    // written).
+    function parseConst(mut self, isPublic: bool, start: Span, attrs: Range): u32 {
+        let isStatic = self.at(TokenKind.KwStatic)
+        self.advance() // const / static
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected(if isStatic { "a name for the static" } else { "a constant name" })
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let nameSpan = self.peekSpan()
+        let name = self.takeName()
+        let typeExpr = if self.eat(TokenKind.Colon) { self.parseType() } else { NONE }
+        if isStatic && typeExpr == NONE {
+            self.error(nameSpan, "a static needs its type: `static COUNT: u32 = 0`")
+        }
+        if !self.expect(TokenKind.Eq, if isStatic { "`=` and the static's first value" } else { "`=` and the constant's value" }) {
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let init = self.parseExpr()
+        self.ast.consts.push(ConstDecl {
+            span: join(start, self.exprSpan(init)), name, nameSpan, isPublic, attrs, typeExpr, init, isStatic,
+        })
+        return self.ast.consts.len() as u32 - 1
+    }
+
+    // signatureOnly: no body (a function in an interface, or @intrinsic).
+    function parseFunction(mut self, isPublic: bool, start: Span, isExtern: bool, signatureOnly: bool,
+                           attrs: Range): u32 {
+        self.advance() // function
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected("a function name")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        var f = FunctionDecl {
+            span: start, name: 0, nameSpan: self.peekSpan(), isPublic, selfKind: SelfKind.None,
+            selfSpan: start, typeParams: emptyRange(), attrs, isExtern, isJs: isExtern && self.externJs, params: emptyRange(),
+            retExpr: NONE, body: NONE, closure: CLOSURE_NONE, isAsync: false,
+        }
+        f.name = self.takeName()
+        if self.at(TokenKind.LBracket) { f.typeParams = self.parseGenericParams() }
+        let savedOuter = self.outerTypeParams
+        self.outerTypeParams = f.typeParams
+
+        var params: List[Param] = List.new()
+        if self.expect(TokenKind.LParen, "`(`") {
+            // self / mut self / move self
+            var sk = SelfKind.None
+            if self.at(TokenKind.KwSelfValue) {
+                sk = SelfKind.Ref
+            } else if self.at(TokenKind.KwMut) && self.kind(1) == TokenKind.KwSelfValue {
+                sk = SelfKind.MutRef
+            } else if self.at(TokenKind.KwMove) && self.kind(1) == TokenKind.KwSelfValue {
+                sk = SelfKind.Move
+            }
+            if sk != SelfKind.None {
+                let s0 = self.peekSpan()
+                if sk != SelfKind.Ref { self.advance() }
+                let s1 = spanOf(self.advance()) // self
+                f.selfKind = sk
+                f.selfSpan = join(s0, s1)
+                var v = newLocal(self.ast.intern("self"), f.selfSpan)
+                v.isParam = true
+                params.push(Param { local: self.ast.addLocal(v), typeExpr: NONE })
+                if !self.eat(TokenKind.Comma) && !self.at(TokenKind.RParen) {
+                    self.errorExpected("`,` or `)` after `self`")
+                }
+            }
+            while !self.at(TokenKind.RParen) && !self.at(TokenKind.Eof) {
+                if !self.at(TokenKind.Ident) {
+                    self.errorExpected("a parameter name")
+                    break
+                }
+                let vspan = self.peekSpan()
+                var v = newLocal(self.takeName(), vspan)
+                v.isParam = true
+                var p = Param { local: self.ast.addLocal(v), typeExpr: NONE }
+                if self.expect(TokenKind.Colon, "`:` and a type after the parameter name") {
+                    p.typeExpr = self.parseType()
+                }
+                if p.typeExpr == NONE { p.typeExpr = self.ast.addType(namedType(vspan, 0)) }
+                params.push(p)
+                if !self.eat(TokenKind.Comma) { break }
+            }
+            self.expect(TokenKind.RParen, "`)`")
+        }
+        f.params = store(&mut self.ast.params, params)
+
+        if self.eat(TokenKind.Colon) { f.retExpr = self.parseType() }
+
+        // implemented elsewhere: no body
+        if (isExtern && !self.at(TokenKind.LBrace)) || signatureOnly {
+            // (`extern "C" function f() { ... }` with a body: a Bnlang function C can call.)
+            if self.at(TokenKind.LBrace) {
+                self.error(self.peekSpan(), "functions in an interface have no body (yet)")
+                self.diag.help("write only the signature; each `implement` block gives the body")
+                self.parseBlock()
+            }
+            f.span = join(start, self.prevSpan())
+        } else {
+            if !self.at(TokenKind.LBrace) {
+                self.errorExpected("`{{` to start the function body")
+                self.recoverToLineEnd()
+                return NONE
+            }
+            f.body = self.parseBlock()
+            f.span = join(start, self.exprSpan(f.body))
+        }
+        self.outerTypeParams = savedOuter
+        self.ast.functions.push(f)
+        return self.ast.functions.len() as u32 - 1
+    }
+}

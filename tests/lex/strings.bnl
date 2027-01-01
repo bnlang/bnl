@@ -1,0 +1,12 @@
+"hello"
+"নমস্কার, বিশ্ব"
+"Hello {name}, you are {age + 1}"
+"literal {{braces}}"
+"nested {map["key"]} works"
+"escapes \n \t \\ \" \{ \u{0985}"
+r"raw {not interpolated} \n"
+r#"raw with "quotes""#
+'a'
+'অ'
+'\n'
+'\u{09E6}'

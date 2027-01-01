@@ -1,0 +1,2 @@
+error: -e: put the declarations (function, struct, const, ...) before or after the statements, not between them
+

@@ -1,0 +1,195 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// C tokens, for `bnl bind`: the preprocessor's tokens (C11 6.4), with comments taken out and
+// lines joined where they end with `\`. Every text is kept once in `Names`; a token is plain
+// numbers, so lists of them are cheap to copy around while macros are expanded.
+
+import alloc.list { List }
+import app.basic.interner { Interner }
+
+public const C_IDENT: u32 = 0
+public const C_NUMBER: u32 = 1  // a preprocessing number: 12, 0x1fu, 1.5e3f
+public const C_STRING: u32 = 2  // "..." (with its prefix: L"...")
+public const C_CHAR: u32 = 3    // '...'
+public const C_PUNCT: u32 = 4   // + -> ... ##
+public const C_OTHER: u32 = 5   // a character that is no token (`$`, `@`, `\`)
+public const C_PRAGMA: u32 = 6  // from the preprocessor: `#pragma` with the rest of its line
+public const C_END: u32 = 7
+
+public struct Tok {
+    public kind: u32
+    public name: u32   // the text, in Names
+    public file: u32   // the file it is from (where a macro was used, for what it gave)
+    public line: u32
+    public bol: bool   // first on its line
+    public space: bool // white space before it
+    public hide: u32   // macros it may not expand to again (Pre.hidden), 0: none
+}
+
+// Each text once: the same text is the same number.
+public struct Names {
+    interner: Interner
+
+    public function new(): Names { return Names { interner: Interner.new() } }
+
+    public function id(mut self, s: &str): u32 { return self.interner.intern(s) }
+
+    // The number of `s` if it is known, else 0.
+    public function find(self, s: &str): u32 {
+        if let id = self.interner.find(s) { return id }
+        return 0
+    }
+
+    public function text(self, i: u32): &str { return self.interner.str(i) }
+}
+
+// Punctuators, longest first.
+const PUNCTS: [47]&str = [
+    "...", "<<=", ">>=", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+    "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "[", "]", "(", ")", "{{", "}}", ".",
+    "&", "*", "+", "-", "~", "!", "/", "%", "<", ">", "^", "|", "?", ":", ";", "=", ",",
+]
+
+// The tokens of C source `src` (of file number `file`), ending with C_END.
+public function lexC(src: &[]u8, file: u32, names: &mut Names): List[Tok] {
+    // Lines ending with `\` go on on the next line; \r is dropped.
+    var b: List[u8] = List.withCapacity(src.len() + 1)
+    var lineOf: List[u32] = List.withCapacity(src.len() + 1) // the source line of each byte
+    var line: u32 = 1
+    var i: usize = 0
+    while i < src.len() {
+        let c = src[i]
+        if c == '\\' as u8 {
+            var k = i + 1
+            while k < src.len() && src[k] == '\r' as u8 { k += 1 }
+            if k < src.len() && src[k] == '\n' as u8 {
+                i = k + 1
+                line += 1
+                continue
+            }
+        }
+        if c != '\r' as u8 {
+            b.push(c)
+            lineOf.push(line)
+        }
+        if c == '\n' as u8 { line += 1 }
+        i += 1
+    }
+    b.push('\n' as u8)
+    lineOf.push(line)
+
+    let s = b.items()
+    var out: List[Tok] = List.new()
+    var bol = true
+    var space = false
+    i = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '\n' as u8 {
+            bol = true
+            space = false
+            i += 1
+            continue
+        }
+        if c == ' ' as u8 || c == '\t' as u8 || c == 12 || c == 11 {
+            space = true
+            i += 1
+            continue
+        }
+        if c == '/' as u8 && i + 1 < s.len() && s[i + 1] == '/' as u8 {
+            while i < s.len() && s[i] != '\n' as u8 { i += 1 }
+            continue
+        }
+        if c == '/' as u8 && i + 1 < s.len() && s[i + 1] == '*' as u8 {
+            i += 2
+            while i + 1 < s.len() && !(s[i] == '*' as u8 && s[i + 1] == '/' as u8) { i += 1 }
+            i += 2
+            space = true
+            continue
+        }
+        let start = i
+        var kind = C_OTHER
+        if isIdentStart(c) {
+            while i < s.len() && isIdentPart(s[i]) { i += 1 }
+            kind = C_IDENT
+            // L"...", u8"...", u'x', ...: a prefix of a string or character
+            let w = &s[start..i]
+            let prefix = (w.len() == 1 && (c == 'L' as u8 || c == 'u' as u8 || c == 'U' as u8)) ||
+                         (w.len() == 2 && c == 'u' as u8 && s[start + 1] == '8' as u8)
+            if prefix && i < s.len() && (s[i] == '"' as u8 || s[i] == '\'' as u8) {
+                kind = if s[i] == '"' as u8 { C_STRING } else { C_CHAR }
+                i = quoted(s, i)
+            }
+        } else if isDigit(c) || (c == '.' as u8 && i + 1 < s.len() && isDigit(s[i + 1])) {
+            i += 1
+            while i < s.len() {
+                let d = s[i]
+                if (d == '+' as u8 || d == '-' as u8) && (s[i - 1] == 'e' as u8 || s[i - 1] == 'E' as u8 ||
+                                                       s[i - 1] == 'p' as u8 || s[i - 1] == 'P' as u8) {
+                    i += 1
+                } else if isIdentPart(d) || d == '.' as u8 || d == '\'' as u8 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            kind = C_NUMBER
+        } else if c == '"' as u8 {
+            i = quoted(s, i)
+            kind = C_STRING
+        } else if c == '\'' as u8 {
+            i = quoted(s, i)
+            kind = C_CHAR
+        } else {
+            var matched = false
+            for p in PUNCTS {
+                let pt = if p == "{{" { "{{" } else if p == "}}" { "}}" } else { p }
+                if !matched && startsAt(s, i, pt) {
+                    i += pt.len()
+                    matched = true
+                }
+            }
+            if matched {
+                kind = C_PUNCT
+            } else {
+                i += 1
+                kind = if c == '#' as u8 { C_PUNCT } else { C_OTHER }
+            }
+        }
+        var t = string.new()
+        for k in start..i { t.pushByte(s[k]) }
+        out.push(Tok { kind, name: names.id(t.text()), file, line: lineOf.at(start), bol, space, hide: 0 })
+        bol = false
+        space = false
+    }
+    out.push(Tok { kind: C_END, name: 0, file, line, bol: true, space: false, hide: 0 })
+    return out
+}
+
+// Past a quoted string or character starting at `i` (the quote), on one line.
+function quoted(s: &[]u8, i: usize): usize {
+    let q = s[i]
+    var k = i + 1
+    while k < s.len() && s[k] != q && s[k] != '\n' as u8 {
+        if s[k] == '\\' as u8 { k += 1 }
+        k += 1
+    }
+    return if k < s.len() && s[k] == q { k + 1 } else { k }
+}
+
+function startsAt(s: &[]u8, i: usize, p: &str): bool {
+    if i + p.len() > s.len() { return false }
+    for k in 0..p.len() {
+        if s[i + k] != p.bytes()[k] { return false }
+    }
+    return true
+}
+
+public function isIdentStart(c: u8): bool {
+    return (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) || c == '_' as u8 || c == '$' as u8 || c >= 128
+}
+
+public function isIdentPart(c: u8): bool { return isIdentStart(c) || isDigit(c) }
+
+public function isDigit(c: u8): bool { return c >= '0' as u8 && c <= '9' as u8 }

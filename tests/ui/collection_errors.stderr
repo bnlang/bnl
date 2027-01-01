@@ -1,0 +1,44 @@
+error: cannot change `m`
+ --> tests/ui/collection_errors.bnl:4:5
+  |
+4 |     m["a"] = 1
+  |     ^ `m` was declared with `let`
+  = help: declare it with `var m = ...` to make it changeable
+
+error: a map's value can only be set with `=`
+ --> tests/ui/collection_errors.bnl:6:5
+  |
+6 |     n["a"] += 1
+  |     ^^^^^^^^^^^
+  = help: read it first: `m[key] = m[key].or(0) + 1`
+
+error: mismatched types: expected `&str`, found an integer
+ --> tests/ui/collection_errors.bnl:7:7
+  |
+7 |     n[3] = 1
+  |       ^ this is an integer, but this map's keys are of another type
+
+error: `get` gives a copy, but `string` is not Copy
+  --> tests/ui/collection_errors.bnl:10:13
+   |
+10 |     let v = s["x"]
+   |             ^^^^^^ both copies would be cleaned up
+   = help: keep values that are not Copy in a `List`, and their positions in the map
+
+error: the type of this map is not known
+  --> tests/ui/collection_errors.bnl:13:13
+   |
+13 |     let m = ["a": 1]
+   |             ^^^^^^^^
+   = help: write it: `let m: Map[&str, i64] = ["a": 1]`
+
+error: mismatched types: expected `i64`, found `&str`
+  --> tests/ui/collection_errors.bnl:14:25
+   |
+14 |     let l: List[i64] = ["x"]
+   |                         ^^^ this is `&str`
+
+error: no `main` function found
+  = help: every program starts at `function main() { ... }`
+
+bnl0: 7 errors

@@ -1,0 +1,33 @@
+// exit: 0
+// The heap on a microcontroller (64 KB of RAM): memory given back is used again. Without
+// that, these 200 strings (and the copies made as they grow) would not fit.
+import alloc.list { List }
+
+function main() {
+    var total: usize = 0
+    for round in 0..200 {
+        var s = string.new()
+        for i in 0..round { s.push("ab") }
+        total += s.len()
+    }
+    println("total {total}")
+
+    // Blocks of different sizes, given back in another order than they were taken.
+    var kept: List[string] = List.new()
+    for round in 0..30 {
+        var parts: List[string] = List.new()
+        for i in 0..20 {
+            var s = string.new()
+            for k in 0..(i * 7 + round) % 50 { s.push("x") }
+            parts.push(s)
+        }
+        var longest: usize = 0
+        for p in parts { if p.len() > longest { longest = p.len() } }
+        var keep = string.new()
+        for k in 0..longest { keep.push("y") }
+        kept.push(keep)
+    }
+    var sum: usize = 0
+    for k in kept { sum += k.len() }
+    println("kept {kept.len()}, {sum} bytes")
+}

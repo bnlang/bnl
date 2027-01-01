@@ -1,0 +1,764 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// What a microcontroller's processor lacks, done in software: floating-point numbers (f32,
+// f64: the Cortex-M0, M0+, M3 and the M4 without its FPU have none) and atomic operations
+// (the Cortex-M0 and M0+ have no instructions for them). bnl adds this file to every program
+// for a microcontroller (`--target ...-none`, or a chip); the compiler's code calls these
+// functions by the names it uses for them (__adddf3, __atomic_fetch_add_4, ...), and the
+// linker keeps only those a program uses.
+//
+// Floating point follows IEEE 754 (round to nearest even, subnormals, infinities, NaN), with
+// integer operations only. The plain functions (addF64, ...) can be tested on any computer.
+
+import core.mem { volatileRead, volatileWrite }
+
+// ---- f64: sign (1 bit), exponent (11), fraction (52) ----
+
+const D_SIGN: u64 = 0x8000000000000000
+const D_ABS: u64 = 0x7FFFFFFFFFFFFFFF
+const D_INF: u64 = 0x7FF0000000000000
+const D_QUIET: u64 = 0x0008000000000000
+const D_NAN: u64 = 0x7FF8000000000000
+const D_FRAC: u64 = 0x000FFFFFFFFFFFFF
+const D_ONE: u64 = 0x0010000000000000  // the hidden 1 above the fraction
+const D_BIAS: i32 = 1023
+
+// How many 0 bits are above the first 1 (64 for 0); without a loop the compiler would turn
+// into an instruction the Cortex-M0 does not have.
+public function clz64(x: u64): u32 {
+    if x == 0 { return 64 }
+    var n: u32 = 0
+    var v = x
+    if v & 0xFFFFFFFF00000000 == 0 { n += 32; v = v << 32 }
+    if v & 0xFFFF000000000000 == 0 { n += 16; v = v << 16 }
+    if v & 0xFF00000000000000 == 0 { n += 8; v = v << 8 }
+    if v & 0xF000000000000000 == 0 { n += 4; v = v << 4 }
+    if v & 0xC000000000000000 == 0 { n += 2; v = v << 2 }
+    if v & 0x8000000000000000 == 0 { n += 1 }
+    return n
+}
+
+// `v` shifted right by `n`, with a 1 at the bottom if any 1 bit was shifted out (sticky).
+function shiftSticky64(v: u64, n: u32): u64 {
+    if n == 0 { return v }
+    if n >= 64 { return if v != 0 { 1 } else { 0 } }
+    let lost = v << (64 - n)
+    return (v >> n) | (if lost != 0 { 1 } else { 0 })
+}
+
+// The f64 of sign `sign` (0 or D_SIGN), biased exponent `exp`, and `sig`: the significand with
+// its hidden 1 at bit 55 and three more bits below the fraction (guard, round, sticky).
+// Rounds to the nearest, ties to even; too large gives infinity, too small a subnormal or 0.
+function packF64(sign: u64, exp: i32, sig: u64): u64 {
+    var e = exp
+    var s = sig
+    if e >= 0x7FF { return sign | D_INF }
+    if e <= 0 {
+        s = shiftSticky64(s, (1 - e) as u32)
+        e = 0
+    }
+    let rest = s & 7
+    var r = sign | ((e as u64) << 52) | ((s >> 3) & D_FRAC)
+    if rest > 4 || (rest == 4 && (r & 1) != 0) { r += 1 } // a carry may reach the exponent: right
+    return r
+}
+
+// The significand of `a` (hidden 1 at bit 52) and its exponent, a subnormal made normal.
+struct Parts {
+    exp: i32
+    sig: u64
+}
+
+function partsF64(a: u64): Parts {
+    let e = ((a >> 52) & 0x7FF) as i32
+    let f = a & D_FRAC
+    if e != 0 { return Parts { exp: e, sig: f | D_ONE } }
+    let shift = clz64(f) - 11            // the top bit of f to bit 52
+    return Parts { exp: 1 - shift as i32, sig: f << shift }
+}
+
+public function addF64(a: u64, b: u64): u64 {
+    var x = a
+    var y = b
+    let xAbs = x & D_ABS
+    let yAbs = y & D_ABS
+    if xAbs > D_INF { return x | D_QUIET }
+    if yAbs > D_INF { return y | D_QUIET }
+    if xAbs == D_INF {
+        if yAbs == D_INF && (x ^ y) == D_SIGN { return D_NAN } // inf - inf
+        return x
+    }
+    if yAbs == D_INF { return y }
+    if xAbs == 0 {
+        if yAbs == 0 { return x & y }    // -0 + -0 is -0, else +0
+        return y
+    }
+    if yAbs == 0 { return x }
+    if yAbs > xAbs {                     // the larger first
+        x = b
+        y = a
+    }
+    let px = partsF64(x)
+    let py = partsF64(y)
+    let sign = x & D_SIGN
+    var e = px.exp
+    var s = px.sig << 3
+    let t = shiftSticky64(py.sig << 3, (px.exp - py.exp) as u32)
+    if (x ^ y) & D_SIGN != 0 {
+        s = s - t
+        if s == 0 { return 0 }           // x - x is +0
+        let shift = clz64(s) - 8         // back to bit 55
+        s = s << shift
+        e -= shift as i32
+    } else {
+        s = s + t
+        if s & (D_ONE << 4) != 0 {       // carried to bit 56
+            s = shiftSticky64(s, 1)
+            e += 1
+        }
+    }
+    return packF64(sign, e, s)
+}
+
+public function subF64(a: u64, b: u64): u64 { return addF64(a, b ^ D_SIGN) }
+
+// The 128-bit product of two u64, from 32-bit halves.
+struct Wide {
+    hi: u64
+    lo: u64
+}
+
+function mulWide(a: u64, b: u64): Wide {
+    let a0 = a & 0xFFFFFFFF
+    let a1 = a >> 32
+    let b0 = b & 0xFFFFFFFF
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    return Wide { hi: p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), lo: (p00 & 0xFFFFFFFF) | (mid << 32) }
+}
+
+public function mulF64(a: u64, b: u64): u64 {
+    let sign = (a ^ b) & D_SIGN
+    let aAbs = a & D_ABS
+    let bAbs = b & D_ABS
+    if aAbs > D_INF { return a | D_QUIET }
+    if bAbs > D_INF { return b | D_QUIET }
+    if aAbs == D_INF { return if bAbs == 0 { D_NAN } else { D_INF | sign } }
+    if bAbs == D_INF { return if aAbs == 0 { D_NAN } else { D_INF | sign } }
+    if aAbs == 0 || bAbs == 0 { return sign }
+    let pa = partsF64(a)
+    let pb = partsF64(b)
+    var e = pa.exp + pb.exp - D_BIAS
+    let p = mulWide(pa.sig, pb.sig)      // the top 1 at bit 104 or 105 of 106
+    var shift: u32 = 49                  // bit 104 to bit 55
+    if p.hi & (1 << 41) != 0 {
+        shift = 50
+        e += 1
+    }
+    let sticky: u64 = if p.lo << (64 - shift) != 0 { 1 } else { 0 }
+    let s = (p.hi << (64 - shift)) | (p.lo >> shift) | sticky
+    return packF64(sign, e, s)
+}
+
+public function divF64(a: u64, b: u64): u64 {
+    let sign = (a ^ b) & D_SIGN
+    let aAbs = a & D_ABS
+    let bAbs = b & D_ABS
+    if aAbs > D_INF { return a | D_QUIET }
+    if bAbs > D_INF { return b | D_QUIET }
+    if aAbs == D_INF { return if bAbs == D_INF { D_NAN } else { D_INF | sign } }
+    if bAbs == D_INF { return sign }
+    if bAbs == 0 { return if aAbs == 0 { D_NAN } else { D_INF | sign } }
+    if aAbs == 0 { return sign }
+    let pa = partsF64(a)
+    let pb = partsF64(b)
+    var e = pa.exp - pb.exp + D_BIAS
+    var rem = pa.sig
+    if rem < pb.sig {                    // the quotient then is 1.x, not 0.x
+        rem = rem << 1
+        e -= 1
+    }
+    // long division: 56 bits of the quotient (the 1, 52 fraction bits, 3 more)
+    var q: u64 = 0
+    for i in 0..56 {
+        q = q << 1
+        if rem >= pb.sig {
+            rem -= pb.sig
+            q = q | 1
+        }
+        rem = rem << 1
+    }
+    if rem != 0 { q = q | 1 }            // sticky
+    return packF64(sign, e, q)
+}
+
+// -1, 0, 1 for a < b, a == b, a > b; 2 if either is NaN.
+public function compareF64(a: u64, b: u64): i32 {
+    let aAbs = a & D_ABS
+    let bAbs = b & D_ABS
+    if aAbs > D_INF || bAbs > D_INF { return 2 }
+    if (aAbs | bAbs) == 0 { return 0 }   // +0 == -0
+    let x = a as i64
+    let y = b as i64
+    if (x & y) >= 0 {                    // not both negative: ordered as integers
+        return if x < y { -1 } else if x == y { 0 } else { 1 }
+    }
+    return if x > y { -1 } else if x == y { 0 } else { 1 } // both negative: the other way
+}
+
+// An integer as f64 (rounded when it has more than 53 significant bits).
+public function f64FromU64(v: u64, negative: bool): u64 {
+    if v == 0 { return 0 }
+    let sign: u64 = if negative { D_SIGN } else { 0 }
+    let top = 63 - clz64(v) as i32      // the highest 1 bit
+    var s: u64 = 0
+    if top <= 55 { s = v << (55 - top) as u32 } else { s = shiftSticky64(v, (top - 55) as u32) }
+    return packF64(sign, top + D_BIAS, s)
+}
+
+public function f64FromI64(v: i64): u64 {
+    if v < 0 { return f64FromU64((0 as u64).wrappingSub(v as u64), true) }
+    return f64FromU64(v as u64, false)
+}
+
+// The integer part of `a` (toward zero) if it fits in `bits` bits, else the nearest limit;
+// NaN gives 0.
+public function f64ToI64(a: u64, bits: u32): i64 {
+    let max = ((1 as u64) << (bits - 1)) - 1
+    let negative = a & D_SIGN != 0
+    let m = magnitudeF64(a, bits - 1)
+    if m == 0xFFFFFFFFFFFFFFFF {         // too large (or NaN)
+        if a & D_ABS > D_INF { return 0 }
+        return if negative { -(max as i64) - 1 } else { max as i64 }
+    }
+    return if negative { -(m as i64) } else { m as i64 }
+}
+
+public function f64ToU64(a: u64, bits: u32): u64 {
+    if a & D_SIGN != 0 { return 0 }      // negative (and -0): 0
+    let m = magnitudeF64(a, bits)
+    if m == 0xFFFFFFFFFFFFFFFF {
+        if a & D_ABS > D_INF { return 0 }
+        return if bits == 64 { 0xFFFFFFFFFFFFFFFF } else { ((1 as u64) << bits) - 1 }
+    }
+    return m
+}
+
+// |a| toward zero, if below 2^bits; else all ones.
+function magnitudeF64(a: u64, bits: u32): u64 {
+    let e = (((a >> 52) & 0x7FF) as i32) - D_BIAS
+    if e < 0 { return 0 }
+    if e >= bits as i32 { return 0xFFFFFFFFFFFFFFFF }
+    let s = (a & D_FRAC) | D_ONE
+    if e <= 52 { return s >> (52 - e) as u32 }
+    return s << (e - 52) as u32
+}
+
+// ---- f32: sign (1 bit), exponent (8), fraction (23) ----
+
+const F_SIGN: u32 = 0x80000000
+const F_ABS: u32 = 0x7FFFFFFF
+const F_INF: u32 = 0x7F800000
+const F_QUIET: u32 = 0x00400000
+const F_NAN: u32 = 0x7FC00000
+const F_FRAC: u32 = 0x007FFFFF
+const F_ONE: u32 = 0x00800000
+const F_BIAS: i32 = 127
+
+function clz32(x: u32): u32 {
+    if x == 0 { return 32 }
+    return clz64(x as u64) - 32
+}
+
+function shiftSticky32(v: u32, n: u32): u32 {
+    if n == 0 { return v }
+    if n >= 32 { return if v != 0 { 1 } else { 0 } }
+    let lost = v << (32 - n)
+    return (v >> n) | (if lost != 0 { 1 } else { 0 })
+}
+
+// As packF64: `sig` has its hidden 1 at bit 26 and three bits below the fraction.
+function packF32(sign: u32, exp: i32, sig: u32): u32 {
+    var e = exp
+    var s = sig
+    if e >= 0xFF { return sign | F_INF }
+    if e <= 0 {
+        s = shiftSticky32(s, (1 - e) as u32)
+        e = 0
+    }
+    let rest = s & 7
+    var r = sign | ((e as u32) << 23) | ((s >> 3) & F_FRAC)
+    if rest > 4 || (rest == 4 && (r & 1) != 0) { r += 1 }
+    return r
+}
+
+struct Parts32 {
+    exp: i32
+    sig: u32
+}
+
+function partsF32(a: u32): Parts32 {
+    let e = ((a >> 23) & 0xFF) as i32
+    let f = a & F_FRAC
+    if e != 0 { return Parts32 { exp: e, sig: f | F_ONE } }
+    let shift = clz32(f) - 8
+    return Parts32 { exp: 1 - shift as i32, sig: f << shift }
+}
+
+public function addF32(a: u32, b: u32): u32 {
+    var x = a
+    var y = b
+    let xAbs = x & F_ABS
+    let yAbs = y & F_ABS
+    if xAbs > F_INF { return x | F_QUIET }
+    if yAbs > F_INF { return y | F_QUIET }
+    if xAbs == F_INF {
+        if yAbs == F_INF && (x ^ y) == F_SIGN { return F_NAN }
+        return x
+    }
+    if yAbs == F_INF { return y }
+    if xAbs == 0 {
+        if yAbs == 0 { return x & y }
+        return y
+    }
+    if yAbs == 0 { return x }
+    if yAbs > xAbs {
+        x = b
+        y = a
+    }
+    let px = partsF32(x)
+    let py = partsF32(y)
+    let sign = x & F_SIGN
+    var e = px.exp
+    var s = px.sig << 3
+    let t = shiftSticky32(py.sig << 3, (px.exp - py.exp) as u32)
+    if (x ^ y) & F_SIGN != 0 {
+        s = s - t
+        if s == 0 { return 0 }
+        let shift = clz32(s) - 5
+        s = s << shift
+        e -= shift as i32
+    } else {
+        s = s + t
+        if s & (F_ONE << 4) != 0 {
+            s = shiftSticky32(s, 1)
+            e += 1
+        }
+    }
+    return packF32(sign, e, s)
+}
+
+public function subF32(a: u32, b: u32): u32 { return addF32(a, b ^ F_SIGN) }
+
+public function mulF32(a: u32, b: u32): u32 {
+    let sign = (a ^ b) & F_SIGN
+    let aAbs = a & F_ABS
+    let bAbs = b & F_ABS
+    if aAbs > F_INF { return a | F_QUIET }
+    if bAbs > F_INF { return b | F_QUIET }
+    if aAbs == F_INF { return if bAbs == 0 { F_NAN } else { F_INF | sign } }
+    if bAbs == F_INF { return if aAbs == 0 { F_NAN } else { F_INF | sign } }
+    if aAbs == 0 || bAbs == 0 { return sign }
+    let pa = partsF32(a)
+    let pb = partsF32(b)
+    var e = pa.exp + pb.exp - F_BIAS
+    let p = (pa.sig as u64) * (pb.sig as u64)  // the top 1 at bit 46 or 47
+    var shift: u32 = 20                  // bit 46 to bit 26
+    if p & ((1 as u64) << 47) != 0 {
+        shift = 21
+        e += 1
+    }
+    return packF32(sign, e, shiftSticky64(p, shift) as u32)
+}
+
+public function divF32(a: u32, b: u32): u32 {
+    let sign = (a ^ b) & F_SIGN
+    let aAbs = a & F_ABS
+    let bAbs = b & F_ABS
+    if aAbs > F_INF { return a | F_QUIET }
+    if bAbs > F_INF { return b | F_QUIET }
+    if aAbs == F_INF { return if bAbs == F_INF { F_NAN } else { F_INF | sign } }
+    if bAbs == F_INF { return sign }
+    if bAbs == 0 { return if aAbs == 0 { F_NAN } else { F_INF | sign } }
+    if aAbs == 0 { return sign }
+    let pa = partsF32(a)
+    let pb = partsF32(b)
+    var e = pa.exp - pb.exp + F_BIAS
+    var rem = pa.sig
+    if rem < pb.sig {
+        rem = rem << 1
+        e -= 1
+    }
+    var q: u32 = 0
+    for i in 0..27 {
+        q = q << 1
+        if rem >= pb.sig {
+            rem -= pb.sig
+            q = q | 1
+        }
+        rem = rem << 1
+    }
+    if rem != 0 { q = q | 1 }
+    return packF32(sign, e, q)
+}
+
+public function compareF32(a: u32, b: u32): i32 {
+    let aAbs = a & F_ABS
+    let bAbs = b & F_ABS
+    if aAbs > F_INF || bAbs > F_INF { return 2 }
+    if (aAbs | bAbs) == 0 { return 0 }
+    let x = a as i32
+    let y = b as i32
+    if (x & y) >= 0 {
+        return if x < y { -1 } else if x == y { 0 } else { 1 }
+    }
+    return if x > y { -1 } else if x == y { 0 } else { 1 }
+}
+
+public function f32FromU64(v: u64, negative: bool): u32 {
+    if v == 0 { return 0 }
+    let sign: u32 = if negative { F_SIGN } else { 0 }
+    let top = 63 - clz64(v) as i32
+    var s: u64 = 0
+    if top <= 26 { s = v << (26 - top) as u32 } else { s = shiftSticky64(v, (top - 26) as u32) }
+    return packF32(sign, top + F_BIAS, s as u32)
+}
+
+public function f32FromI64(v: i64): u32 {
+    if v < 0 { return f32FromU64((0 as u64).wrappingSub(v as u64), true) }
+    return f32FromU64(v as u64, false)
+}
+
+// The f32 as f64 (exact).
+public function f32ToF64(a: u32): u64 {
+    let sign = ((a & F_SIGN) as u64) << 32
+    let abs = a & F_ABS
+    if abs > F_INF { return sign | D_INF | D_QUIET | (((abs & F_FRAC) as u64) << 29) }
+    if abs == F_INF { return sign | D_INF }
+    if abs == 0 { return sign }
+    let p = partsF32(a)
+    return sign | (((p.exp - F_BIAS + D_BIAS) as u64) << 52) | (((p.sig & F_FRAC) as u64) << 29)
+}
+
+// The f64 as f32 (rounded).
+public function f64ToF32(a: u64): u32 {
+    let sign = ((a >> 32) as u32) & F_SIGN
+    let abs = a & D_ABS
+    if abs > D_INF { return sign | F_INF | F_QUIET | ((abs >> 29) as u32 & F_FRAC) }
+    if abs == D_INF { return sign | F_INF }
+    if abs == 0 { return sign }
+    let p = partsF64(a)
+    let e = p.exp - D_BIAS + F_BIAS
+    if e < -40 { return sign }           // far below the smallest f32
+    return packF32(sign, e, shiftSticky64(p.sig, 26) as u32) // bit 52 to bit 26
+}
+
+public function f32ToI64(a: u32, bits: u32): i64 { return f64ToI64(f32ToF64(a), bits) }
+public function f32ToU64(a: u32, bits: u32): u64 { return f64ToU64(f32ToF64(a), bits) }
+
+// ---- the names the compiler calls (microcontrollers only) ----
+
+@os("none") @export("__adddf3") function adddf3(a: u64, b: u64): u64 { return addF64(a, b) }
+@os("none") @export("__subdf3") function subdf3(a: u64, b: u64): u64 { return subF64(a, b) }
+@os("none") @export("__muldf3") function muldf3(a: u64, b: u64): u64 { return mulF64(a, b) }
+@os("none") @export("__divdf3") function divdf3(a: u64, b: u64): u64 { return divF64(a, b) }
+@os("none") @export("__negdf2") function negdf2(a: u64): u64 { return a ^ D_SIGN }
+// Comparisons: what C's `a OP b` is, as `result OP 0`; NaN makes each one false.
+@os("none") @arch("!avr") @export("__eqdf2") function eqdf2(a: u64, b: u64): i32 { return orderedOr(compareF64(a, b), 1) }
+@arch("avr") @export("__eqdf2") function eqdf2Avr(a: u64, b: u64): i16 { return (orderedOr(compareF64(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__nedf2") function nedf2(a: u64, b: u64): i32 { return orderedOr(compareF64(a, b), 1) }
+@arch("avr") @export("__nedf2") function nedf2Avr(a: u64, b: u64): i16 { return (orderedOr(compareF64(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__ltdf2") function ltdf2(a: u64, b: u64): i32 { return orderedOr(compareF64(a, b), 1) }
+@arch("avr") @export("__ltdf2") function ltdf2Avr(a: u64, b: u64): i16 { return (orderedOr(compareF64(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__ledf2") function ledf2(a: u64, b: u64): i32 { return orderedOr(compareF64(a, b), 1) }
+@arch("avr") @export("__ledf2") function ledf2Avr(a: u64, b: u64): i16 { return (orderedOr(compareF64(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__gtdf2") function gtdf2(a: u64, b: u64): i32 { return orderedOr(compareF64(a, b), -1) }
+@arch("avr") @export("__gtdf2") function gtdf2Avr(a: u64, b: u64): i16 { return (orderedOr(compareF64(a, b), -1)) as i16 }
+@os("none") @arch("!avr") @export("__gedf2") function gedf2(a: u64, b: u64): i32 { return orderedOr(compareF64(a, b), -1) }
+@arch("avr") @export("__gedf2") function gedf2Avr(a: u64, b: u64): i16 { return (orderedOr(compareF64(a, b), -1)) as i16 }
+@os("none") @arch("!avr") @export("__unorddf2") function unorddf2(a: u64, b: u64): i32 { return if compareF64(a, b) == 2 { 1 } else { 0 } }
+@arch("avr") @export("__unorddf2") function unorddf2Avr(a: u64, b: u64): i16 { return (if compareF64(a, b) == 2 { 1 } else { 0 }) as i16 }
+@os("none") @export("__floatsidf") function floatsidf(v: i32): u64 { return f64FromI64(v as i64) }
+@os("none") @export("__floatunsidf") function floatunsidf(v: u32): u64 { return f64FromU64(v as u64, false) }
+@os("none") @export("__floatdidf") function floatdidf(v: i64): u64 { return f64FromI64(v) }
+@os("none") @export("__floatundidf") function floatundidf(v: u64): u64 { return f64FromU64(v, false) }
+@os("none") @export("__fixdfsi") function fixdfsi(a: u64): i32 { return f64ToI64(a, 32) as i32 }
+@os("none") @export("__fixunsdfsi") function fixunsdfsi(a: u64): u32 { return f64ToU64(a, 32) as u32 }
+@os("none") @export("__fixdfdi") function fixdfdi(a: u64): i64 { return f64ToI64(a, 64) }
+@os("none") @export("__fixunsdfdi") function fixunsdfdi(a: u64): u64 { return f64ToU64(a, 64) }
+
+@os("none") @export("__addsf3") function addsf3(a: u32, b: u32): u32 { return addF32(a, b) }
+@os("none") @export("__subsf3") function subsf3(a: u32, b: u32): u32 { return subF32(a, b) }
+@os("none") @export("__mulsf3") function mulsf3(a: u32, b: u32): u32 { return mulF32(a, b) }
+@os("none") @export("__divsf3") function divsf3(a: u32, b: u32): u32 { return divF32(a, b) }
+@os("none") @export("__negsf2") function negsf2(a: u32): u32 { return a ^ F_SIGN }
+@os("none") @arch("!avr") @export("__eqsf2") function eqsf2(a: u32, b: u32): i32 { return orderedOr(compareF32(a, b), 1) }
+@arch("avr") @export("__eqsf2") function eqsf2Avr(a: u32, b: u32): i16 { return (orderedOr(compareF32(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__nesf2") function nesf2(a: u32, b: u32): i32 { return orderedOr(compareF32(a, b), 1) }
+@arch("avr") @export("__nesf2") function nesf2Avr(a: u32, b: u32): i16 { return (orderedOr(compareF32(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__ltsf2") function ltsf2(a: u32, b: u32): i32 { return orderedOr(compareF32(a, b), 1) }
+@arch("avr") @export("__ltsf2") function ltsf2Avr(a: u32, b: u32): i16 { return (orderedOr(compareF32(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__lesf2") function lesf2(a: u32, b: u32): i32 { return orderedOr(compareF32(a, b), 1) }
+@arch("avr") @export("__lesf2") function lesf2Avr(a: u32, b: u32): i16 { return (orderedOr(compareF32(a, b), 1)) as i16 }
+@os("none") @arch("!avr") @export("__gtsf2") function gtsf2(a: u32, b: u32): i32 { return orderedOr(compareF32(a, b), -1) }
+@arch("avr") @export("__gtsf2") function gtsf2Avr(a: u32, b: u32): i16 { return (orderedOr(compareF32(a, b), -1)) as i16 }
+@os("none") @arch("!avr") @export("__gesf2") function gesf2(a: u32, b: u32): i32 { return orderedOr(compareF32(a, b), -1) }
+@arch("avr") @export("__gesf2") function gesf2Avr(a: u32, b: u32): i16 { return (orderedOr(compareF32(a, b), -1)) as i16 }
+@os("none") @arch("!avr") @export("__unordsf2") function unordsf2(a: u32, b: u32): i32 { return if compareF32(a, b) == 2 { 1 } else { 0 } }
+@arch("avr") @export("__unordsf2") function unordsf2Avr(a: u32, b: u32): i16 { return (if compareF32(a, b) == 2 { 1 } else { 0 }) as i16 }
+@os("none") @export("__floatsisf") function floatsisf(v: i32): u32 { return f32FromI64(v as i64) }
+@os("none") @export("__floatunsisf") function floatunsisf(v: u32): u32 { return f32FromU64(v as u64, false) }
+@os("none") @export("__floatdisf") function floatdisf(v: i64): u32 { return f32FromI64(v) }
+@os("none") @export("__floatundisf") function floatundisf(v: u64): u32 { return f32FromU64(v, false) }
+@os("none") @export("__fixsfsi") function fixsfsi(a: u32): i32 { return f32ToI64(a, 32) as i32 }
+@os("none") @export("__fixunssfsi") function fixunssfsi(a: u32): u32 { return f32ToU64(a, 32) as u32 }
+@os("none") @export("__fixsfdi") function fixsfdi(a: u32): i64 { return f32ToI64(a, 64) }
+@os("none") @export("__fixunssfdi") function fixunssfdi(a: u32): u64 { return f32ToU64(a, 64) }
+@os("none") @export("__extendsfdf2") function extendsfdf2(a: u32): u64 { return f32ToF64(a) }
+@os("none") @export("__truncdfsf2") function truncdfsf2(a: u64): u32 { return f64ToF32(a) }
+
+// A comparison's result, or `unordered` when it was NaN (2).
+function orderedOr(c: i32, unordered: i32): i32 { return if c == 2 { unordered } else { c } }
+
+// ---- atomics (Cortex-M0 and M0+, RISC-V without its A extension): each operation with
+// interrupts held back ----
+//
+// A chip with a second core gives bnl_cores_claim and bnl_cores_release (`@export`), which
+// hold it back too: the rp package's take one of the RP2040's hardware spinlocks.
+
+@os("none")
+extern "C" function bnl_interrupts_save(): u32
+@os("none")
+extern "C" function bnl_interrupts_restore(saved: u32)
+@os("none")
+extern "C" function bnl_cores_claim()
+@os("none")
+extern "C" function bnl_cores_release()
+
+@os("none")
+function lock(): u32 {
+    var saved: u32 = 0
+    unsafe {
+        saved = bnl_interrupts_save()
+        bnl_cores_claim()
+    }
+    return saved
+}
+
+@os("none")
+function unlock(saved: u32) {
+    unsafe {
+        bnl_cores_release()
+        bnl_interrupts_restore(saved)
+    }
+}
+
+@os("none") @export("__atomic_load_1") function atomicLoad1(p: *const u8, order: i32): u8 { let s = lock(); let v = unsafe { *p }; unlock(s); return v }
+@os("none") @export("__atomic_load_2") function atomicLoad2(p: *const u16, order: i32): u16 { let s = lock(); let v = unsafe { *p }; unlock(s); return v }
+@os("none") @export("__atomic_load_4") function atomicLoad4(p: *const u32, order: i32): u32 { let s = lock(); let v = unsafe { *p }; unlock(s); return v }
+@os("none") @export("__atomic_load_8") function atomicLoad8(p: *const u64, order: i32): u64 { let s = lock(); let v = unsafe { *p }; unlock(s); return v }
+
+@os("none") @export("__atomic_store_1") function atomicStore1(p: *mut u8, v: u8, order: i32) { let s = lock(); unsafe { *p = v }; unlock(s) }
+@os("none") @export("__atomic_store_2") function atomicStore2(p: *mut u16, v: u16, order: i32) { let s = lock(); unsafe { *p = v }; unlock(s) }
+@os("none") @export("__atomic_store_4") function atomicStore4(p: *mut u32, v: u32, order: i32) { let s = lock(); unsafe { *p = v }; unlock(s) }
+@os("none") @export("__atomic_store_8") function atomicStore8(p: *mut u64, v: u64, order: i32) { let s = lock(); unsafe { *p = v }; unlock(s) }
+
+@os("none") @export("__atomic_fetch_add_1") function atomicAdd1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingAdd(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_add_2") function atomicAdd2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingAdd(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_add_4") function atomicAdd4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingAdd(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_add_8") function atomicAdd8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingAdd(v) }; unlock(s); return old }
+
+@os("none") @export("__atomic_exchange_1") function atomicSwap1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@os("none") @export("__atomic_exchange_2") function atomicSwap2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@os("none") @export("__atomic_exchange_4") function atomicSwap4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@os("none") @export("__atomic_exchange_8") function atomicSwap8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+
+// The other read-modify-write operations (the optimizer makes some of them from atomicAdd).
+@os("none") @export("__atomic_fetch_sub_1") function atomicSub1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingSub(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_sub_2") function atomicSub2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingSub(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_sub_4") function atomicSub4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingSub(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_sub_8") function atomicSub8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingSub(v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_and_1") function atomicAnd1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old & v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_and_2") function atomicAnd2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old & v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_and_4") function atomicAnd4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old & v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_and_8") function atomicAnd8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old & v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_or_1") function atomicOr1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old | v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_or_2") function atomicOr2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old | v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_or_4") function atomicOr4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old | v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_or_8") function atomicOr8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old | v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_xor_1") function atomicXor1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old ^ v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_xor_2") function atomicXor2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old ^ v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_xor_4") function atomicXor4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old ^ v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_xor_8") function atomicXor8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old ^ v }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_nand_1") function atomicNand1(p: *mut u8, v: u8, order: i32): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = !(old & v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_nand_2") function atomicNand2(p: *mut u16, v: u16, order: i32): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = !(old & v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_nand_4") function atomicNand4(p: *mut u32, v: u32, order: i32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = !(old & v) }; unlock(s); return old }
+@os("none") @export("__atomic_fetch_nand_8") function atomicNand8(p: *mut u64, v: u64, order: i32): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = !(old & v) }; unlock(s); return old }
+
+// compare_exchange(p, expected, new): if *p is *expected, puts new there (true); else puts
+// *p in *expected (false).
+@os("none") @export("__atomic_compare_exchange_1") function atomicCas1(p: *mut u8, expected: *mut u8, v: u8, success: i32, failure: i32): bool { let s = lock(); var ok = false; unsafe { if *p == *expected { *p = v; ok = true } else { *expected = *p } }; unlock(s); return ok }
+@os("none") @export("__atomic_compare_exchange_2") function atomicCas2(p: *mut u16, expected: *mut u16, v: u16, success: i32, failure: i32): bool { let s = lock(); var ok = false; unsafe { if *p == *expected { *p = v; ok = true } else { *expected = *p } }; unlock(s); return ok }
+@os("none") @export("__atomic_compare_exchange_4") function atomicCas4(p: *mut u32, expected: *mut u32, v: u32, success: i32, failure: i32): bool { let s = lock(); var ok = false; unsafe { if *p == *expected { *p = v; ok = true } else { *expected = *p } }; unlock(s); return ok }
+@os("none") @export("__atomic_compare_exchange_8") function atomicCas8(p: *mut u64, expected: *mut u64, v: u64, success: i32, failure: i32): bool { let s = lock(); var ok = false; unsafe { if *p == *expected { *p = v; ok = true } else { *expected = *p } }; unlock(s); return ok }
+
+// ---- AVR ---------------------------------------------------------------------------------
+// (The float comparisons above have AVR forms that give an i16: C's int there, which LLVM
+// reads their result as.)
+// The `__sync_*` atomics LLVM calls on AVR (the same, interrupts held back), and 64-bit
+// multiplication, division and shifts, made of 32-bit operations only (the code LLVM makes
+// for u64 itself calls these).
+
+@arch("avr") @export("__sync_val_compare_and_swap_1") function syncCas1(p: *mut u8, expected: u8, v: u8): u8 { let s = lock(); let old = unsafe { *p }; if old == expected { unsafe { *p = v } }; unlock(s); return old }
+@arch("avr") @export("__sync_val_compare_and_swap_2") function syncCas2(p: *mut u16, expected: u16, v: u16): u16 { let s = lock(); let old = unsafe { *p }; if old == expected { unsafe { *p = v } }; unlock(s); return old }
+@arch("avr") @export("__sync_val_compare_and_swap_4") function syncCas4(p: *mut u32, expected: u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; if old == expected { unsafe { *p = v } }; unlock(s); return old }
+@arch("avr") @export("__sync_val_compare_and_swap_8") function syncCas8(p: *mut u64, expected: u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; if old == expected { unsafe { *p = v } }; unlock(s); return old }
+@arch("avr") @export("__sync_lock_test_and_set_1") function syncSwap1(p: *mut u8, v: u8): u8 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@arch("avr") @export("__sync_lock_test_and_set_2") function syncSwap2(p: *mut u16, v: u16): u16 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@arch("avr") @export("__sync_lock_test_and_set_4") function syncSwap4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@arch("avr") @export("__sync_lock_test_and_set_8") function syncSwap8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_add_4") function syncAdd4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingAdd(v) }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_sub_4") function syncSub4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingSub(v) }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_and_4") function syncAnd4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old & v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_or_4") function syncOr4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old | v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_xor_4") function syncXor4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old ^ v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_nand_4") function syncNand4(p: *mut u32, v: u32): u32 { let s = lock(); let old = unsafe { *p }; unsafe { *p = !(old & v) }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_add_8") function syncAdd8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingAdd(v) }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_sub_8") function syncSub8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old.wrappingSub(v) }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_and_8") function syncAnd8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old & v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_or_8") function syncOr8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old | v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_xor_8") function syncXor8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = old ^ v }; unlock(s); return old }
+@arch("avr") @export("__sync_fetch_and_nand_8") function syncNand8(p: *mut u64, v: u64): u64 { let s = lock(); let old = unsafe { *p }; unsafe { *p = !(old & v) }; unlock(s); return old }
+
+// A u64 as two u32 halves, and back.
+@arch("avr") function low32(x: u64): u32 { return x as u32 }
+@arch("avr") function high32(x: u64): u32 { return (x >> 32) as u32 }
+
+// 32 x 32 -> 64 bits: four 16 x 16 products.
+@arch("avr")
+function wideMul(a: u32, b: u32): u64 {
+    let a0 = a & 0xFFFF
+    let a1 = a >> 16
+    let b0 = b & 0xFFFF
+    let b1 = b >> 16
+    let p00 = a0.wrappingMul(b0) // (unchecked: a check could call __muldi3, this)
+    let p01 = a0.wrappingMul(b1)
+    let p10 = a1.wrappingMul(b0)
+    let p11 = a1.wrappingMul(b1)
+    let middle = (p00 >> 16) + (p01 & 0xFFFF) + (p10 & 0xFFFF) // at most 3 * 0xFFFF
+    let low = (p00 & 0xFFFF) | (middle << 16)
+    let high = p11 + (p01 >> 16) + (p10 >> 16) + (middle >> 16)
+    return ((high as u64) << 32) | low as u64
+}
+
+@arch("avr") @export("__muldi3")
+function muldi3(a: u64, b: u64): u64 {
+    let p = wideMul(low32(a), low32(b))
+    let cross = low32(a).wrappingMul(high32(b)).wrappingAdd(high32(a).wrappingMul(low32(b)))
+    return (((high32(p).wrappingAdd(cross)) as u64) << 32) | low32(p) as u64
+}
+
+// a / b and a % b, one bit at a time (b is not 0: the program checks that before dividing).
+@arch("avr")
+function divide64(a: u64, b: u64, remainder: bool): u64 {
+    if high32(a) == 0 && high32(b) == 0 {
+        return if remainder { (low32(a) % low32(b)) as u64 } else { (low32(a) / low32(b)) as u64 }
+    }
+    var q: u64 = 0
+    var r: u64 = 0
+    var bit: u32 = 64
+    while bit > 0 {
+        bit -= 1
+        r = shiftLeft64(r, 1) | shiftRight64(a, bit) & 1
+        if r >= b {
+            r = r.wrappingSub(b)
+            q = q | shiftLeft64(1, bit)
+        }
+    }
+    return if remainder { r } else { q }
+}
+
+@arch("avr") @export("__udivdi3") function udivdi3(a: u64, b: u64): u64 { return divide64(a, b, false) }
+@arch("avr") @export("__umoddi3") function umoddi3(a: u64, b: u64): u64 { return divide64(a, b, true) }
+
+@arch("avr") @export("__divdi3")
+function divdi3(a: i64, b: i64): i64 {
+    let q = divide64(magnitude(a), magnitude(b), false)
+    return if (a < 0) != (b < 0) { (0 as u64).wrappingSub(q) as i64 } else { q as i64 }
+}
+
+@arch("avr") @export("__moddi3")
+function moddi3(a: i64, b: i64): i64 {
+    let r = divide64(magnitude(a), magnitude(b), true)
+    return if a < 0 { (0 as u64).wrappingSub(r) as i64 } else { r as i64 }
+}
+
+@arch("avr") function magnitude(x: i64): u64 { return if x < 0 { (0 as u64).wrappingSub(x as u64) } else { x as u64 } }
+
+// Shifts of a u64 by 0 to 63, on its halves.
+@arch("avr")
+function shiftLeft64(x: u64, n: u32): u64 {
+    if n == 0 { return x }
+    let lo = low32(x)
+    let hi = high32(x)
+    if n >= 32 { return ((lo << (n - 32)) as u64) << 32 }
+    return (((hi << n) | (lo >> (32 - n))) as u64) << 32 | (lo << n) as u64
+}
+
+@arch("avr")
+function shiftRight64(x: u64, n: u32): u64 {
+    if n == 0 { return x }
+    let lo = low32(x)
+    let hi = high32(x)
+    if n >= 32 { return (hi >> (n - 32)) as u64 }
+    return ((hi >> n) as u64) << 32 | ((lo >> n) | (hi << (32 - n))) as u64
+}
+
+@arch("avr")
+function shiftRightSigned64(x: u64, n: u32): u64 {
+    if n == 0 { return x }
+    let hi = high32(x) as i32
+    if n >= 32 {
+        let top = (hi >> 31) as u32 // all ones when negative
+        return ((top as u64) << 32) | ((hi >> (n - 32)) as u32) as u64
+    }
+    let lo = low32(x)
+    return (((hi >> n) as u32) as u64) << 32 | ((lo >> n) | ((hi as u32) << (32 - n))) as u64
+}
+
+// (n: LLVM's own calls fill only its low byte)
+@arch("avr") @export("__ashldi3") function ashldi3(x: u64, n: i16): u64 { return shiftLeft64(x, (n as u32) & 63) }
+@arch("avr") @export("__lshrdi3") function lshrdi3(x: u64, n: i16): u64 { return shiftRight64(x, (n as u32) & 63) }
+@arch("avr") @export("__ashrdi3") function ashrdi3(x: u64, n: i16): u64 { return shiftRightSigned64(x, (n as u32) & 63) }
+
+// a * b, and whether it overflowed (`*overflow`: 1 or 0, C's int: 16 bits on AVR).
+@arch("avr") @export("__mulosi4")
+function mulosi4(a: i32, b: i32, overflow: *mut i16): i32 {
+    let p = (a as i64).wrappingMul(b as i64)
+    unsafe { *overflow = if p < -2147483648 || p > 2147483647 { 1 } else { 0 } }
+    return p as i32
+}
+
+@arch("avr") @export("__mulodi4")
+function mulodi4(a: i64, b: i64, overflow: *mut i16): i64 {
+    let negative = (a < 0) != (b < 0)
+    let x = magnitude(a)
+    let y = magnitude(b)
+    // the 128-bit product of the magnitudes, from 32-bit halves
+    let ll = wideMul(low32(x), low32(y))
+    let lh = wideMul(low32(x), high32(y))
+    let hl = wideMul(high32(x), low32(y))
+    let hh = wideMul(high32(x), high32(y))
+    let middle = (high32(ll) as u64).wrappingAdd(low32(lh) as u64).wrappingAdd(low32(hl) as u64)
+    let low = (middle << 32) | low32(ll) as u64
+    let high = hh.wrappingAdd(high32(lh) as u64).wrappingAdd(high32(hl) as u64).wrappingAdd(high32(middle) as u64)
+    let limit: u64 = if negative { 0x8000000000000000 } else { 0x7FFFFFFFFFFFFFFF }
+    unsafe { *overflow = if high != 0 || low > limit { 1 } else { 0 } }
+    let r = if negative { (0 as u64).wrappingSub(low) } else { low }
+    return r as i64
+}

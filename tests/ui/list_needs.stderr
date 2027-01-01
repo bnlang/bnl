@@ -1,0 +1,7 @@
+error: `P` does not implement `Ord`, which `T` needs in `sort`
+ --> tests/ui/list_needs.bnl:5:8
+  |
+5 |     ps.sort()
+  |        ^^^^
+
+bnl0: 1 error

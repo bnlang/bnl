@@ -1,0 +1,280 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Map[K, V]: values found by key (a hash table), stored on the heap.
+//
+//     import alloc.map { Map }
+//     var ages: Map[&str, i32] = Map.new()
+//     ages.set("Ada", 36)
+//     if let age = ages.get("Ada") { println("{age}") }
+//
+// Keys need `Hash` and `==` (`Eq`): numbers, `char`, `bool`, text (`&str`), and structs and
+// enums made of them (the compiler makes their `Hash` and `==`). A `&str`
+// key is not copied: the text must stay valid while it is in the map.
+// A map owns its values: they are cleaned up with it when it goes away (`drop`); `free()`
+// does that earlier. `get`, `getOr`, `at` and `values` give copies, so they need values
+// that are Copy.
+
+import core.mem { sizeOf, alignOf }
+import core.hash { Hash }
+import alloc.heap
+import alloc.list { List }
+
+const EMPTY: u8 = 0
+const REMOVED: u8 = 1
+const FULL: u8 = 0x80 // and up: a key is there, with 7 bits of its hash
+
+// The state of a slot holding a key of hash `h`.
+function tagOf(h: u64): u8 { return 0x80 | (h >> 57) as u8 }
+
+// A key with its value: side by side, so that finding a key brings its value into the cache.
+struct Entry[K, V] {
+    key: K
+    value: V
+}
+
+@alias("অভিধান")
+public struct Map[K: Hash + Eq, V] {
+    entries: *mut Entry[K, V]
+    states: *mut u8  // EMPTY, REMOVED or FULL (with the hash's 7 bits) for each slot
+    capacity: usize  // 0 or a power of 2
+    count: usize     // FULL slots
+    used: usize      // FULL + REMOVED slots
+
+    @alias("নতুন")
+    public function new(): Map[K, V] {
+        return Map { entries: 0 as *mut Entry[K, V], states: 0 as *mut u8,
+                     capacity: 0, count: 0, used: 0 }
+    }
+
+    @alias("দৈর্ঘ্য")
+    public function len(self): usize { return self.count }
+    @alias("খালি")
+    public function isEmpty(self): bool { return self.count == 0 }
+
+    // Adds `key` with `value`, or replaces its value if it is there already.
+    @alias("রাখুন")
+    public function set(mut self, key: K, value: V) {
+        if (self.used + 1) * 4 > self.capacity * 3 { self.grow() }
+        let mask = self.capacity - 1
+        let h = key.hash()
+        let tag = tagOf(h)
+        var i = h as usize & mask
+        var free = self.capacity // the first REMOVED slot seen: reused for a new key
+        unsafe {
+            for {
+                let state = *self.states.add(i)
+                if state == EMPTY { break }
+                if state == tag && (*self.entries.add(i)).key == key {
+                    let slot = &mut (*self.entries.add(i)).value as *mut V
+                    let old = *slot // taken out: cleaned up when this returns
+                    *slot = value
+                    return
+                }
+                if state == REMOVED && free == self.capacity { free = i }
+                i = (i + 1) & mask
+            }
+            if free != self.capacity {
+                i = free
+            } else {
+                self.used += 1
+            }
+            *self.states.add(i) = tag
+            *self.entries.add(i) = Entry { key, value }
+        }
+        self.count += 1
+    }
+
+    // The value of `key`, or null.
+    @needsCopy("V")
+    @alias("গ্রহণ")
+    public function get(self, key: K): V? {
+        let i = self.find(key)
+        if i == self.capacity { return null }
+        unsafe { return (*self.entries.add(i)).value }
+    }
+
+    // The value of `key`, or `default` if it is not there.
+    @needsCopy("V")
+    public function getOr(self, key: K, default: V): V {
+        let i = self.find(key)
+        if i == self.capacity { return default }
+        unsafe { return (*self.entries.add(i)).value }
+    }
+
+    // The value of `key`; stops the program if it is not there.
+    @needsCopy("V")
+    @alias("ঘরে")
+    public function at(self, key: K): V {
+        let i = self.find(key)
+        if i == self.capacity { panic("Map.at: the key is not in the map") }
+        unsafe { return (*self.entries.add(i)).value }
+    }
+
+    @alias("আছে")
+    public function has(self, key: K): bool { return self.find(key) != self.capacity }
+
+    // Removes `key` and returns its value, or null if it was not there.
+    @alias("মুছুন")
+    public function remove(mut self, key: K): V? {
+        let i = self.find(key)
+        if i == self.capacity { return null }
+        self.count -= 1
+        unsafe {
+            *self.states.add(i) = REMOVED
+            let old = *self.entries.add(i) // taken out: its key cleaned up when this returns
+            return old.value
+        }
+    }
+
+    // The keys and the values, in no particular order (new lists: free them).
+    @needsCopy("K")
+    @alias("চাবিগুলো")
+    public function keys(self): List[K] {
+        var out: List[K] = List.withCapacity(self.count)
+        for i in 0..self.capacity {
+            unsafe { if *self.states.add(i) >= FULL { out.push((*self.entries.add(i)).key) } }
+        }
+        return out
+    }
+
+    // Calls `visit` with each key and its value, in no particular order: for keys that are
+    // not Copy (`string`), where keys() cannot copy them out.
+    //
+    //     counts.each((word, n) => println("{word.text()}: {*n}"))
+    public function each(self, visit: function(&K, &V)) {
+        for i in 0..self.capacity {
+            unsafe {
+                if *self.states.add(i) >= FULL { visit(&(*self.entries.add(i)).key, &(*self.entries.add(i)).value) }
+            }
+        }
+    }
+
+    @needsCopy("V")
+    @alias("মানগুলো")
+    public function values(self): List[V] {
+        var out: List[V] = List.withCapacity(self.count)
+        for i in 0..self.capacity {
+            unsafe { if *self.states.add(i) >= FULL { out.push((*self.entries.add(i)).value) } }
+        }
+        return out
+    }
+
+    // Removes all keys, cleaning up their values (keeps the memory for reuse).
+    @alias("পরিষ্কার")
+    public function clear(mut self) {
+        self.dropValues()
+        for i in 0..self.capacity { unsafe { *self.states.add(i) = EMPTY } }
+        self.count = 0
+        self.used = 0
+    }
+
+    // Runs by itself when the map goes away: the values, then the memory.
+    function drop(mut self) { self.free() }
+
+    // Cleans up the values and gives the memory back now. The map is empty afterwards (and
+    // can be used again).
+    public function free(mut self) {
+        self.dropValues()
+        self.release()
+    }
+
+    // Cleans up the keys and values (a `string` key has memory too).
+    function dropValues(mut self) {
+        for i in 0..self.capacity {
+            unsafe {
+                if *self.states.add(i) >= FULL {
+                    *self.states.add(i) = REMOVED
+                    let entry = *self.entries.add(i) // taken out: cleaned up here
+                }
+            }
+        }
+    }
+
+    // Gives the memory back (the values must be gone or moved elsewhere).
+    function release(mut self) {
+        if self.capacity > 0 {
+            unsafe {
+                heap.release(self.entries as *mut u8, self.capacity * sizeOf[Entry[K, V]](), alignOf[Entry[K, V]]())
+                heap.release(self.states, self.capacity, 1)
+            }
+        }
+        self.entries = 0 as *mut Entry[K, V]
+        self.states = 0 as *mut u8
+        self.capacity = 0
+        self.count = 0
+        self.used = 0
+    }
+
+    // The slot of `key`, or `capacity` if it is not there.
+    function find(self, key: K): usize {
+        if self.count == 0 { return self.capacity }
+        let mask = self.capacity - 1
+        let h = key.hash()
+        let tag = tagOf(h)
+        var i = h as usize & mask
+        unsafe {
+            for {
+                let state = *self.states.add(i)
+                if state == EMPTY { return self.capacity }
+                if state == tag && (*self.entries.add(i)).key == key { return i }
+                i = (i + 1) & mask
+            }
+        }
+    }
+
+    // A table twice as big (or 8 slots), with every key put in again.
+    function grow(mut self) {
+        let oldEntries = self.entries
+        let oldStates = self.states
+        let oldCapacity = self.capacity
+        let capacity = if oldCapacity == 0 { 8 } else { oldCapacity * 2 }
+        unsafe {
+            self.entries = heap.allocate(capacity * sizeOf[Entry[K, V]](), alignOf[Entry[K, V]]()) as *mut Entry[K, V]
+            self.states = heap.allocate(capacity, 1)
+            for i in 0..capacity { *self.states.add(i) = EMPTY }
+        }
+        self.capacity = capacity
+        self.used = self.count
+        // moved over: each key is new to the table, so it goes in the first empty slot
+        let mask = capacity - 1
+        for k in 0..oldCapacity {
+            unsafe {
+                let state = *oldStates.add(k)
+                if state >= FULL {
+                    let old = oldEntries.add(k)
+                    var i = (*old).key.hash() as usize & mask
+                    while *self.states.add(i) != EMPTY { i = (i + 1) & mask }
+                    *self.states.add(i) = state
+                    *self.entries.add(i) = *old
+                }
+            }
+        }
+        if oldCapacity > 0 {
+            unsafe {
+                heap.release(oldEntries as *mut u8, oldCapacity * sizeOf[Entry[K, V]](), alignOf[Entry[K, V]]())
+                heap.release(oldStates, oldCapacity, 1)
+            }
+        }
+    }
+}
+
+// "{map}": `{a: 1, b: 2}` (in no particular order), keys and values shown by their `Display`.
+implement[K: Hash + Eq + Display, V: Display] Display for Map[K, V] {
+    function format(self, out: &mut string) {
+        out.push("{{")
+        var first = true
+        for i in 0..self.capacity {
+            unsafe {
+                if *self.states.add(i) >= FULL {
+                    if !first { out.push(", ") }
+                    first = false
+                    (&(*self.entries.add(i)).key).format(out)
+                    out.push(": ")
+                    (&(*self.entries.add(i)).value).format(out)
+                }
+            }
+        }
+        out.push("}}")
+    }
+}

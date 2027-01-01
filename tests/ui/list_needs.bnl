@@ -1,0 +1,7 @@
+// `sort` needs items that are Ord, `contains` items that are Eq.
+struct P { x: i32 }
+function main() {
+    var ps: List[P] = List.new()
+    ps.sort()
+    println("{ps.contains(&P { x: 1 })}")
+}

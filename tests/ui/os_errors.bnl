@@ -1,0 +1,10 @@
+// Errors with `while let` and the OS library.
+
+import std.fs
+
+function main() {
+    var n = 3
+    while let x = n { n -= 1 }
+    let text: string = fs.readFile("a.txt")
+    fs.writeFile("a.txt", 5)
+}

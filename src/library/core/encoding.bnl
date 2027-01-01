@@ -1,0 +1,137 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Bytes as text and back: hex ("48656c6c6f") and base64 ("SGVsbG8=", as in PEM
+// certificates, e-mail and HTTP; the URL form uses - and _ and no = at the end).
+//
+//     import core.encoding
+//     let hex = encoding.toHex("Hi".bytes())              // "4869"
+//     let back = encoding.fromHex(hex.text())?          // List[u8]: 0x48 0x69
+//     let b64 = encoding.toBase64("Hello".bytes())        // "SGVsbG8="
+//
+// Decoding fails (ErrorKind.InvalidData) on text that is not the encoding.
+
+import alloc.list { List }
+
+// ---- Hex ------------------------------------------------------------------------
+
+// Two lowercase hex digits per byte.
+public function toHex(data: &[]u8): string {
+    let digits = "0123456789abcdef".bytes()
+    var out = string.new()
+    for b in data {
+        out.pushByte(digits[(b >> 4) as usize])
+        out.pushByte(digits[(b & 15) as usize])
+    }
+    return out
+}
+
+// The bytes of hex text (upper- or lowercase digits, two per byte).
+public function fromHex(text: &str): List[u8]! {
+    let t = text.bytes()
+    if t.len() % 2 != 0 { return error(Error.of(ErrorKind.InvalidData, "hex text must have an even number of digits")) }
+    var out: List[u8] = List.withCapacity(t.len() / 2)
+    var i: usize = 0
+    while i < t.len() {
+        let high = hexDigit(t[i])
+        let low = hexDigit(t[i + 1])
+        if high > 15 || low > 15 { return error(Error.of(ErrorKind.InvalidData, "not a hex digit")) }
+        out.push((high << 4) | low)
+        i += 2
+    }
+    return out
+}
+
+function hexDigit(c: u8): u8 {
+    if c >= '0' as u8 && c <= '9' as u8 { return c - '0' as u8 }
+    if c >= 'a' as u8 && c <= 'f' as u8 { return c - 'a' as u8 + 10 }
+    if c >= 'A' as u8 && c <= 'F' as u8 { return c - 'A' as u8 + 10 }
+    return 255
+}
+
+// ---- Base64 ---------------------------------------------------------------------
+
+// Base64 (RFC 4648): 4 characters for each 3 bytes, ending with = to a multiple of 4.
+public function toBase64(data: &[]u8): string {
+    return base64(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
+}
+
+// The URL and file name form: - and _ for + and /, and no = at the end.
+public function toBase64Url(data: &[]u8): string {
+    return base64(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false)
+}
+
+function base64(data: &[]u8, alphabet: &str, pad: bool): string {
+    let a = alphabet.bytes()
+    var out = string.new()
+    var i: usize = 0
+    while i + 3 <= data.len() {
+        let n = (data[i] as u32 << 16) | (data[i + 1] as u32 << 8) | data[i + 2] as u32
+        out.pushByte(a[(n >> 18) as usize])
+        out.pushByte(a[((n >> 12) & 63) as usize])
+        out.pushByte(a[((n >> 6) & 63) as usize])
+        out.pushByte(a[(n & 63) as usize])
+        i += 3
+    }
+    let rest = data.len() - i
+    if rest == 1 {
+        let n = data[i] as u32 << 16
+        out.pushByte(a[(n >> 18) as usize])
+        out.pushByte(a[((n >> 12) & 63) as usize])
+        if pad { out.push("==") }
+    } else if rest == 2 {
+        let n = (data[i] as u32 << 16) | (data[i + 1] as u32 << 8)
+        out.pushByte(a[(n >> 18) as usize])
+        out.pushByte(a[((n >> 12) & 63) as usize])
+        out.pushByte(a[((n >> 6) & 63) as usize])
+        if pad { out.pushByte('=' as u8) }
+    }
+    return out
+}
+
+// The bytes of base64 text. Spaces and line breaks are skipped (PEM breaks lines every 64
+// characters); the = at the end may be there or not. Both alphabets are taken (+/ and -_).
+public function fromBase64(text: &str): List[u8]! {
+    var out: List[u8] = List.withCapacity(text.len() / 4 * 3 + 3)
+    var n: u32 = 0     // the bits collected
+    var count = 0      // how many characters are in `n`
+    var ended = false  // an = was seen: only more = and spaces may come
+    for c in text.bytes() {
+        if c == ' ' as u8 || c == '\n' as u8 || c == '\r' as u8 || c == '\t' as u8 { continue }
+        if c == '=' as u8 {
+            ended = true
+            continue
+        }
+        if ended { return error(Error.of(ErrorKind.InvalidData, "base64 text goes on after the = at the end")) }
+        let v = base64Value(c)
+        if v > 63 { return error(Error.of(ErrorKind.InvalidData, "not a base64 character")) }
+        n = (n << 6) | v as u32
+        count += 1
+        if count == 4 {
+            out.push((n >> 16) as u8)
+            out.push((n >> 8) as u8)
+            out.push(n as u8)
+            n = 0
+            count = 0
+        }
+    }
+    if count == 1 { return error(Error.of(ErrorKind.InvalidData, "base64 text is cut short")) }
+    if count == 2 { out.push((n >> 4) as u8) }
+    if count == 3 {
+        out.push((n >> 10) as u8)
+        out.push((n >> 2) as u8)
+    }
+    return out
+}
+
+// The same as fromBase64 (which takes both alphabets), by its usual name.
+public function fromBase64Url(text: &str): List[u8]! { return fromBase64(text)? }
+
+function base64Value(c: u8): u8 {
+    if c >= 'A' as u8 && c <= 'Z' as u8 { return c - 'A' as u8 }
+    if c >= 'a' as u8 && c <= 'z' as u8 { return c - 'a' as u8 + 26 }
+    if c >= '0' as u8 && c <= '9' as u8 { return c - '0' as u8 + 52 }
+    if c == '+' as u8 || c == '-' as u8 { return 62 }
+    if c == '/' as u8 || c == '_' as u8 { return 63 }
+    return 255
+}

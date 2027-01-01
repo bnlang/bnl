@@ -1,0 +1,990 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Regular expressions, in time linear in the text (no backtracking: no pattern can make a
+// search take exponential time, so patterns from users are safe). Works on Unicode code
+// points: "[\u{0980}-\u{09FF}]+" (Bangla) and "." match letters whole.
+//
+//     import core.regex { Regex }
+//     let re = Regex.new(r"(\d{4})-(\d{2})-(?<day>\d{2})")?
+//     if re.isMatch(text) { ... }
+//     if let m = re.find(text) { println("{m.start}..{m.end}: {m.text()}") }
+//     if let c = re.captures("on 2026-12-18") {
+//         println(c.text(1))                  // "2026" ("" if the group did not take part)
+//         if let day = c.name("day") { ... }   // "18"
+//     }
+//     for m in re.findAll(text).iter() { ... }
+//     let s = re.replaceAll(text, "$3/$2/$1")  // $n, ${name}, $$ for $
+//     let parts = Regex.new(r"\s*,\s*")?.split("a , b,c")
+//
+// Syntax: literals; . (any but \n; any with (?s)); [abc] [a-z] [^0-9] [\d\s]; \d \w \s and
+// \D \W \S (ASCII: [0-9], [A-Za-z0-9_], white space); \b \B (word boundary); ^ $ (text, or
+// line with (?m)); \A \z (text); groups (...), (?:...), (?<name>...), (?P<name>...);
+// a|b; * + ? {n} {n,} {n,m}, lazy with a ? after; flags (?i) (ASCII case), (?m), (?s), also
+// as (?i:...); escapes \n \t \r \f \v \0 \xHH \u{HHHH} and \ before any punctuation. Not supported (they need backtracking): back references, look-around.
+
+import alloc.list { List }
+
+// ---- the program ----
+
+const OP_CHAR: u8 = 0      // a: the code point
+const OP_CLASS: u8 = 1     // a: the class
+const OP_ANY: u8 = 2       // any code point but \n
+const OP_ANY_ALL: u8 = 3   // any code point
+const OP_SPLIT: u8 = 4     // a first, then b
+const OP_JUMP: u8 = 5      // a
+const OP_SAVE: u8 = 6      // a: the slot
+const OP_ASSERT: u8 = 7    // a: the kind
+const OP_MATCH: u8 = 8
+
+const AT_TEXT_START: u32 = 0
+const AT_TEXT_END: u32 = 1
+const AT_LINE_START: u32 = 2
+const AT_LINE_END: u32 = 3
+const AT_WORD: u32 = 4
+const AT_NOT_WORD: u32 = 5
+
+const MAX_PROGRAM: usize = 200000
+
+struct Inst {
+    op: u8
+    a: u32
+    b: u32
+}
+
+struct Range {
+    low: u32
+    high: u32
+}
+
+struct Class {
+    ranges: List[Range]
+    negated: bool
+}
+
+// A compiled regular expression: make it once, use it on many texts (from many threads).
+public struct Regex {
+    program: List[Inst]
+    classes: List[Class]
+    groups: usize          // capture groups, the whole match (0) included
+    names: List[string]    // the name of each group ("" if none)
+    source: string
+    anchored: bool         // starts with \A or ^ (without (?m)): only from the start
+
+    // Compiles `pattern`; fails (InvalidInput) with what is wrong and where.
+    public function new(pattern: &str): Regex! {
+        var p = Parser { pattern: pattern, b: pattern.bytes(), at: 0, groups: 1, names: List.new(), flagsI: false, flagsM: false, flagsS: false }
+        p.names.push(string.new())
+        let node = p.alternation(0)?
+        if p.at < p.b.len() { return error(p.error("unmatched ')'")) }
+        var c = Compiler { program: List.new(), classes: List.new() }
+        c.emit(OP_SAVE, 0, 0)
+        c.node(&node)?
+        c.emit(OP_SAVE, 1, 0)
+        c.emit(OP_MATCH, 0, 0)
+        let anchored = c.program.len() > 1 && c.program.items()[1].op == OP_ASSERT && c.program.items()[1].a == AT_TEXT_START
+        return Regex {
+            program: c.program, classes: c.classes, groups: p.groups, names: p.names, source: string.from(pattern),
+            anchored: anchored,
+        }
+    }
+
+    // The pattern it was made from.
+    public function pattern(self): &str { return self.source.text() }
+
+    // How many capture groups (the whole match, group 0, counts).
+    public function groupCount(self): usize { return self.groups }
+
+    // Whether the pattern matches somewhere in `text`.
+    public function isMatch(self, text: &str): bool {
+        var slots: List[usize] = List.new()
+        return self.search(text, 0, &mut slots)
+    }
+
+    // The first (leftmost) match.
+    public function find(self, text: &str): Match? { return self.findAt(text, 0) }
+
+    // The first match starting at byte `start` or after.
+    public function findAt(self, text: &str, start: usize): Match? {
+        var slots: List[usize] = List.new()
+        if !self.search(text, start, &mut slots) { return null }
+        return Match { haystack: text, start: slots.items()[0], end: slots.items()[1] }
+    }
+
+    // Every match, left to right, not overlapping.
+    public function findAll(self, text: &str): List[Match] {
+        var out: List[Match] = List.new()
+        var at: usize = 0
+        var slots: List[usize] = List.new()
+        while at <= text.len() && self.search(text, at, &mut slots) {
+            let s = slots.items()[0]
+            let e = slots.items()[1]
+            out.push(Match { haystack: text, start: s, end: e })
+            at = if e > s { e } else { nextBoundary(text, e) }
+        }
+        return out
+    }
+
+    // The first match with its groups.
+    public function captures(self, text: &str): Captures? {
+        var slots: List[usize] = List.new()
+        if !self.search(text, 0, &mut slots) { return null }
+        return Captures { haystack: text, slots: slots, names: &self.names }
+    }
+
+    // Every match with its groups.
+    public function capturesAll(self, text: &str): List[Captures] {
+        var out: List[Captures] = List.new()
+        var at: usize = 0
+        for {
+            if at > text.len() { break }
+            var slots: List[usize] = List.new()
+            if !self.search(text, at, &mut slots) { break }
+            let s = slots.items()[0]
+            let e = slots.items()[1]
+            out.push(Captures { haystack: text, slots: slots, names: &self.names })
+            at = if e > s { e } else { nextBoundary(text, e) }
+        }
+        return out
+    }
+
+    // `text` with the first match replaced by `replacement` ($0..$9, ${n}, ${name}, $$).
+    public function replace(self, text: &str, replacement: &str): string { return self.replaceN(text, replacement, 1) }
+
+    // `text` with every match replaced.
+    public function replaceAll(self, text: &str, replacement: &str): string { return self.replaceN(text, replacement, 0) }
+
+    // `text` with each match replaced by what `make` gives for it.
+    public function replaceWith(self, text: &str, make: function(&Captures): string): string {
+        var out = string.new()
+        var last: usize = 0
+        for c in self.capturesAll(text).iter() {
+            out.push(&text[last..c.slots.items()[0]])
+            let r = make(c)
+            out.push(r.text())
+            last = c.slots.items()[1]
+        }
+        out.push(&text[last..])
+        return out
+    }
+
+    // The parts of `text` between the matches.
+    public function split(self, text: &str): List[&str] {
+        var out: List[&str] = List.new()
+        var last: usize = 0
+        for m in self.findAll(text).iter() {
+            if m.end == m.start && (m.start == 0 || m.start == text.len()) { continue }
+            out.push(&text[last..m.start])
+            last = m.end
+        }
+        out.push(&text[last..])
+        return out
+    }
+
+    function replaceN(self, text: &str, replacement: &str, limit: usize): string {
+        var out = string.new()
+        var last: usize = 0
+        var count: usize = 0
+        for c in self.capturesAll(text).iter() {
+            if limit > 0 && count == limit { break }
+            out.push(&text[last..c.slots.items()[0]])
+            c.expand(replacement, &mut out)
+            last = c.slots.items()[1]
+            count += 1
+        }
+        out.push(&text[last..])
+        return out
+    }
+
+    // The Pike VM: every thread advances one code point at a time, at most one thread per
+    // instruction (the one of highest priority), so the work is (text length) × (program
+    // size). `slots` gets the groups of the leftmost-first match.
+    function search(self, text: &str, start: usize, slots: &mut List[usize]): bool {
+        let b = text.bytes()
+        let n = self.program.len()
+        let width = 2 * self.groups
+        var vm = Vm {
+            current: Threads.new(n, width), next: Threads.new(n, width), work: List.new(), scratch: List.new(),
+        }
+        for i in 0..width { vm.scratch.push(NONE) }
+        var matched = false
+        var pos = start
+        for {
+            if !matched && (pos == start || !self.anchored) {
+                for i in 0..width { vm.scratch.set(i, NONE) }
+                self.addThread(&mut vm, false, 0, b, pos)
+            }
+            var c: u32 = 0
+            var size: usize = 0
+            if pos < b.len() { size = decode(b, pos, &mut c) }
+            if vm.current.count == 0 {
+                // nothing alive here: try from the next position (unless that cannot help)
+                if matched || self.anchored || pos >= b.len() { break }
+                vm.current.clear() // forget the instructions visited here
+                pos += size
+                continue
+            }
+            vm.next.clear()
+            var t: usize = 0
+            while t < vm.current.count {
+                let pc = vm.current.pcs.items()[t]
+                let inst = &self.program.items()[pc as usize]
+                if inst.op == OP_MATCH {
+                    matched = true
+                    slots.clear()
+                    for i in 0..width { slots.push(vm.current.slot(t, i)) }
+                    break // the threads after this one have lower priority
+                }
+                if size > 0 && self.accepts(inst, c) {
+                    for i in 0..width { vm.scratch.set(i, vm.current.slot(t, i)) }
+                    self.addThread(&mut vm, true, pc + 1, b, pos + size)
+                }
+                t += 1
+            }
+            let old = vm.current
+            vm.current = vm.next
+            vm.next = old
+            if pos >= b.len() {
+                // the threads still waiting can only end with a Match at the end
+                if vm.current.count > 0 && !matched {
+                    var k: usize = 0
+                    while k < vm.current.count {
+                        if self.program.items()[vm.current.pcs.items()[k] as usize].op == OP_MATCH {
+                            matched = true
+                            slots.clear()
+                            for i in 0..width { slots.push(vm.current.slot(k, i)) }
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                break
+            }
+            pos += size
+        }
+        return matched
+    }
+
+    function accepts(self, inst: &Inst, c: u32): bool {
+        if inst.op == OP_CHAR { return c == inst.a }
+        if inst.op == OP_ANY { return c != '\n' as u32 }
+        if inst.op == OP_ANY_ALL { return true }
+        if inst.op == OP_CLASS {
+            let cl = &self.classes.items()[inst.a as usize]
+            var inside = false
+            for r in cl.ranges.iter() {
+                if c >= r.low && c <= r.high { inside = true; break }
+            }
+            return inside != cl.negated
+        }
+        return false
+    }
+
+    // Adds the thread at `pc` (with vm.scratch as its groups) to the current or next list,
+    // following jumps, splits, saves and assertions at once (in priority order).
+    function addThread(self, vm: &mut Vm, toNext: bool, pc: u32, b: &[]u8, pos: usize) {
+        vm.work.clear()
+        vm.work.push(Work { pc: pc, slot: NONE, value: 0 })
+        while vm.work.len() > 0 {
+            if let w = vm.work.pop() {
+                if w.slot != NONE { // put a saved slot back
+                    vm.scratch.set(w.slot, w.value)
+                    continue
+                }
+                let list = if toNext { &mut vm.next } else { &mut vm.current }
+                if list.has(w.pc) { continue }
+                list.mark(w.pc)
+                let inst = &self.program.items()[w.pc as usize]
+                if inst.op == OP_JUMP {
+                    vm.work.push(Work { pc: inst.a, slot: NONE, value: 0 })
+                } else if inst.op == OP_SPLIT {
+                    vm.work.push(Work { pc: inst.b, slot: NONE, value: 0 }) // the second, after the first
+                    vm.work.push(Work { pc: inst.a, slot: NONE, value: 0 })
+                } else if inst.op == OP_SAVE {
+                    let s = inst.a as usize
+                    if s < vm.scratch.len() {
+                        vm.work.push(Work { pc: 0, slot: s, value: vm.scratch.items()[s] })
+                        vm.scratch.set(s, pos)
+                    }
+                    vm.work.push(Work { pc: w.pc + 1, slot: NONE, value: 0 })
+                } else if inst.op == OP_ASSERT {
+                    if assertion(inst.a, b, pos) { vm.work.push(Work { pc: w.pc + 1, slot: NONE, value: 0 }) }
+                } else {
+                    list.push(w.pc, vm.scratch.items())
+                }
+            }
+        }
+    }
+}
+
+const NONE: usize = 4294967295 // no position (texts are below 4 GiB)
+
+struct Work {
+    pc: u32
+    slot: usize   // NONE: visit pc; else put `value` back into this slot
+    value: usize
+}
+
+// The threads of one step: their instructions in priority order, their groups, and which
+// instructions have been seen in this step.
+struct Threads {
+    pcs: List[u32]
+    slots: List[usize]
+    seen: List[u32]    // the step mark of each instruction
+    step: u32
+    count: usize
+    width: usize
+
+    function new(n: usize, width: usize): Threads {
+        var seen: List[u32] = List.withCapacity(n)
+        for i in 0..n { seen.push(0) }
+        return Threads { pcs: List.new(), slots: List.new(), seen: seen, step: 1, count: 0, width: width }
+    }
+
+    function clear(mut self) {
+        self.count = 0
+        self.pcs.clear()
+        self.slots.clear()
+        self.step += 1
+    }
+
+    function has(self, pc: u32): bool { return self.seen.items()[pc as usize] == self.step }
+    function mark(mut self, pc: u32) { self.seen.set(pc as usize, self.step) }
+
+    function push(mut self, pc: u32, slots: &[]usize) {
+        self.pcs.push(pc)
+        self.slots.pushAll(slots)
+        self.count += 1
+    }
+
+    function slot(self, t: usize, i: usize): usize { return self.slots.items()[t * self.width + i] }
+}
+
+struct Vm {
+    current: Threads
+    next: Threads
+    work: List[Work]
+    scratch: List[usize]
+}
+
+function assertion(kind: u32, b: &[]u8, pos: usize): bool {
+    if kind == AT_TEXT_START { return pos == 0 }
+    if kind == AT_TEXT_END { return pos == b.len() }
+    if kind == AT_LINE_START { return pos == 0 || b[pos - 1] == '\n' as u8 }
+    if kind == AT_LINE_END { return pos == b.len() || b[pos] == '\n' as u8 }
+    let before = pos > 0 && isWordByte(b[pos - 1])
+    let after = pos < b.len() && isWordByte(b[pos])
+    if kind == AT_WORD { return before != after }
+    return before == after
+}
+
+function isWordByte(c: u8): bool {
+    return (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) || (c >= '0' as u8 && c <= '9' as u8) || c == '_' as u8
+}
+
+// The code point at `at` into `c`; its length in bytes (1 for a broken byte, taken as is).
+function decode(b: &[]u8, at: usize, c: &mut u32): usize {
+    let x = b[at]
+    if x < 0x80 { *c = x as u32; return 1 }
+    var n: usize = 0
+    var v: u32 = 0
+    if (x & 0xE0) == 0xC0 { n = 2; v = (x & 0x1F) as u32 }
+    else if (x & 0xF0) == 0xE0 { n = 3; v = (x & 0x0F) as u32 }
+    else if (x & 0xF8) == 0xF0 { n = 4; v = (x & 0x07) as u32 }
+    else { *c = x as u32; return 1 }
+    if at + n > b.len() { *c = x as u32; return 1 }
+    for i in 1..n { v = (v << 6) | (b[at + i] & 0x3F) as u32 }
+    *c = v
+    return n
+}
+
+function nextBoundary(text: &str, at: usize): usize {
+    if at >= text.len() { return at + 1 }
+    var c: u32 = 0
+    return at + decode(text.bytes(), at, &mut c)
+}
+
+// ---- matches ----
+
+// Where a match is in the text it was found in (byte offsets).
+public struct Match {
+    haystack: &str
+    public start: usize
+    public end: usize
+
+    public function text(self): &str { return &self.haystack[self.start..self.end] }
+    public function len(self): usize { return self.end - self.start }
+}
+
+// A match and its groups.
+public struct Captures {
+    haystack: &str
+    slots: List[usize]
+    names: &List[string]
+
+    // The text of group `i` (0: the whole match), or null if it did not take part.
+    public function get(self, i: usize): &str? {
+        if 2 * i + 1 >= self.slots.len() { return null }
+        let s = self.slots.items()[2 * i]
+        let e = self.slots.items()[2 * i + 1]
+        if s == NONE || e == NONE { return null }
+        return &self.haystack[s..e]
+    }
+
+    // The text of group `i`, or "" if it did not take part.
+    public function text(self, i: usize): &str {
+        if let t = self.get(i) { return t }
+        return ""
+    }
+
+    // Group `i` as a Match.
+    public function at(self, i: usize): Match? {
+        if 2 * i + 1 >= self.slots.len() { return null }
+        let s = self.slots.items()[2 * i]
+        let e = self.slots.items()[2 * i + 1]
+        if s == NONE || e == NONE { return null }
+        return Match { haystack: self.haystack, start: s, end: e }
+    }
+
+    // The text of the group named `name`.
+    public function name(self, name: &str): &str? {
+        for i in 0..self.names.len() {
+            if self.names.items()[i].text() == name { return self.get(i) }
+        }
+        return null
+    }
+
+    // How many groups (the whole match included).
+    public function len(self): usize { return self.slots.len() / 2 }
+
+    // `template` with $n, ${n}, ${name} and $$ filled in, added to `out`.
+    public function expand(self, template: &str, out: &mut string) {
+        let t = template.bytes()
+        var i: usize = 0
+        while i < t.len() {
+            if t[i] != '$' as u8 || i + 1 >= t.len() {
+                out.pushByte(t[i])
+                i += 1
+                continue
+            }
+            let n = t[i + 1]
+            if n == '$' as u8 {
+                out.pushByte('$' as u8)
+                i += 2
+            } else if n >= '0' as u8 && n <= '9' as u8 {
+                out.push(self.text((n - '0' as u8) as usize))
+                i += 2
+            } else if n == '{' as u8 {
+                var j = i + 2
+                while j < t.len() && t[j] != '}' as u8 { j += 1 }
+                if j >= t.len() { out.pushByte('$' as u8); i += 1; continue }
+                let key = &template[i + 2..j]
+                var number: usize = 0
+                var numeric = key.len() > 0
+                for k in key.bytes() {
+                    if k < '0' as u8 || k > '9' as u8 { numeric = false } else { number = number * 10 + (k - '0' as u8) as usize }
+                }
+                if numeric {
+                    out.push(self.text(number))
+                } else if let v = self.name(key) {
+                    out.push(v)
+                }
+                i = j + 1
+            } else {
+                out.pushByte('$' as u8)
+                i += 1
+            }
+        }
+    }
+}
+
+// ---- parsing ----
+
+enum Node {
+    Empty
+    Literal(c: u32)
+    Set(index: usize)            // a class in Parser.sets
+    AnyChar(all: bool)
+    Group(index: usize, inner: List[Node])   // index 0: no capture
+    Concat(items: List[Node])
+    Alternate(items: List[Node])
+    Repeat(inner: List[Node], min: u32, max: u32, greedy: bool)  // max: NO_MAX for none
+    Assert(kind: u32)
+    Class(ranges: List[Range], negated: bool)
+}
+
+const NO_MAX: u32 = 4294967295
+const MAX_REPEAT: u32 = 1000
+
+struct Parser {
+    pattern: &str
+    b: &[]u8
+    at: usize
+    groups: usize
+    names: List[string]
+    flagsI: bool
+    flagsM: bool
+    flagsS: bool
+
+    function error(self, message: &str): Error {
+        return Error.of(ErrorKind.InvalidInput, "regex /{self.pattern}/: {message} (at byte {self.at})")
+    }
+
+    function more(self): bool { return self.at < self.b.len() }
+    function peek(self): u8 { return self.b[self.at] }
+
+    function alternation(mut self, depth: usize): Node! {
+        if depth > 200 { return error(self.error("nested too deep")) }
+        var items: List[Node] = List.new()
+        items.push(self.concatenation(depth)?)
+        while self.more() && self.peek() == '|' as u8 {
+            self.at += 1
+            items.push(self.concatenation(depth)?)
+        }
+        if items.len() == 1 { return items.remove(0) }
+        return Node.Alternate(items)
+    }
+
+    function concatenation(mut self, depth: usize): Node! {
+        var items: List[Node] = List.new()
+        while self.more() && self.peek() != '|' as u8 && self.peek() != ')' as u8 {
+            let atom = self.atom(depth)?
+            items.push(self.quantified(atom)?)
+        }
+        if items.len() == 0 { return Node.Empty }
+        if items.len() == 1 { return items.remove(0) }
+        return Node.Concat(items)
+    }
+
+    function quantified(mut self, atom: Node): Node! {
+        var node = atom
+        while self.more() {
+            let c = self.peek()
+            var min: u32 = 0
+            var max: u32 = NO_MAX
+            if c == '*' as u8 {
+                self.at += 1
+            } else if c == '+' as u8 {
+                min = 1
+                self.at += 1
+            } else if c == '?' as u8 {
+                max = 1
+                self.at += 1
+            } else if c == '{' as u8 {
+                let save = self.at
+                self.at += 1
+                if let lo = self.number() {
+                    min = lo
+                    max = lo
+                    if self.more() && self.peek() == ',' as u8 {
+                        self.at += 1
+                        max = NO_MAX
+                        if let hi = self.number() { max = hi }
+                    }
+                    if !self.more() || self.peek() != '}' as u8 { return error(self.error("a repetition {{n,m}} without its '}}'")) }
+                    self.at += 1
+                    if max != NO_MAX && max < min { return error(self.error("a repetition {{n,m}} with m below n")) }
+                    if min > MAX_REPEAT || (max != NO_MAX && max > MAX_REPEAT) { return error(self.error("a repetition over {MAX_REPEAT}")) }
+                } else {
+                    self.at = save // a literal '{'
+                    return node
+                }
+            } else {
+                return node
+            }
+            var greedy = true
+            if self.more() && self.peek() == '?' as u8 {
+                greedy = false
+                self.at += 1
+            }
+            match node {
+                .Empty => { return error(self.error("nothing to repeat")) }
+                .Assert(_) => { return error(self.error("an anchor cannot be repeated")) }
+                _ => {}
+            }
+            var inner: List[Node] = List.new()
+            inner.push(node)
+            node = Node.Repeat(inner, min, max, greedy)
+        }
+        return node
+    }
+
+    function number(mut self): u32? {
+        let start = self.at
+        var v: u32 = 0
+        while self.more() && self.peek() >= '0' as u8 && self.peek() <= '9' as u8 {
+            if v < 100000 { v = v * 10 + (self.peek() - '0' as u8) as u32 }
+            self.at += 1
+        }
+        if self.at == start { return null }
+        return v
+    }
+
+    function literal(self, c: u32): Node {
+        if self.flagsI {
+            let lower = lowerAscii(c)
+            let upper = upperAscii(c)
+            if lower != upper {
+                var r: List[Range] = List.new()
+                r.push(Range { low: lower, high: lower })
+                r.push(Range { low: upper, high: upper })
+                return Node.Class(r, false)
+            }
+        }
+        return Node.Literal(c)
+    }
+
+    function atom(mut self, depth: usize): Node! {
+        var c: u32 = 0
+        let size = decode(self.b, self.at, &mut c)
+        if c == '(' as u32 {
+            self.at += 1
+            return self.group(depth)?
+        }
+        if c == '[' as u32 {
+            self.at += 1
+            return self.class()?
+        }
+        if c == '.' as u32 { self.at += 1; return Node.AnyChar(self.flagsS) }
+        if c == '^' as u32 { self.at += 1; return Node.Assert(if self.flagsM { AT_LINE_START } else { AT_TEXT_START }) }
+        if c == '$' as u32 { self.at += 1; return Node.Assert(if self.flagsM { AT_LINE_END } else { AT_TEXT_END }) }
+        if c == '*' as u32 || c == '+' as u32 || c == '?' as u32 { return error(self.error("nothing to repeat")) }
+        if c == '\\' as u32 {
+            self.at += 1
+            if !self.more() { return error(self.error("a \\ at the end")) }
+            let e = self.peek()
+            if e == 'b' as u8 { self.at += 1; return Node.Assert(AT_WORD) }
+            if e == 'B' as u8 { self.at += 1; return Node.Assert(AT_NOT_WORD) }
+            if e == 'A' as u8 { self.at += 1; return Node.Assert(AT_TEXT_START) }
+            if e == 'z' as u8 { self.at += 1; return Node.Assert(AT_TEXT_END) }
+            var ranges: List[Range] = List.new()
+            var negated = false
+            if self.shorthand(e, &mut ranges, &mut negated) {
+                self.at += 1
+                return Node.Class(ranges, negated)
+            }
+            let v = self.escape()?
+            return self.literal(v)
+        }
+        self.at += size
+        return self.literal(c)
+    }
+
+    // \d \w \s \D \W \S into ranges.
+    function shorthand(self, e: u8, ranges: &mut List[Range], negated: &mut bool): bool {
+        let lower = if e >= 'A' as u8 && e <= 'Z' as u8 { e + 32 } else { e }
+        if lower != 'd' as u8 && lower != 'w' as u8 && lower != 's' as u8 { return false }
+        if lower == 'd' as u8 { ranges.push(Range { low: '0' as u32, high: '9' as u32 }) }
+        if lower == 'w' as u8 {
+            ranges.push(Range { low: '0' as u32, high: '9' as u32 })
+            ranges.push(Range { low: 'A' as u32, high: 'Z' as u32 })
+            ranges.push(Range { low: 'a' as u32, high: 'z' as u32 })
+            ranges.push(Range { low: '_' as u32, high: '_' as u32 })
+        }
+        if lower == 's' as u8 {
+            ranges.push(Range { low: 9, high: 13 })
+            ranges.push(Range { low: 32, high: 32 })
+        }
+        *negated = e != lower
+        return true
+    }
+
+    // After a \ (not \d etc.): the code point.
+    function escape(mut self): u32! {
+        let e = self.peek()
+        self.at += 1
+        if e == 'n' as u8 { return 10 }
+        if e == 't' as u8 { return 9 }
+        if e == 'r' as u8 { return 13 }
+        if e == 'f' as u8 { return 12 }
+        if e == 'v' as u8 { return 11 }
+        if e == '0' as u8 { return 0 }
+        if e == 'x' as u8 {
+            if self.at + 2 > self.b.len() { return error(self.error("\\x needs two hex digits")) }
+            let v = self.hex(self.at, self.at + 2)?
+            self.at += 2
+            return v
+        }
+        if e == 'u' as u8 {
+            if !self.more() || self.peek() != '{' as u8 { return error(self.error("write \\u{{HHHH}}")) }
+            let start = self.at + 1
+            var end = start
+            while end < self.b.len() && self.b[end] != '}' as u8 { end += 1 }
+            if end >= self.b.len() || end == start || end - start > 6 { return error(self.error("write \\u{{HHHH}}")) }
+            let v = self.hex(start, end)?
+            if v > 0x10FFFF { return error(self.error("no such code point")) }
+            self.at = end + 1
+            return v
+        }
+        if (e >= 'a' as u8 && e <= 'z' as u8) || (e >= 'A' as u8 && e <= 'Z' as u8) || (e >= '0' as u8 && e <= '9' as u8) {
+            self.at -= 1
+            if e == 'p' as u8 || e == 'P' as u8 { return error(self.error("Unicode classes (\\p) are not supported yet")) }
+            if e >= '1' as u8 && e <= '9' as u8 { return error(self.error("back references are not supported (they need backtracking)")) }
+            return error(self.error("unknown escape \\{e as char}"))
+        }
+        var c: u32 = 0
+        let size = decode(self.b, self.at - 1, &mut c)
+        self.at += size - 1
+        return c
+    }
+
+    function hex(self, start: usize, end: usize): u32! {
+        var v: u32 = 0
+        for i in start..end {
+            let c = self.b[i]
+            var d: u32 = 0
+            if c >= '0' as u8 && c <= '9' as u8 { d = (c - '0' as u8) as u32 }
+            else if c >= 'a' as u8 && c <= 'f' as u8 { d = (c - 'a' as u8) as u32 + 10 }
+            else if c >= 'A' as u8 && c <= 'F' as u8 { d = (c - 'A' as u8) as u32 + 10 }
+            else { return error(self.error("not a hex digit")) }
+            v = v * 16 + d
+        }
+        return v
+    }
+
+    function group(mut self, depth: usize): Node! {
+        var index: usize = 0
+        var name = string.new()
+        let savedI = self.flagsI
+        let savedM = self.flagsM
+        let savedS = self.flagsS
+        if self.more() && self.peek() == '?' as u8 {
+            self.at += 1
+            if !self.more() { return error(self.error("a group not closed")) }
+            let k = self.peek()
+            if k == ':' as u8 {
+                self.at += 1
+            } else if k == '<' as u8 || k == 'P' as u8 {
+                if k == 'P' as u8 { self.at += 1 }
+                if !self.more() || self.peek() != '<' as u8 {
+                    return error(self.error(if k == '<' as u8 { "look-behind is not supported (it needs backtracking)" } else { "write (?P<name>...)" }))
+                }
+                self.at += 1
+                let start = self.at
+                while self.more() && self.peek() != '>' as u8 { self.at += 1 }
+                if !self.more() { return error(self.error("a group name without '>'")) }
+                if self.at == start { return error(self.error("an empty group name")) }
+                if self.b[start] == '=' as u8 || self.b[start] == '!' as u8 { return error(self.error("look-behind is not supported (it needs backtracking)")) }
+                name = string.from(&self.pattern[start..self.at])
+                self.at += 1
+                index = self.groups
+            } else if k == '=' as u8 || k == '!' as u8 {
+                return error(self.error("look-ahead is not supported (it needs backtracking)"))
+            } else {
+                // flags: (?ims) for the rest of this group, (?ims:...) for the group
+                var on = true
+                for {
+                    if !self.more() { return error(self.error("a group not closed")) }
+                    let f = self.peek()
+                    self.at += 1
+                    if f == 'i' as u8 { self.flagsI = on }
+                    else if f == 'm' as u8 { self.flagsM = on }
+                    else if f == 's' as u8 { self.flagsS = on }
+                    else if f == '-' as u8 { on = false }
+                    else if f == ')' as u8 { return Node.Empty } // flags on from here
+                    else if f == ':' as u8 { break }
+                    else { return error(self.error("unknown flag")) }
+                }
+            }
+        } else {
+            index = self.groups
+        }
+        if index > 0 {
+            self.groups += 1
+            self.names.push(name)
+        }
+        let inner = self.alternation(depth + 1)?
+        if !self.more() || self.peek() != ')' as u8 { return error(self.error("a group not closed with ')'")) }
+        self.at += 1
+        self.flagsI = savedI
+        self.flagsM = savedM
+        self.flagsS = savedS
+        var list: List[Node] = List.new()
+        list.push(inner)
+        return Node.Group(index, list)
+    }
+
+    function class(mut self): Node! {
+        var ranges: List[Range] = List.new()
+        var negated = false
+        if self.more() && self.peek() == '^' as u8 {
+            negated = true
+            self.at += 1
+        }
+        var first = true
+        for {
+            if !self.more() { return error(self.error("a [class] not closed with ']'")) }
+            var c: u32 = 0
+            let size = decode(self.b, self.at, &mut c)
+            if c == ']' as u32 && !first {
+                self.at += 1
+                break
+            }
+            first = false
+            var low: u32 = 0
+            if c == '\\' as u32 {
+                self.at += 1
+                if !self.more() { return error(self.error("a \\ at the end")) }
+                var sub: List[Range] = List.new()
+                var subNegated = false
+                if self.shorthand(self.peek(), &mut sub, &mut subNegated) {
+                    self.at += 1
+                    if subNegated { sub = complement(&sub) }
+                    ranges.pushAll(sub.items())
+                    continue
+                }
+                low = self.escape()?
+            } else {
+                low = c
+                self.at += size
+            }
+            var high = low
+            if self.at + 1 < self.b.len() && self.peek() == '-' as u8 && self.b[self.at + 1] != ']' as u8 {
+                self.at += 1
+                var d: u32 = 0
+                let s2 = decode(self.b, self.at, &mut d)
+                if d == '\\' as u32 {
+                    self.at += 1
+                    if !self.more() { return error(self.error("a \\ at the end")) }
+                    high = self.escape()?
+                } else {
+                    high = d
+                    self.at += s2
+                }
+                if high < low { return error(self.error("a range [x-y] with y before x")) }
+            }
+            ranges.push(Range { low: low, high: high })
+            if self.flagsI {
+                // the other case of the ASCII letters in it
+                var k = low
+                while k <= high && k < 128 {
+                    let o = if lowerAscii(k) == k { upperAscii(k) } else { lowerAscii(k) }
+                    if o != k { ranges.push(Range { low: o, high: o }) }
+                    k += 1
+                }
+            }
+        }
+        return Node.Class(ranges, negated)
+    }
+}
+
+function lowerAscii(c: u32): u32 { return if c >= 'A' as u32 && c <= 'Z' as u32 { c + 32 } else { c } }
+function upperAscii(c: u32): u32 { return if c >= 'a' as u32 && c <= 'z' as u32 { c - 32 } else { c } }
+
+// The code points not in `ranges`.
+function complement(ranges: &List[Range]): List[Range] {
+    var out: List[Range] = List.new()
+    var from: u32 = 0
+    while from <= 0x10FFFF {
+        // the smallest range start at or after `from` that covers it, or the next one
+        var covered = false
+        var nextStart: u32 = 0x110000
+        for r in ranges.iter() {
+            if r.low <= from && r.high >= from {
+                covered = true
+                from = r.high + 1
+                break
+            }
+            if r.low > from && r.low < nextStart { nextStart = r.low }
+        }
+        if covered { continue }
+        out.push(Range { low: from, high: nextStart - 1 })
+        from = nextStart
+    }
+    return out
+}
+
+// ---- compiling ----
+
+struct Compiler {
+    program: List[Inst]
+    classes: List[Class]
+
+    function emit(mut self, op: u8, a: u32, b: u32): u32 {
+        self.program.push(Inst { op: op, a: a, b: b })
+        return (self.program.len() - 1) as u32
+    }
+
+    function here(self): u32 { return self.program.len() as u32 }
+
+    function patchA(mut self, at: u32, to: u32) { self.program.itemsMut()[at as usize].a = to }
+    function patchB(mut self, at: u32, to: u32) { self.program.itemsMut()[at as usize].b = to }
+
+    function node(mut self, n: &Node): ! {
+        if self.program.len() > MAX_PROGRAM { return error(Error.of(ErrorKind.InvalidInput, "regex: the pattern is too large (repetitions of repetitions?)")) }
+        match n {
+            .Empty => {}
+            .Literal(c) => { let _ = self.emit(OP_CHAR, c, 0) }
+            .AnyChar(all) => { let _ = self.emit(if all { OP_ANY_ALL } else { OP_ANY }, 0, 0) }
+            .Set(i) => { let _ = self.emit(OP_CLASS, i as u32, 0) }
+            .Class(ranges, negated) => {
+                var copy: List[Range] = List.new()
+                for r in ranges.iter() { copy.push(Range { low: r.low, high: r.high }) }
+                self.classes.push(Class { ranges: copy, negated: negated })
+                let _ = self.emit(OP_CLASS, (self.classes.len() - 1) as u32, 0)
+            }
+            .Assert(kind) => { let _ = self.emit(OP_ASSERT, kind, 0) }
+            .Group(index, inner) => {
+                if index > 0 { let _ = self.emit(OP_SAVE, (2 * index) as u32, 0) }
+                self.node(&inner.items()[0])?
+                if index > 0 { let _ = self.emit(OP_SAVE, (2 * index + 1) as u32, 0) }
+            }
+            .Concat(items) => {
+                for item in items.iter() { self.node(item)? }
+            }
+            .Alternate(items) => {
+                var jumps: List[u32] = List.new()
+                for i in 0..items.len() {
+                    if i + 1 < items.len() {
+                        let split = self.emit(OP_SPLIT, 0, 0)
+                        self.patchA(split, self.here())
+                        self.node(&items.items()[i])?
+                        jumps.push(self.emit(OP_JUMP, 0, 0))
+                        self.patchB(split, self.here())
+                    } else {
+                        self.node(&items.items()[i])?
+                    }
+                }
+                let end = self.here()
+                for j in jumps.iter() { self.patchA(*j, end) }
+            }
+            .Repeat(inner, min, max, greedy) => {
+                let body = &inner.items()[0]
+                for i in 0..min { self.node(body)? }
+                if max == NO_MAX {
+                    // L: split body, out; body; jump L
+                    let split = self.emit(OP_SPLIT, 0, 0)
+                    self.node(body)?
+                    let _ = self.emit(OP_JUMP, split, 0)
+                    let out = self.here()
+                    if greedy {
+                        self.patchA(split, split + 1)
+                        self.patchB(split, out)
+                    } else {
+                        self.patchA(split, out)
+                        self.patchB(split, split + 1)
+                    }
+                } else {
+                    // (max - min) optional copies, each inside the one before
+                    var splits: List[u32] = List.new()
+                    for i in min..max {
+                        let split = self.emit(OP_SPLIT, 0, 0)
+                        splits.push(split)
+                        self.node(body)?
+                        if self.program.len() > MAX_PROGRAM { return error(Error.of(ErrorKind.InvalidInput, "regex: the pattern is too large")) }
+                    }
+                    let out = self.here()
+                    for s in splits.iter() {
+                        if greedy {
+                            self.patchA(*s, *s + 1)
+                            self.patchB(*s, out)
+                        } else {
+                            self.patchA(*s, out)
+                            self.patchB(*s, *s + 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

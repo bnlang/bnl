@@ -1,0 +1,25 @@
+// A generic `implement` block applies only where its bounds are met.
+interface Describe {
+    function describe(self): string
+}
+
+struct Wrap[T] {
+    value: T
+}
+
+implement Describe for i32 {
+    function describe(self): string { return string.from("int") }
+}
+
+implement[T: Describe] Describe for Wrap[T] {
+    function describe(self): string { return self.value.describe() }
+}
+
+function show[T: Describe](x: &T) {}
+
+function main() {
+    show(&Wrap { value: 1i32 })
+    show(&Wrap { value: true })
+    let w = Wrap { value: "text" }
+    w.describe()
+}

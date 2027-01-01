@@ -1,0 +1,40 @@
+// exit: 0
+// `match` on a T?: `null`, and patterns for the value inside (a name, a literal, a variant,
+// with `if`); `_` matches both.
+enum Shape {
+    Circle(f64)
+    Square(f64)
+}
+
+function describe(x: i32?): string {
+    return match x {
+        null => string.from("nothing"),
+        0 => string.from("zero"),
+        n if n < 0 => string.from("negative {n}"),
+        n => string.from("number {n}"),
+    }
+}
+
+function area(s: Shape?): f64 {
+    match s {
+        .Circle(r) => return 3.0 * r * r,
+        .Square(a) => return a * a,
+        null => return 0.0,
+    }
+}
+
+function main() {
+    println(describe(null))
+    println(describe(0))
+    println(describe(-3))
+    println(describe(7))
+    println("{area(Shape.Circle(1.0))} {area(Shape.Square(2.0))} {area(null)}")
+    let name: string? = string.from("Rahim")
+    match &name {
+        null => println("no name"),
+        n => println("name {n}"),
+    }
+    match name {
+        _ => println("anything"),
+    }
+}

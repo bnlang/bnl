@@ -1,0 +1,34 @@
+error: function `half` can reach its end without returning a value
+ --> tests/ui/flow_errors.bnl:5:1
+  |
+5 | }
+  | ^ returns nothing here
+  = help: add `return` with a value of type `isize` before the closing `}`
+
+error: `break` can only be used inside a loop
+ --> tests/ui/flow_errors.bnl:8:5
+  |
+8 |     break
+  |     ^^^^^
+
+error: this expression has no value to store in `v`
+ --> tests/ui/flow_errors.bnl:9:13
+  |
+9 |     let v = if true { 1 }
+  |             ^^^^^^^^^^^^^
+  = help: an `if` without `else` has no value; add `else { ... }`
+
+error: cannot find function `unknown_fn`
+  --> tests/ui/flow_errors.bnl:10:5
+   |
+10 |     unknown_fn()
+   |     ^^^^^^^^^^
+
+error: unknown type `text`
+  --> tests/ui/flow_errors.bnl:11:12
+   |
+11 |     let t: text = 1
+   |            ^^^^
+   = help: available types: int uint i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize byte float f32 f64 bool char, and structs defined in this file
+
+bnl0: 5 errors

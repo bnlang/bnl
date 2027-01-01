@@ -1,0 +1,298 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Threads: work that runs at the same time as the rest of the program, on another core of
+// the processor. Each thread is a thread of the operating system (no runtime in between).
+//
+//     import std.thread
+//     let worker = thread.spawn(move () => {
+//         var sum: i64 = 0
+//         for i in 0..1000000 { sum += i }
+//         return sum
+//     })
+//     println("{worker.join()}")          // waits for it, and gives what it returned
+//
+// The closure must own what it uses (`move`), and all of that must be `Send`: no references
+// (the thread may run longer than the function that started it) and no `shared`. To work on
+// the same data from several threads, use std.sync: `Mutex`, `Atomic`, or a channel.
+// A `Thread` that goes away without `join()` is waited for then.
+
+import core.mem { sizeOf, alignOf, forget, replace, functionAddress }
+import core.atomic { atomicLoad, atomicStore }
+import std.libc
+import alloc.box { Box }
+import alloc.heap
+import std.linux
+
+// A running thread; `join()` waits for it and gives its result.
+public struct Thread[R: Send] {
+    handle: isize   // Windows: the thread's handle; Linux: the address of its stack; macOS: its pthread
+    id: *mut i32    // not 0 while the thread runs, 0 when it has ended (Linux: its id, cleared by the kernel)
+    result: Box[R?] // filled in by the thread when its work is done
+    done: bool      // waited for
+
+    // Waits until the thread has finished, and gives what its work returned.
+    public function join(move self): R {
+        var me = self
+        me.wait()
+        let r = replace(me.result.getMut(), null)
+        if let v = r { return v }
+        panic("the thread ended without a result")
+    }
+
+    // Whether the thread has finished its work (join() would not wait).
+    public function isFinished(self): bool {
+        if self.done { return true }
+        return systemFinished(self.handle, self.id)
+    }
+
+    function wait(mut self) {
+        if self.done { return }
+        systemJoin(self.handle, self.id)
+        unsafe { heap.release(self.id as *mut u8, 8, 8) }
+        self.done = true
+    }
+
+    function drop(mut self) { self.wait() }
+}
+
+// Starts a thread running `work`. Its result comes back from `join()`.
+public function spawn[R: Send](work: function(): R + Send): Thread[R] {
+    let empty: R? = null
+    var result = Box.new(empty)
+    let slot: *mut (R?) = result.getMut()
+    let id = heap.allocate(8, 8) as *mut i32
+    unsafe { *id = 1 }
+    let run: function() + Send = move () => {
+        let r = work()
+        unsafe { *slot = r } // the thread is the only one using the slot until it ends
+        markEnded(id)
+    }
+    let start = Box.new(run).intoRaw() as *mut u8
+    let handle = systemSpawn(start, id)
+    if handle == 0 { panic("cannot start a thread") }
+    return Thread { handle, id, result, done: false }
+}
+
+// How many threads can run at the same time on this computer (its logical processors).
+public function cores(): usize {
+    let n = systemCores()
+    return if n == 0 { 1 } else { n }
+}
+
+// What a new thread runs first (given to the system as a C function): the boxed closure,
+// taken back, run, and cleaned up. `@system`: called the way the system calls functions
+// (on 32-bit Windows that differs from Bnlang's own way).
+@system
+function threadMain(start: *mut u8): u32 {
+    keepStackReserve()
+    unsafe {
+        let p = start as *mut (function() + Send)
+        let run = *p // taken out: cleaned up when it has run
+        releaseOf(p)
+        run()
+    }
+    return 0
+}
+
+function releaseOf[T](p: *mut T) {
+    unsafe { heap.release(p as *mut u8, sizeOf[T](), alignOf[T]()) }
+}
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateThread(security: *mut u8, stackSize: usize, start: *mut u8, parameter: *mut u8,
+                                 flags: u32, id: *mut u32): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function WaitForSingleObject(handle: *mut u8, millis: u32): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CloseHandle(handle: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetActiveProcessorCount(group: u16): u32
+
+@os("windows")
+function markEnded(id: *mut i32) { unsafe { atomicStore(id, 0) } }
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetThreadStackGuarantee(size: *mut u32): i32
+
+// Room on the thread's stack to report a stack overflow (prelude preludeCrashed).
+@os("windows")
+function keepStackReserve() {
+    var reserve: u32 = 65536
+    unsafe { SetThreadStackGuarantee(&mut reserve as *mut u32) }
+}
+
+// The crash handler's stack: the top of the thread's stack (systemSpawn starts the thread
+// below it). threadMain's few locals are in the page just under it, so rounding the address
+// of one up to a page boundary (4096: every page size is a multiple of it) finds it.
+@os("linux")
+function keepStackReserve() {
+    var here: u8 = 0
+    let at = ((&here as *const u8 as usize) + 4095) & !(4095 as usize)
+    linux.useSignalStack(at as isize, linux.SIGNAL_STACK_SIZE)
+}
+
+@os("macos")
+function keepStackReserve() {}
+
+@os("none")
+function keepStackReserve() {}
+
+@os("windows")
+function systemSpawn(start: *mut u8, id: *mut i32): isize {
+    unsafe {
+        let h = CreateThread(0 as *mut u8, 0, functionAddress(threadMain), start, 0, 0 as *mut u32)
+        return h as isize
+    }
+}
+
+@os("windows")
+function systemJoin(handle: isize, id: *mut i32) {
+    unsafe {
+        WaitForSingleObject(handle as *mut u8, 0xFFFFFFFF) // INFINITE
+        CloseHandle(handle as *mut u8)
+    }
+}
+
+@os("windows")
+function systemFinished(handle: isize, id: *mut i32): bool {
+    unsafe { return atomicLoad(id as *const i32) == 0 }
+}
+
+@os("windows")
+function systemCores(): usize {
+    unsafe { return GetActiveProcessorCount(0xFFFF) as usize } // ALL_PROCESSOR_GROUPS
+}
+
+// ---- Linux --------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize,
+                                 e: isize, f: isize): isize
+
+// Starts fn(arg) on a new thread with the given stack (in the start code).
+@os("linux")
+extern "C" function bnl_thread_spawn(stackTop: isize, fn: *mut u8, arg: *mut u8, id: *mut i32): isize
+
+const STACK_SIZE: usize = 8388608 // 8 MiB, like the main thread
+const GUARD_SIZE: usize = 65536   // its lowest part: no access, so running out of stack stops there
+
+// The kernel clears the id word when the thread has really ended (its stack is free then).
+@os("linux")
+function markEnded(id: *mut i32) {}
+
+@os("linux")
+function systemSpawn(start: *mut u8, id: *mut i32): isize {
+    unsafe {
+        // the stack: PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK
+        let stack = bnl_syscall6(linux.MMAP, 0, STACK_SIZE as isize, 3, 0x20022, -1, 0)
+        if heap.failed(stack) { return 0 }
+        bnl_syscall6(linux.MPROTECT, stack, GUARD_SIZE as isize, 0, 0, 0, 0) // PROT_NONE
+        let top = stack + (STACK_SIZE - linux.SIGNAL_STACK_SIZE) as isize
+        let r = bnl_thread_spawn(top, functionAddress(threadMain), start, id)
+        if r < 0 {
+            bnl_syscall6(linux.MUNMAP, stack, STACK_SIZE as isize, 0, 0, 0, 0)
+            return 0
+        }
+        return stack
+    }
+}
+
+// The id word becomes 0 when the thread ends (the kernel wakes the futex on it).
+@os("linux")
+function systemJoin(stack: isize, id: *mut i32) {
+    unsafe {
+        for {
+            let v = atomicLoad(id as *const i32)
+            if v == 0 { break }
+            bnl_syscall6(linux.FUTEX, id as isize, 0, v as isize, 0, 0, 0) // futex(id, FUTEX_WAIT, v)
+        }
+        bnl_syscall6(linux.MUNMAP, stack, STACK_SIZE as isize, 0, 0, 0, 0)
+    }
+}
+
+@os("linux")
+function systemFinished(stack: isize, id: *mut i32): bool {
+    unsafe { return atomicLoad(id as *const i32) == 0 }
+}
+
+@os("linux")
+function systemCores(): usize {
+    var mask: [16]u64 = [0; 16]
+    var n: isize = 0
+    unsafe { n = bnl_syscall6(linux.SCHED_GETAFFINITY, 0, 128, mask.ptr() as isize, 0, 0, 0) } // sched_getaffinity
+    if n <= 0 { return 1 }
+    var count: usize = 0
+    for w in mask {
+        var x = w
+        while x != 0 {
+            count += (x & 1) as usize
+            x = x >> 1
+        }
+    }
+    return count
+}
+
+// ---- macOS --------------------------------------------------------------------
+
+@os("macos")
+function markEnded(id: *mut i32) { unsafe { atomicStore(id, 0) } }
+
+@os("macos")
+function systemSpawn(start: *mut u8, id: *mut i32): isize {
+    var thread: usize = 0
+    unsafe {
+        if libc.pthread_create(&mut thread as *mut usize, 0 as *const u8, functionAddress(threadMain), start) != 0 {
+            return 0
+        }
+    }
+    return thread as isize
+}
+
+@os("macos")
+function systemJoin(handle: isize, id: *mut i32) {
+    unsafe { libc.pthread_join(handle as usize, 0 as *mut *mut u8) }
+}
+
+@os("macos")
+function systemFinished(handle: isize, id: *mut i32): bool {
+    unsafe { return atomicLoad(id as *const i32) == 0 }
+}
+
+@os("macos")
+function systemCores(): usize {
+    var n: i64 = 0
+    unsafe { n = libc.sysconf(58) } // _SC_NPROCESSORS_ONLN
+    return if n > 0 { n as usize } else { 1 }
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// One thread: spawning fails (thread.spawn reports it).
+
+@os("wasi")
+function keepStackReserve() {}
+
+@os("wasi")
+function markEnded(id: *mut i32) {}
+
+@os("wasi")
+function systemSpawn(start: *mut u8, id: *mut i32): isize { return 0 }
+
+@os("wasi")
+function systemJoin(handle: isize, id: *mut i32) {}
+
+@os("wasi")
+function systemFinished(handle: isize, id: *mut i32): bool { return true }
+
+@os("wasi")
+function systemCores(): usize { return 1 }

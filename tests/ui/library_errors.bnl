@@ -1,0 +1,17 @@
+// Errors for library features: raw-memory functions need `unsafe`, `@intrinsic` is only
+// for the library, and private library items stay private.
+
+import core.mem
+import alloc.list { List }
+
+@intrinsic
+function sizeOf2[T](): usize
+
+function main() {
+    var xs: List[i32] = List.new()
+    let p = mem.sliceOf(0 as *const i32, 0)
+    let n = mem.sizeOf[i32]()
+    xs.reserve(4)
+    let raw = xs.data
+    preludeWrite("x".bytes())
+}

@@ -1,0 +1,128 @@
+error: cannot shift `u8` by 9 bits
+ --> tests/ui/type_check_errors.bnl:4:24
+  |
+4 | const SHIFT: u8 = 1 << 9
+  |                        ^
+  = note: `u8` has 8 bits
+
+error: the result does not fit in `u32`
+ --> tests/ui/type_check_errors.bnl:5:18
+  |
+5 | const NEG: u32 = 0 - 1
+  |                  ^^^^^
+  = note: this is computed while compiling, because it is part of a constant
+
+error: the result does not fit in `i64`
+ --> tests/ui/type_check_errors.bnl:6:18
+  |
+6 | const BIG: i64 = 9223372036854775807 + 1
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^
+  = note: this is computed while compiling, because it is part of a constant
+
+error: division by zero in a constant
+ --> tests/ui/type_check_errors.bnl:7:18
+  |
+7 | const DIV = 10 % 0
+  |                  ^
+
+error: `area` does not match interface `Shape`
+  --> tests/ui/type_check_errors.bnl:19:14
+   |
+19 |     function area(self): i32 { return 0 }
+   |              ^^^^
+   = note: the interface needs: `function area(self): f64`
+   = note: this is:             `function area(self): i32`
+
+error: type parameter `T` has no function `area`
+  --> tests/ui/type_check_errors.bnl:28:45
+   |
+28 | function describe[T](x: T): bool { return x.area() > 1.0 }
+   |                                             ^^^^
+   = help: interface `Shape` has it: add the bound `T: Shape`
+
+error: the constant `WIDE` is 70000, which does not fit in `u16`
+  --> tests/ui/type_check_errors.bnl:31:22
+   |
+31 |     let small: u16 = WIDE
+   |                      ^^^^
+   = note: `u16` holds 0 to 65535
+
+error: this `match` does not handle every possible value
+  --> tests/ui/type_check_errors.bnl:33:11
+   |
+33 |     match c {
+   |           ^
+   = note: not handled: `'\u{0}'..='`'`, `'{'..='\u{10FFFF}'`
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: this `match` does not handle every possible value
+  --> tests/ui/type_check_errors.bnl:37:11
+   |
+37 |     match n {
+   |           ^
+   = note: not handled: `101..=127`
+   = help: add arms for them, or `_ => ...` for everything else
+
+warning: this arm is never used
+  --> tests/ui/type_check_errors.bnl:41:9
+   |
+41 |         50 => {}
+   |         ^^ the arms above already match every value it matches
+
+error: this `match` does not handle every possible value
+  --> tests/ui/type_check_errors.bnl:44:11
+   |
+44 |     match light {
+   |           ^^^^^
+   = note: not handled: `.Green`, some `.Off(...)` values
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: this `match` does not handle every possible value
+  --> tests/ui/type_check_errors.bnl:48:11
+   |
+48 |     match true {
+   |           ^^^^
+   = note: not handled: `false`
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: `pick` takes 1 type argument, but 2 were given
+  --> tests/ui/type_check_errors.bnl:51:13
+   |
+51 |     let p = pick[i32, u8](1, 2)
+   |             ^^^^
+
+error: `bool` does not implement `Ord`, which `T` needs in `pick`
+  --> tests/ui/type_check_errors.bnl:52:13
+   |
+52 |     let q = pick[bool](true, false)
+   |             ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `i32` does not implement `Shape`, which `T` needs in `Box`
+  --> tests/ui/type_check_errors.bnl:53:16
+   |
+53 |     let b: Box[i32] = Box { item: 1 }
+   |                ^^^
+   = help: add `implement Shape for i32 { ... }`
+
+error: an integer has no method `area`
+  --> tests/ui/type_check_errors.bnl:54:15
+   |
+54 |     let r = 5.area()
+   |               ^^^^
+   = help: integers have `wrappingAdd`, `wrappingSub` and `wrappingMul`
+
+error: a value of type `[3]{integer}` has no method `size`
+  --> tests/ui/type_check_errors.bnl:56:15
+   |
+56 |     let t = s.size()
+   |               ^^^^
+   = help: arrays and slices have `len()` and `ptr()`
+
+error: `Light.Off` needs its data
+  --> tests/ui/type_check_errors.bnl:59:13
+   |
+59 |     let w = Light.Off
+   |             ^^^^^^^^^
+   = help: give 1 value: `Light.Off(...)`
+
+bnl0: 17 errors

@@ -1,0 +1,14 @@
+error: cannot change `x`
+ --> tests/ui/change_let.bnl:3:5
+  |
+3 |     x = 11
+  |     ^ `x` was declared with `let`
+  = help: declare it with `var x = ...` to make it changeable
+
+error: mismatched types: expected `i32`, found `bool`
+ --> tests/ui/change_let.bnl:4:12
+  |
+4 |     return true
+  |            ^^^^ this is `bool`, but the function returns a different type
+
+bnl0: 2 errors

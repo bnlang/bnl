@@ -1,0 +1,159 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Iterators: values that give their items one at a time. `next()` gives the next item, or
+// null at the end; `for x in it` goes over them. `Iter[T]` wraps any way of making items,
+// and has the usual steps (map, filter, take, ...) and ways to finish (collect, fold, ...).
+//
+//     let squares = list.iter().map((x) => *x * *x).collect()
+//     for name in names.iter().filter((n) => n.len() > 3) { println(*name) }
+//
+// Each step takes the iterator over (`move self`) and makes a new one; nothing runs until
+// items are asked for.
+
+import alloc.list { List }
+
+public struct Iter[T] {
+    nextItem: function(): T?
+
+    // An iterator whose items come from `next` (null: the end).
+    public function new(next: function(): T?): Iter[T] {
+        return Iter { nextItem: next }
+    }
+
+    // The next item, or null at the end.
+    public function next(mut self): T? {
+        return self.nextItem()
+    }
+
+    // Each item changed by `f`.
+    public function map[U](move self, f: function(T): U): Iter[U] {
+        var inner = self
+        let next: function(): U? = move () => {
+            if let x = inner.next() { return f(x) }
+            return null
+        }
+        return Iter { nextItem: next }
+    }
+
+    // Only the items `keep` says yes to.
+    public function filter(move self, keep: function(&T): bool): Iter[T] {
+        var inner = self
+        let next: function(): T? = move () => {
+            while let x = inner.next() {
+                if keep(&x) { return x }
+            }
+            return null
+        }
+        return Iter { nextItem: next }
+    }
+
+    // At most the first `n` items.
+    public function take(move self, n: usize): Iter[T] {
+        var inner = self
+        var left = n
+        let next: function(): T? = move () => {
+            if left == 0 { return null }
+            left -= 1
+            return inner.next()
+        }
+        return Iter { nextItem: next }
+    }
+
+    // The items after the first `n`.
+    public function skip(move self, n: usize): Iter[T] {
+        var inner = self
+        var left = n
+        let next: function(): T? = move () => {
+            while left > 0 {
+                left -= 1
+                if inner.next() == null { return null }
+            }
+            return inner.next()
+        }
+        return Iter { nextItem: next }
+    }
+
+    // The items while `test` says yes; the first no ends it.
+    public function takeWhile(move self, test: function(&T): bool): Iter[T] {
+        var inner = self
+        var done = false
+        let next: function(): T? = move () => {
+            if done { return null }
+            if let x = inner.next() {
+                if test(&x) { return x }
+            }
+            done = true
+            return null
+        }
+        return Iter { nextItem: next }
+    }
+
+    // All the items, in a list.
+    public function collect(move self): List[T] {
+        var inner = self
+        var out: List[T] = List.new()
+        while let x = inner.next() { out.push(x) }
+        return out
+    }
+
+    // How many items there are (going over all of them).
+    public function count(move self): usize {
+        var inner = self
+        var n: usize = 0
+        while let x = inner.next() { n += 1 }
+        return n
+    }
+
+    // `f(... f(f(start, first), second) ..., last)`: e.g. a sum with `fold(0, (s, x) => s + x)`.
+    public function fold[A](move self, start: A, f: function(A, T): A): A {
+        var inner = self
+        var acc = start
+        while let x = inner.next() { acc = f(acc, x) }
+        return acc
+    }
+
+    // Calls `f` with each item.
+    public function forEach(move self, f: function(T)) {
+        var inner = self
+        while let x = inner.next() { f(x) }
+    }
+
+    // The first item `test` says yes to, or null.
+    public function find(move self, test: function(&T): bool): T? {
+        var inner = self
+        while let x = inner.next() {
+            if test(&x) { return x }
+        }
+        return null
+    }
+
+    // Whether `test` says yes to some item (it stops at the first).
+    public function any(move self, test: function(&T): bool): bool {
+        var inner = self
+        while let x = inner.next() {
+            if test(&x) { return true }
+        }
+        return false
+    }
+
+    // Whether `test` says yes to every item (it stops at the first no).
+    public function all(move self, test: function(&T): bool): bool {
+        var inner = self
+        while let x = inner.next() {
+            if !test(&x) { return false }
+        }
+        return true
+    }
+}
+
+// The numbers from `start` up to (not including) `end`: `range(0, 5)` gives 0, 1, 2, 3, 4.
+public function range(start: i64, end: i64): Iter[i64] {
+    var i = start
+    let next: function(): i64? = move () => {
+        if i >= end { return null }
+        i += 1
+        return i - 1
+    }
+    return Iter.new(next)
+}

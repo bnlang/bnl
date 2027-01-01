@@ -1,0 +1,235 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// std.net on this computer only (no internet needed): IP addresses, DNS messages, TCP
+// (echo through a thread, a big transfer, timeouts, a refused connection), UDP, lookup of
+// localhost.
+
+import alloc.list { List }
+import core.io { BufferedReader, writeText, writeAll, readText }
+import core.bytes
+import core.encoding
+import std.net { IpAddress, SocketAddress, TcpStream, TcpListener, UdpSocket }
+import std.net
+import std.dns
+import std.thread
+import std.time { Duration }
+
+function addresses() {
+    let good = ["192.168.1.10", "0.0.0.0", "::", "::1", "2001:db8::1", "2001:0DB8:0000:0000:0000:0000:0000:0001",
+                "fe80::1%3", "::ffff:1.2.3.4", "1:2:3:4:5:6:7:8", "1::", "1:0:0:2:0:0:0:3", "2001:db8:0:1:1:1:1:1", "::1.2.3.4"]
+    for t in good {
+        let ip = IpAddress.parse(t) or err {
+            println("{t}: {err.message}")
+            continue
+        }
+        println("{t} -> {ip} (v6 {ip.isV6()}, loopback {ip.isLoopback()}, unspecified {ip.isUnspecified()})")
+    }
+    let bad = ["256.1.1.1", "1.2.3", "01.2.3.4", "1.2.3.4.5", "1:2:3:4:5:6:7:8:9", "1::2::3", ":1", "1:", "abc", "12345::", "", "fe80::1%"]
+    for t in bad {
+        IpAddress.parse(t) or err { println("bad [{t}]: {err.kind}") }
+    }
+    for t in ["1.2.3.4:80", "[::1]:8080", "[fe80::1%2]:443"] {
+        let a = SocketAddress.parse(t) or err {
+            println("{t}: {err.message}")
+            continue
+        }
+        println("{t} -> {a} port {a.port}")
+    }
+    for t in ["1.2.3.4", "::1:80", "1.2.3.4:99999", "[::1]80", "example.com:80"] {
+        SocketAddress.parse(t) or err { println("bad [{t}]: {err.message}") }
+    }
+    println("{IpAddress.v4(10, 0, 0, 1)} {IpAddress.localhostV6()} {IpAddress.anyV6()} {IpAddress.v4(127, 0, 0, 1).equals(IpAddress.localhost())}")
+}
+
+function dnsMessages(): ! {
+    let q = dns.encodeQuery(0xABCD, "example.com", dns.TYPE_A)?
+    println("query {encoding.toHex(q.items())}")
+    dns.encodeQuery(1, "bad..name", dns.TYPE_A) or err { println("query: {err.message}") }
+
+    // a reply: the question, then an A and an AAAA record (names by pointer to the question)
+    var r: List[u8] = List.new()
+    bytes.pushU16Be(&mut r, 0xABCD)
+    bytes.pushU16Be(&mut r, 0x8180)
+    bytes.pushU16Be(&mut r, 1)
+    bytes.pushU16Be(&mut r, 2)
+    bytes.pushU16Be(&mut r, 0)
+    bytes.pushU16Be(&mut r, 0)
+    r.pushAll(&q.items()[12..])
+    bytes.pushU16Be(&mut r, 0xC00C)
+    bytes.pushU16Be(&mut r, dns.TYPE_A)
+    bytes.pushU16Be(&mut r, 1)
+    bytes.pushU32Be(&mut r, 300)
+    bytes.pushU16Be(&mut r, 4)
+    r.pushAll(&[93, 184, 216, 34])
+    bytes.pushU16Be(&mut r, 0xC00C)
+    bytes.pushU16Be(&mut r, dns.TYPE_AAAA)
+    bytes.pushU16Be(&mut r, 1)
+    bytes.pushU32Be(&mut r, 60)
+    bytes.pushU16Be(&mut r, 16)
+    r.pushAll(&[0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0, 1, 0x2, 0x48, 0x18, 0x93, 0x25, 0xc8, 0x19, 0x46])
+    let reply = dns.decodeResponse(r.items())?
+    println("reply id {reply.id} code {reply.code} truncated {reply.truncated} answers {reply.answers.len()}")
+    for rec in reply.answers {
+        println("  {rec.name} type {rec.kind} ttl {rec.ttl} data {encoding.toHex(rec.data.items())}")
+    }
+    dns.decodeResponse(&r.items()[0..20]) or err { println("cut: {err.kind}") }
+    var loop: List[u8] = List.new()
+    loop.pushAll(r.items())
+    loop.set(r.len() - 28, 0xC0) // the AAAA record's name points at itself
+    loop.set(r.len() - 27, (r.len() - 28) as u8)
+    dns.decodeResponse(loop.items()) or err { println("loop: {err.message}") }
+
+    // SRV and TXT: the SRV target "db.example.com" points into the question's name
+    let sq = dns.encodeQuery(7, "_mongodb._tcp.example.com", dns.TYPE_SRV)?
+    var s: List[u8] = List.new()
+    bytes.pushU16Be(&mut s, 7)
+    bytes.pushU16Be(&mut s, 0x8180)
+    bytes.pushU16Be(&mut s, 1)
+    bytes.pushU16Be(&mut s, 2)
+    bytes.pushU16Be(&mut s, 0)
+    bytes.pushU16Be(&mut s, 0)
+    s.pushAll(&sq.items()[12..])
+    bytes.pushU16Be(&mut s, 0xC00C)
+    bytes.pushU16Be(&mut s, dns.TYPE_SRV)
+    bytes.pushU16Be(&mut s, 1)
+    bytes.pushU32Be(&mut s, 60)
+    bytes.pushU16Be(&mut s, 11)
+    bytes.pushU16Be(&mut s, 10)       // priority
+    bytes.pushU16Be(&mut s, 5)        // weight
+    bytes.pushU16Be(&mut s, 27017)    // port
+    s.pushAll(&[2, 'd' as u8, 'b' as u8])
+    bytes.pushU16Be(&mut s, 0xC000 | 26) // -> "example.com" in the question (12 + 9 + 5)
+    bytes.pushU16Be(&mut s, 0xC00C)
+    bytes.pushU16Be(&mut s, dns.TYPE_TXT)
+    bytes.pushU16Be(&mut s, 1)
+    bytes.pushU32Be(&mut s, 60)
+    bytes.pushU16Be(&mut s, 12)
+    s.push(5)
+    s.pushAll("ab=cd".bytes())
+    s.push(5)
+    s.pushAll("&ef=g".bytes())
+    let sr = dns.decodeResponse(s.items())?
+    if let srv = dns.srvOf(&sr.answers.items()[0]) { println("srv {srv.priority} {srv.weight} {srv.target}:{srv.port}") }
+    println("txt {dns.textOf(&sr.answers.items()[1])}; not SRV: {dns.srvOf(&sr.answers.items()[1]) == null}")
+}
+
+// Accepts one connection, reads all it sends, answers with what it got.
+function echoOnce(listener: &mut TcpListener): usize {
+    var client = listener.accept() or err { return 0 }
+    let text = readText(&mut client) or err { return 0 }
+    writeText(&mut client, "got {text.len()} bytes: {text}") or err { return 0 }
+    return text.len()
+}
+
+// Accepts one connection and counts the bytes until it ends.
+function countOnce(listener: &mut TcpListener): usize {
+    var client = listener.accept() or err { return 0 }
+    var total: usize = 0
+    var chunk: [8192]u8 = [0; 8192]
+    for {
+        let n = client.read(&mut chunk) or err { return total }
+        if n == 0 { return total }
+        total += n
+    }
+}
+
+function tcp(): ! {
+    var server = TcpListener.bind("127.0.0.1:0")?
+    let at = server.localAddress()?
+    println("listening on 127.0.0.1: {at.ip} port chosen {at.port > 0}")
+    let worker = thread.spawn(move () => echoOnce(&mut server))
+    var conn = TcpStream.connect("127.0.0.1:{at.port}")?
+    conn.setNoDelay(true)?
+    let peer = conn.peerAddress()?
+    println("connected to the same port: {peer.port == at.port}")
+    writeText(&mut conn, "hello over tcp, বাংলা")?
+    conn.shutdownWrite()?
+    let answer = readText(&mut conn)?
+    println("answer: {answer}")
+    println("server read {worker.join()} bytes")
+
+    // a big transfer: writes come out in pieces
+    var big = TcpListener.bind("localhost:0")?
+    let bigAt = big.localAddress()?
+    let counter = thread.spawn(move () => countOnce(&mut big))
+    var sender = TcpStream.connect("localhost:{bigAt.port}")?
+    var data: List[u8] = List.new()
+    for i in 0..1000000 { data.push((i % 251) as u8) }
+    writeAll(&mut sender, data.items())?
+    sender.close()
+    println("1000000 bytes sent, {counter.join()} received")
+
+    // lines from a connection
+    var lineServer = TcpListener.bind("127.0.0.1:0")?
+    let lineAt = lineServer.localAddress()?
+    let liner = thread.spawn(move () => {
+        var c = lineServer.accept() or err { return 0 }
+        writeText(&mut c, "one\r\ntwo\nthree") or err { return 0 }
+        return 1
+    })
+    var lines = BufferedReader.new(TcpStream.connect("127.0.0.1:{lineAt.port}")?)
+    var line = string.new()
+    while lines.readLine(&mut line)? { println("line [{line}]") }
+    liner.join()
+
+    // nobody writes: reading times out, and the connection can still be used
+    var quiet = TcpListener.bind("127.0.0.1:0")?
+    let quietAt = quiet.localAddress()?
+    var waiting = TcpStream.connect("127.0.0.1:{quietAt.port}")?
+    waiting.setReadTimeout(Duration.millis(100))
+    var buffer: [16]u8 = [0; 16]
+    waiting.read(&mut buffer) or err { println("read: {err.message} ({err.kind})") }
+
+    // no one listens: refused
+    var gone = TcpListener.bind("127.0.0.1:0")?
+    let goneAt = gone.localAddress()?
+    gone.close()
+    TcpStream.connect("127.0.0.1:{goneAt.port}") or err { println("connect: {err.kind}") }
+    TcpStream.connectTimeout("127.0.0.1:{goneAt.port}", Duration.seconds(5)) or err { println("connectTimeout: {err.kind}") }
+    TcpStream.connect("127.0.0.1") or err { println("connect: {err.message}") }
+    TcpListener.bind("127.0.0.1:{quietAt.port}") or err { println("bind again: {err.kind}") }
+}
+
+function udp(): ! {
+    var a = UdpSocket.bind("127.0.0.1:0")?
+    var b = UdpSocket.bind("127.0.0.1:0")?
+    let aAt = a.localAddress()?
+    let bAt = b.localAddress()?
+    a.sendTo("ping".bytes(), bAt)?
+    var buffer: [64]u8 = [0; 64]
+    b.setReadTimeout(Duration.seconds(5))
+    let got = b.receiveFrom(&mut buffer)?
+    println("b got {got.size} bytes from a: {got.from.port == aAt.port} [{encoding.toHex(&buffer[0..got.size])}]")
+    b.sendTo("pong".bytes(), got.from)?
+    a.setReadTimeout(Duration.seconds(5))
+    let back = a.receiveFrom(&mut buffer)?
+    println("a got {back.size} bytes back")
+    a.connect(bAt)?
+    a.send("again".bytes())?
+    let n = b.receive(&mut buffer)?
+    println("b got {n} bytes")
+    a.setReadTimeout(Duration.millis(50))
+    a.receive(&mut buffer) or err { println("receive: {err.kind}") }
+    b.setBroadcast(true)?
+}
+
+function lookups(): ! {
+    let local = net.lookup("localhost")?
+    println("localhost: {local.items()[0]} and {local.len() - 1} more")
+    let literal = net.lookup("10.1.2.3")?
+    println("10.1.2.3: {literal.len()} {literal.items()[0]}")
+    let both = net.resolve("LocalHost:8080")?
+    println("resolve: {both.items()[0]}")
+    let here = net.resolve(":9000")?
+    println("resolve: {here.items()[0]}")
+    net.resolve("localhost") or err { println("resolve: {err.message}") }
+    net.lookup("") or err { println("lookup: {err.kind}") }
+}
+
+function main(): ! {
+    addresses()
+    dnsMessages()?
+    tcp()?
+    udp()?
+    lookups()?
+}

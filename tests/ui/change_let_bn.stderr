@@ -1,0 +1,14 @@
+error: cannot change `x`
+ --> tests/ui/change_let_bn.bnl:3:5
+  |
+3 |     x = ১১
+  |     ^ `x` was declared with `ধরি`
+  = help: declare it with `চলক x = ...` to make it changeable
+
+error: mismatched types: expected `i32`, found `bool`
+ --> tests/ui/change_let_bn.bnl:4:10
+  |
+4 |     ফেরত সত্য
+  |          ^^^ this is `bool`, but the function returns a different type
+
+bnl0: 2 errors

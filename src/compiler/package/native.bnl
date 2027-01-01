@@ -1,0 +1,461 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Native files: prebuilt libraries a package's bnl.toml names for each target. bnl downloads
+// each archive once (HTTPS), checks its SHA-256, unpacks it into the cache, and puts its
+// libraries where the program finds them: next to a built program, or on the library path
+// of one `bnl run` and `bnl test` start.
+//
+//     [[native.x86_64-windows]]
+//     url = "https://example.com/lib-1.0-win-x64.zip"
+//     sha256 = "…"                                    (of the downloaded file)
+//     libraries = ["lib-1.0/bin/*.dll"]               (`*`: any characters but `/`)
+//     license = "lib-1.0/LICENSE"                     (optional: copied to licenses/)
+//     mirror = "https://example.org/lib-1.0-win-x64.zip"   (optional: tried when url fails)
+//
+// One `[[native.TARGET]]` per download; a target may have several. An archive is a .zip or a
+// .tar.gz (found from its first bytes); any other file is kept as it is, named as the URL ends.
+
+import core.text
+import core.tar
+import core.compress
+import core.io { Reader }
+import alloc.list { List }
+import std.fs
+import std.fs { File }
+import std.env
+import std.http
+import std.zip { ZipReader }
+import app.basic.path
+import app.basic.sha256 { Sha256 }
+import app.package.manifest { withoutComment }
+import app.package.packages { Packages }
+import app.package.store { cacheRoot, removeAll }
+
+// One `[[native.TARGET]]` of a bnl.toml.
+public struct NativeArchive {
+    public target: string
+    public url: string
+    public mirror: string
+    public sha256: string
+    public libraries: List[string]
+    public license: string
+    public file: string          // the bnl.toml
+    public line: usize
+}
+
+public struct NativeManifest {
+    public archives: List[NativeArchive]
+    public error: string
+}
+
+public struct NativeLicense {
+    public package: string
+    public file: string          // in the cache
+}
+
+// What the program's packages need on one target, in the cache.
+public struct NativeFiles {
+    public libraries: List[string]
+    public licenses: List[NativeLicense]
+}
+
+// The `[[native.TARGET]]` tables of `dir`/bnl.toml (none if there is no such file).
+public function readNative(dir: &str): NativeManifest {
+    var m = NativeManifest { archives: List.new(), error: string.new() }
+    var file = path.join(dir, "bnl.toml")
+    if !fs.exists(file.text()) { return m }
+    var source = fs.readFile(file.text()) or err {
+        m.error.push("cannot read {file.text()}")
+        return m
+    }
+    var inside = false
+    var n: usize = 0
+    for raw in text.lines(source.text()) {
+        n += 1
+        let line = withoutComment(raw)
+        if line.len() == 0 { continue }
+        if text.startsWith(line, "[[native.") && text.endsWith(line, "]]") {
+            let target = text.trim(&line[9..line.len() - 2])
+            m.archives.push(NativeArchive { target: string.from(target), url: string.new(), mirror: string.new(),
+                                            sha256: string.new(), libraries: List.new(), license: string.new(),
+                                            file: string.from(file.text()), line: n })
+            inside = true
+            continue
+        }
+        if text.startsWith(line, "[native") || text.startsWith(line, "[[native") {
+            m.error.push("{file.text()}:{n}: write each native download as `[[native.TARGET]]` (two brackets), e.g. `[[native.x86_64-windows]]`")
+            return m
+        }
+        if text.startsWith(line, "[") {
+            inside = false
+            continue
+        }
+        if !inside { continue }
+        let last = m.archives.len() - 1
+        var e = setKey(line, &mut m.archives.itemsMut()[last])
+        if !e.isEmpty() {
+            m.error.push("{file.text()}:{n}: {e.text()}")
+            return m
+        }
+    }
+    for a in m.archives {
+        var missing = if a.url.isEmpty() { "url" } else if a.sha256.isEmpty() { "sha256" }
+                      else if a.libraries.isEmpty() { "libraries" } else { "" }
+        if missing.len() > 0 {
+            m.error.push("{a.file.text()}:{a.line}: `[[native.{a.target.text()}]]` needs `{missing}`")
+            return m
+        }
+    }
+    return m
+}
+
+// `key = value` of a `[[native.TARGET]]`. Returns what is wrong, or "".
+function setKey(line: &str, a: &mut NativeArchive): string {
+    var eq: usize = 0
+    if let at = text.find(line, "=") { eq = at } else { return string.from("expected `key = \"value\"`") }
+    let key = text.trim(&line[0..eq])
+    let value = text.trim(&line[eq + 1..])
+    if key == "libraries" {
+        if !text.startsWith(value, "[") || !text.endsWith(value, "]") {
+            return string.from("`libraries` is a list: `libraries = [\"lib/*.dll\"]`")
+        }
+        let inner = text.trim(&value[1..value.len() - 1])
+        for part in text.split(inner, ",") {
+            let p = text.trim(part)
+            if p.len() == 0 { continue }
+            if !isQuoted(p) { return string.from("each of `libraries` must be text in quotes") }
+            a.libraries.push(string.from(&p[1..p.len() - 1]))
+        }
+        return string.new()
+    }
+    if !isQuoted(value) { return "the value of `{key}` must be text in quotes" }
+    let s = &value[1..value.len() - 1]
+    if key == "url" {
+        a.url.push(s)
+    } else if key == "mirror" {
+        a.mirror.push(s)
+    } else if key == "license" {
+        a.license.push(s)
+    } else if key == "sha256" {
+        var ok = s.len() == 64
+        for b in s.bytes() {
+            let hex = (b >= '0' as u8 && b <= '9' as u8) || (b >= 'a' as u8 && b <= 'f' as u8) || (b >= 'A' as u8 && b <= 'F' as u8)
+            if !hex { ok = false }
+        }
+        if !ok { return string.from("`sha256` is 64 hexadecimal digits") }
+        for b in s.bytes() { a.sha256.pushByte(if b >= 'A' as u8 && b <= 'F' as u8 { b + 32 } else { b }) }
+    } else {
+        return "unknown key `{key}` in `[[native...]]` (known: url, sha256, libraries, license, mirror)"
+    }
+    return string.new()
+}
+
+function isQuoted(v: &str): bool {
+    return v.len() >= 2 && text.startsWith(v, "\"") && text.endsWith(v, "\"")
+}
+
+// The native files every package of the program names for `target` ("x86_64-windows"),
+// downloaded into the cache when they are not there yet (not with `offline`). Sets `error`.
+public function nativeFiles(packages: &Packages, target: &str, offline: bool, quiet: bool, error: &mut string): NativeFiles {
+    var out = NativeFiles { libraries: List.new(), licenses: List.new() }
+    for p in packages.list {
+        var m = readNative(p.root.text())
+        if !m.error.isEmpty() {
+            error.push(m.error.text())
+            return out
+        }
+        if m.archives.isEmpty() { continue }
+        let name = if p.name.isEmpty() { path.fileName(p.root.text()) } else { p.name.text() }
+        var used = false
+        for a in m.archives {
+            if a.target.text() != target { continue }
+            used = true
+            var dir = cached(a, offline, quiet, error)
+            if !error.isEmpty() { return out }
+            var files: List[string] = List.new()
+            filesUnder(dir.text(), "", &mut files)
+            for pattern in a.libraries {
+                var found = false
+                for f in files {
+                    if matches(pattern.bytes(), f.bytes()) {
+                        out.libraries.push(path.join(dir.text(), f.text()))
+                        found = true
+                    }
+                }
+                if !found {
+                    error.push("{a.file.text()}:{a.line}: no file in {a.url.text()} matches `{pattern.text()}`")
+                    return out
+                }
+            }
+            if !a.license.isEmpty() {
+                var license = path.join(dir.text(), a.license.text())
+                if !fs.isFile(license.text()) {
+                    error.push("{a.file.text()}:{a.line}: {a.url.text()} has no file `{a.license.text()}` (its `license`)")
+                    return out
+                }
+                out.licenses.push(NativeLicense { package: string.from(name), file: license })
+            }
+        }
+        if !used {
+            var targets = string.new()
+            for a in m.archives {
+                if text.contains(targets.text(), a.target.text()) { continue }
+                if !targets.isEmpty() { targets.push(", ") }
+                targets.push(a.target.text())
+            }
+            error.push("the package `{name}` has no native files for {target}: it has them for {targets.text()}")
+            return out
+        }
+    }
+    return out
+}
+
+// The cache's folder of archive `a`, downloaded and unpacked first if it is not there.
+function cached(a: &NativeArchive, offline: bool, quiet: bool, error: &mut string): string {
+    let cache = cacheRoot()
+    if cache.isEmpty() {
+        error.push("cannot find a folder for downloaded files: set BNL_HOME")
+        return string.new()
+    }
+    var dir = path.join(cache.text(), "native/{a.sha256.text()}")
+    if fs.isDir(dir.text()) { return dir }
+    if offline {
+        error.push("{a.url.text()} is not downloaded yet: build without --offline once (or run `bnl fetch`)")
+        return dir
+    }
+    fs.createDirAll(path.parent(dir.text())) or err {
+        error.push("cannot make the folder {path.parent(dir.text())}")
+        return dir
+    }
+    var download = "{dir.text()}.download"
+    var urls: List[&str] = List.new()
+    urls.push(a.url.text())
+    if !a.mirror.isEmpty() { urls.push(a.mirror.text()) }
+    var why = string.new()
+    var got = false
+    for url in urls {
+        removeAll(download.text())
+        if !quiet { eprint("bnl: downloading {url}\n") }
+        let size = http.download(url, download.text()) or err {
+            why = "cannot download {url}: {err.message}"
+            continue
+        }
+        var sum = fileSha256(download.text()) or err {
+            why = "cannot read {download.text()}: {err.message}"
+            continue
+        }
+        if sum.text() != a.sha256.text() {
+            why = "the file from {url} is not the one {a.file.text()}:{a.line} names: its SHA-256 is {sum.text()}, not {a.sha256.text()}"
+            continue
+        }
+        if !quiet { eprint("bnl: {sizeText(size).text()}, SHA-256 checked\n") }
+        got = true
+        break
+    }
+    if !got {
+        removeAll(download.text())
+        error.push(why.text())
+        return dir
+    }
+    var partial = "{dir.text()}.partial"
+    removeAll(partial.text())
+    unpack(download.text(), a.url.text(), partial.text()) or err {
+        removeAll(partial.text())
+        removeAll(download.text())
+        error.push("cannot unpack {a.url.text()}: {err.message}")
+        return dir
+    }
+    removeAll(download.text())
+    fs.rename(partial.text(), dir.text()) or err {
+        removeAll(partial.text())
+        error.push("cannot make {dir.text()}")
+    }
+    return dir
+}
+
+// "812 KB", "12.4 MB"
+function sizeText(bytes: u64): string {
+    if bytes < 1048576 { return "{(bytes + 1023) / 1024} KB" }
+    let tenths = (bytes * 10 + 524288) / 1048576
+    return "{tenths / 10}.{tenths % 10} MB"
+}
+
+// The SHA-256 of a file, read in parts (a file may be bigger than memory allows).
+function fileSha256(file: &str): string! {
+    var f = File.open(file)?
+    var h = Sha256.new()
+    var buffer: [65536]u8 = [0; 65536]
+    for {
+        let n = f.read(&mut buffer)?
+        if n == 0 { break }
+        h.update(&buffer[0..n])
+    }
+    return h.finishHex()
+}
+
+// Unpacks `file` (downloaded from `url`) into the new folder `dest`.
+function unpack(file: &str, url: &str, dest: &str): ! {
+    fs.createDirAll(dest)?
+    var bytes = fs.readBytes(file)?
+    let isZip = startsWith(bytes.items(), &[0x50, 0x4b, 3, 4])      // "PK\3\4"
+    let isGzip = startsWith(bytes.items(), &[0x1f, 0x8b])
+    if isZip {
+        let zip = ZipReader.fromBytes(bytes)?
+        zip.extractAll(dest)?
+        return
+    }
+    let b = bytes.items()
+    if isGzip {
+        let archive = compress.gunzipLimit(b, 3221225472)?
+        unpackTar(archive.items(), dest)?
+        return
+    }
+    var name = url
+    if let q = text.find(name, "?") { name = &name[0..q] }
+    name = path.fileName(name)
+    if name.len() == 0 || name == "." || name == ".." { name = "download" }
+    let target = path.join(dest, name)
+    fs.writeBytes(target.text(), b)?
+}
+
+function startsWith(data: &[]u8, head: &[]u8): bool {
+    if data.len() < head.len() { return false }
+    for i in 0..head.len() {
+        if data[i] != head[i] { return false }
+    }
+    return true
+}
+
+// A tar archive's files into `dest`. A link becomes a copy of the file it names (libraries
+// on Linux and macOS are often links: libx.so -> libx.so.1.2).
+function unpackTar(archive: &[]u8, dest: &str): ! {
+    let entries = tar.read(archive)?
+    var links: List[&tar.TarEntry] = List.new()
+    for e in entries {
+        if !safeName(e.name.text()) { return error("the archive has the name `{e.name.text()}`, which would write outside its folder") }
+        let target = path.join(dest, e.name.text())
+        if e.isDir {
+            fs.createDirAll(target.text())?
+        } else if e.isLink {
+            links.push(e)
+        } else if e.isFile {
+            fs.createDirAll(path.parent(target.text()))?
+            fs.writeBytes(target.text(), e.data.items())?
+        }
+    }
+    for e in links {
+        let target = path.join(dest, e.name.text())
+        var beside = path.join(path.parent(e.name.text()), e.linkName.text())
+        var from = path.join(dest, beside.text())
+        if !fs.isFile(from.text()) { from = path.join(dest, e.linkName.text()) }
+        if !fs.isFile(from.text()) { continue }
+        let data = fs.readBytes(from.text())?
+        fs.createDirAll(path.parent(target.text()))?
+        fs.writeBytes(target.text(), data.items())?
+    }
+}
+
+// A name inside an archive that stays inside its folder: not absolute, no `..` part.
+function safeName(name: &str): bool {
+    if text.startsWith(name, "/") || text.startsWith(name, "\\") || text.contains(name, ":") { return false }
+    for part in text.split(name, "/") {
+        if part == ".." { return false }
+    }
+    for part in text.split(name, "\\") {
+        if part == ".." { return false }
+    }
+    return true
+}
+
+// The files under `dir`, as paths relative to it with `/`.
+function filesUnder(dir: &str, prefix: &str, out: &mut List[string]) {
+    var names = fs.listDir(dir) or err { return }
+    names.sort()
+    for n in names {
+        var full = path.join(dir, n.text())
+        var relative = if prefix.len() == 0 { string.from(n.text()) } else { "{prefix}/{n.text()}" }
+        if fs.isDir(full.text()) {
+            filesUnder(full.text(), relative.text(), out)
+        } else {
+            out.push(relative)
+        }
+    }
+}
+
+// Whether `name` fits `pattern`, where `*` stands for any characters but `/`.
+function matches(pattern: &[]u8, name: &[]u8): bool {
+    if pattern.len() == 0 { return name.len() == 0 }
+    if pattern[0] == '*' as u8 {
+        var i: usize = 0
+        for {
+            if matches(&pattern[1..], &name[i..]) { return true }
+            if i >= name.len() || name[i] == '/' as u8 { return false }
+            i += 1
+        }
+    }
+    if name.len() == 0 || pattern[0] != name[0] { return false }
+    return matches(&pattern[1..], &name[1..])
+}
+
+// Copies the libraries next to a built program in `dir`, and the licenses to `dir`/licenses/
+// (a file already there with the same size is kept). Sets `error`.
+public function placeNative(files: &NativeFiles, dir: &str, error: &mut string) {
+    for lib in files.libraries {
+        var dest = path.join(dir, path.fileName(lib.text()))
+        copyFile(lib.text(), dest.text(), error)
+        if !error.isEmpty() { return }
+    }
+    for l in files.licenses {
+        var folder = path.join(dir, "licenses/{l.package.text()}")
+        fs.createDirAll(folder.text()) or err {
+            error.push("cannot make the folder {folder.text()}")
+            return
+        }
+        var dest = path.join(folder.text(), path.fileName(l.file.text()))
+        copyFile(l.file.text(), dest.text(), error)
+        if !error.isEmpty() { return }
+    }
+}
+
+function copyFile(from: &str, to: &str, error: &mut string) {
+    let size = fs.fileSize(from) or err {
+        error.push("cannot read {from}")
+        return
+    }
+    if fs.isFile(to) {
+        let there = fs.fileSize(to) or err { size + 1 }
+        if there == size { return }
+    }
+    let bytes = fs.readBytes(from) or err {
+        error.push("cannot read {from}")
+        return
+    }
+    fs.writeBytes(to, bytes.items()) or err { error.push("cannot write {to}") }
+}
+
+// For a program `bnl run` or `bnl test` starts from a temporary folder: the libraries' folders
+// first on the system's library path (PATH on Windows, LD_LIBRARY_PATH on Linux,
+// DYLD_LIBRARY_PATH on macOS), for the programs bnl starts from now on.
+public function addLibraryPath(files: &NativeFiles, os: &str) {
+    if files.libraries.isEmpty() { return }
+    let key = if os == "windows" { "PATH" } else if os == "macos" { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }
+    let separator = if os == "windows" { ";" } else { ":" }
+    var dirs: List[string] = List.new()
+    for lib in files.libraries {
+        let d = path.parent(lib.text())
+        var seen = false
+        for x in dirs {
+            if x.text() == d { seen = true }
+        }
+        if !seen { dirs.push(string.from(d)) }
+    }
+    var value = string.new()
+    for d in dirs {
+        value.push(d.text())
+        value.push(separator)
+    }
+    let before = env.get(key) or { string.new() }
+    value.push(before.text())
+    env.set(key, value.text()) or err {}
+}

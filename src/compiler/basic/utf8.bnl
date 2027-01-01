@@ -1,0 +1,236 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// UTF-8 and Unicode: decoding, identifier characters, NFC for Bangla names, display width.
+// Source text is bytes (`&[]u8`): it may contain invalid UTF-8, which the lexer reports.
+
+import alloc.list { List }
+import core.mem
+import app.basic.unicode_tables { XID_START, XID_CONTINUE, ZERO_WIDTH }
+
+public struct Decoded {
+    public cp: u32    // the code point (U+FFFD if not ok)
+    public len: usize // bytes used (1 if not ok)
+    public ok: bool
+}
+
+// The code point that starts at s[i] (i < s.len()).
+public function decode(s: &[]u8, i: usize): Decoded {
+    let b0 = s[i] as u32
+    if b0 < 0x80 { return Decoded { cp: b0, len: 1, ok: true } }
+    let bad = Decoded { cp: 0xFFFD, len: 1, ok: false }
+    var len: usize = 0
+    var cp: u32 = 0
+    var min: u32 = 0
+    if (b0 & 0xE0) == 0xC0 {
+        len = 2
+        cp = b0 & 0x1F
+        min = 0x80
+    } else if (b0 & 0xF0) == 0xE0 {
+        len = 3
+        cp = b0 & 0x0F
+        min = 0x800
+    } else if (b0 & 0xF8) == 0xF0 {
+        len = 4
+        cp = b0 & 0x07
+        min = 0x10000
+    } else {
+        return bad
+    }
+    if i + len > s.len() { return bad }
+    for k in 1..len {
+        let b = s[i + k] as u32
+        if (b & 0xC0) != 0x80 { return bad }
+        cp = (cp << 6) | (b & 0x3F)
+    }
+    if cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return bad }
+    return Decoded { cp, len, ok: true }
+}
+
+// Appends `cp` in UTF-8 as it is (no check: escapes such as `\u{D800}` are reported by
+// the lexer, and their text is kept as written).
+public function pushUtf8(out: &mut string, cp: u32) {
+    if cp < 0x80 {
+        out.pushByte(cp as u8)
+    } else if cp < 0x800 {
+        out.pushByte((0xC0 | (cp >> 6)) as u8)
+        out.pushByte((0x80 | (cp & 0x3F)) as u8)
+    } else if cp < 0x10000 {
+        out.pushByte((0xE0 | (cp >> 12)) as u8)
+        out.pushByte((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        out.pushByte((0x80 | (cp & 0x3F)) as u8)
+    } else {
+        out.pushByte(((0xF0 | (cp >> 18)) & 0xFF) as u8)
+        out.pushByte((0x80 | ((cp >> 12) & 0x3F)) as u8)
+        out.pushByte((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        out.pushByte((0x80 | (cp & 0x3F)) as u8)
+    }
+}
+
+// "U+0985" (at least 4 hex digits).
+public function codePointName(cp: u32): string {
+    var out = string.from("U+")
+    var digits: u32 = 4
+    while digits < 8 && (cp >> (digits * 4)) != 0 { digits += 1 }
+    var i = digits
+    while i > 0 {
+        i -= 1
+        let d = ((cp >> (i * 4)) & 0xF) as u8
+        out.pushByte(if d < 10 { '0' as u8 + d } else { 'A' as u8 + d - 10 })
+    }
+    return out
+}
+
+// The bytes as text, without checking (for messages; invalid bytes are shown as they are).
+public function view(b: &[]u8): &str {
+    unsafe { return mem.textOf(b.ptr(), b.len()) }
+}
+
+// Whether `cp` is in a table of sorted ranges (pairs: first, last, ...).
+function inTable(table: &[]u32, cp: u32): bool {
+    var lo: usize = 0
+    var hi = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cp < table[mid * 2] {
+            hi = mid
+        } else if cp > table[mid * 2 + 1] {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+const ZWNJ: u32 = 0x200C
+const ZWJ: u32 = 0x200D
+
+public function isIdentStart(cp: u32): bool {
+    if cp < 0x80 {
+        return (cp >= 'a' as u32 && cp <= 'z' as u32) || (cp >= 'A' as u32 && cp <= 'Z' as u32) ||
+               cp == '_' as u32
+    }
+    return inTable(&XID_START, cp)
+}
+
+public function isIdentContinue(cp: u32): bool {
+    if cp < 0x80 {
+        return (cp >= 'a' as u32 && cp <= 'z' as u32) || (cp >= 'A' as u32 && cp <= 'Z' as u32) ||
+               (cp >= '0' as u32 && cp <= '9' as u32) || cp == '_' as u32
+    }
+    return cp == ZWNJ || cp == ZWJ || inTable(&XID_CONTINUE, cp)
+}
+
+// Characters that take no columns in a terminal (combining marks, format characters).
+public function isZeroWidth(cp: u32): bool {
+    return cp >= 0x80 && inTable(&ZERO_WIDTH, cp)
+}
+
+// ০..৯ -> 0..9, otherwise -1.
+public function banglaDigitValue(cp: u32): i32 {
+    if cp >= 0x09E6 && cp <= 0x09EF { return (cp - 0x09E6) as i32 }
+    return -1
+}
+
+// Canonical combining classes of the Bengali marks that have a non-zero class.
+function bengaliClass(cp: u32): u32 {
+    if cp == 0x09BC { return 7 } // nukta
+    if cp == 0x09CD { return 9 } // virama (hasanta)
+    return 0
+}
+
+// The NFC form of a name, so that the different ways of typing a Bangla word are the same
+// name. Only the Bengali block needs work: other text is returned as it is.
+public function normalizeIdentifier(s: &[]u8): string {
+    // Fast path: the Bengali block U+0980..U+09FF is encoded as E0 A6 xx / E0 A7 xx.
+    var hasBengali = false
+    var i: usize = 0
+    while i + 1 < s.len() {
+        if s[i] == 0xE0 && (s[i + 1] == 0xA6 || s[i + 1] == 0xA7) {
+            hasBengali = true
+            break
+        }
+        i += 1
+    }
+    var out = string.withCapacity(s.len())
+    if !hasBengali {
+        for b in s { out.pushByte(b) }
+        return out
+    }
+
+    // 1. Decompose. U+09DC, U+09DD and U+09DF are composition exclusions, so their NFC form
+    //    is the decomposed one. U+09CB and U+09CC are decomposed here and recomposed in step 3.
+    var cps: List[u32] = List.withCapacity(s.len())
+    i = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        i += d.len
+        match d.cp {
+            0x09DC => { cps.push(0x09A1); cps.push(0x09BC) }
+            0x09DD => { cps.push(0x09A2); cps.push(0x09BC) }
+            0x09DF => { cps.push(0x09AF); cps.push(0x09BC) }
+            0x09CB => { cps.push(0x09C7); cps.push(0x09BE) }
+            0x09CC => { cps.push(0x09C7); cps.push(0x09D7) }
+            _ => cps.push(d.cp),
+        }
+    }
+
+    // 2. Canonical ordering: sort each run of non-zero-class marks by class (stable).
+    let c = cps.itemsMut()
+    i = 0
+    while i < c.len() {
+        if bengaliClass(c[i]) == 0 {
+            i += 1
+            continue
+        }
+        var j = i
+        while j < c.len() && bengaliClass(c[j]) != 0 { j += 1 }
+        for k in i + 1..j { // insertion sort: stable
+            var m = k
+            while m > i && bengaliClass(c[m - 1]) > bengaliClass(c[m]) {
+                let x = c[m]
+                c[m] = c[m - 1]
+                c[m - 1] = x
+                m -= 1
+            }
+        }
+        i = j
+    }
+
+    // 3. Compose the two-part vowel signs.
+    i = 0
+    while i < c.len() {
+        if c[i] == 0x09C7 && i + 1 < c.len() {
+            if c[i + 1] == 0x09BE {
+                out.pushCodePoint(0x09CB)
+                i += 2
+                continue
+            }
+            if c[i + 1] == 0x09D7 {
+                out.pushCodePoint(0x09CC)
+                i += 2
+                continue
+            }
+        }
+        out.pushCodePoint(c[i])
+        i += 1
+    }
+    return out
+}
+
+// Columns the text takes in a terminal (a tab counts 4).
+public function displayWidth(s: &[]u8): usize {
+    var width: usize = 0
+    var i: usize = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        i += d.len
+        if d.cp == '\t' as u32 {
+            width += 4
+        } else if !isZeroWidth(d.cp) {
+            width += 1
+        }
+    }
+    return width
+}

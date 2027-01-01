@@ -1,0 +1,17 @@
+// arch: riscv32
+// exit: 101
+// The machine software interrupt comes, but only the timer has an `@interrupt` function:
+// the program stops.
+import core.riscv
+import core.mem { volatileWrite }
+
+@interrupt("MachineTimer")
+function timer() {}
+
+function main() {
+    println("triggering the software interrupt")
+    riscv.enableMachineInterrupt(riscv.MACHINE_SOFTWARE)
+    unsafe { volatileWrite(0x02000000 as *mut u32, 1) }
+    riscv.barrier()
+    println("never printed")
+}

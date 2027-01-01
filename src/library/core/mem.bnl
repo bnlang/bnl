@@ -1,0 +1,68 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Memory: the size of types, and raw byte operations.
+// The compiler implements these functions itself (@intrinsic): they have no body here.
+// All but sizeOf / alignOf work on raw pointers, so they are called inside `unsafe { }`.
+
+// The number of bytes a value of type T takes (in an array: the distance between items).
+@intrinsic
+public function sizeOf[T](): usize
+
+// The alignment of T: its address must be a multiple of this.
+@intrinsic
+public function alignOf[T](): usize
+
+// The `count` values starting at `items`, as a slice. The memory must hold them.
+@intrinsic
+public function sliceOf[T](items: *const T, count: usize): &[]T
+
+@intrinsic
+public function sliceOfMut[T](items: *mut T, count: usize): &mut []T
+
+// Copies `count` bytes (the two areas may overlap).
+@intrinsic
+public function copyBytes(to: *mut u8, from: *const u8, count: usize)
+
+// Sets `count` bytes to `value`.
+@intrinsic
+public function fillBytes(to: *mut u8, value: u8, count: usize)
+
+// Keeps `value` from being cleaned up: what it owns is never given back (memory that must
+// stay valid for the whole run).
+@intrinsic
+public function forget[T](value: T)
+
+// The `count` bytes starting at `bytes`, as text. They must be valid UTF-8.
+@intrinsic
+public function textOf(bytes: *const u8, count: usize): &str
+
+// The address of function `f` as a C function, for the system to call (a thread's start, a
+// signal handler). `f` must be the name of a function (not generic, not a method, not a
+// closure); the system must call it with the parameters it has.
+@intrinsic
+public function functionAddress[F](f: F): *mut u8
+
+// Puts `with` at `place` and gives back the value that was there.
+//
+//     let old = replace(&mut self.items, List.new())
+public function replace[T](place: &mut T, with: T): T {
+    unsafe {
+        let p = place as *mut T
+        let old = *p // read through a raw pointer: taken out without a cleanup
+        *p = with    // written through a raw pointer: the old value is not cleaned up (taken above)
+        return old
+    }
+}
+
+// Reads the value at `at` exactly once, where the program says: for memory-mapped hardware
+// registers (a microcontroller's GPIO, timers, ...), whose value the hardware changes, and
+// for memory an interrupt handler changes. A plain `*at` may be read once for many uses, or
+// left out.
+@intrinsic
+public function volatileRead[T](at: *const T): T
+
+// Writes `value` at `at` exactly once, where the program says (a hardware register: each
+// write may do something, like turning an LED on).
+@intrinsic
+public function volatileWrite[T](at: *mut T, value: T)

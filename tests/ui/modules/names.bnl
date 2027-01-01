@@ -1,0 +1,5 @@
+// A module used by ../name_decl_errors.bnl.
+
+public function twice(x: i32): i32 { return x + x }
+public struct Square { side: i32 }
+public const PI = 3

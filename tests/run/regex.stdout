@@ -1,0 +1,27 @@
+/\d+/ on "a1 b22 c333": [1] [22] [333]
+/(\d{4})-(\d{2})/ on "on 2026-12 and 1999-01": [2026-12] [1999-01]
+/colou?r/ on "color colour colouur": [color] [colour]
+/a.*b/ on "axxb yyb": [axxb yyb]
+/a.*?b/ on "axxb yyb": [axxb]
+/^\w+/ on "hello world": [hello]
+/(?m)^\w+/ on "hello
+world": [hello] [world]
+/\bcat\b/ on "cat concat cat.": [cat] [cat]
+/(?i)hello/ on "Hello HELLO hello": [Hello] [HELLO] [hello]
+/[\u{0980}-\u{09FF}]+/ on "আমি বাংলায় গান গাই": [আমি] [বাংলায়] [গান] [গাই]
+/\w+/ on "ab_1 x": [ab_1] [x]
+/[^\s,]+/ on "a, bb ,ccc": [a] [bb] [ccc]
+/x*/ on "axxb": [] [xx] [] []
+/(a|ab)(c|bcd)(d*)/ on "abcd": [abcd]
+/\u{0985}/ on "অ": [অ]
+2026-12-18 year 2026 day 18
+18/12/2026 and 02/01/2025
+<a><b><c><d>
+evil: false
+regex /(abc/: a group not closed with ')' (at byte 4)
+regex /a{3,2}/: a repetition {n,m} with m below n (at byte 6)
+regex /*a/: nothing to repeat (at byte 0)
+regex /[z-a]/: a range [x-y] with y before x (at byte 4)
+regex /(?=x)/: look-ahead is not supported (it needs backtracking) (at byte 2)
+regex /\1/: back references are not supported (they need backtracking) (at byte 1)
+regex /\q/: unknown escape \q (at byte 1)

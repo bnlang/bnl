@@ -1,0 +1,12 @@
+// exit: 0
+// A static of another file: `cfg.VISITS`, read and changed through its module.
+import "./modules/config.bnl" as cfg
+
+function main() {
+    unsafe {
+        cfg.VISITS += 5
+        let v = cfg.VISITS
+        cfg.VISITS = v * 2
+        println("{v} {cfg.VISITS}")
+    }
+}

@@ -1,0 +1,45 @@
+// core.tar: write an archive (folders, programs, a name longer than 100 bytes), gzip it,
+// read it back; a damaged header and a name too long for tar are errors.
+// exit: 0
+
+import alloc.list { List }
+import core.tar { TarWriter }
+import core.tar
+import core.compress
+
+function main() {
+    var t = TarWriter.new()
+    t.setTime(1700000000)
+    t.addDir("app", 0o755) or e { panic(e.message.text()) }
+    t.addFile("app/run", "#!/bin/sh\necho hi\n".bytes(), 0o755) or e { panic(e.message.text()) }
+    t.addFile("app/empty.txt", "".bytes(), 0o644) or e { panic(e.message.text()) }
+    var long = string.from("app")
+    for i in 0..12 { long.push("/folder{i}") }
+    long.push("/বাংলা.txt")
+    t.addFile(long.text(), "deep".bytes(), 0o600) or e { panic(e.message.text()) }
+    let raw = t.finish()
+    println("{raw.len()} bytes, {raw.len() % 512}")
+
+    let gz = compress.gzip(raw.items(), 9)
+    let back = compress.gunzip(gz.items()) or e { panic("gunzip") }
+    let entries = tar.read(back.items()) or e { panic(e.message.text()) }
+    for e in entries {
+        println("{e.name} size={e.size} mode={e.mode} time={e.mtime} dir={e.isDir} file={e.isFile}")
+    }
+    if let run = tar.find(&entries, "app/run") {
+        var data: List[u8] = List.new()
+        data.pushAll(run.data.items())
+        if let text = string.fromBytes(data) { print("run: {text}") }
+    }
+
+    // a damaged header
+    var bad: List[u8] = List.new()
+    bad.pushAll(raw.items())
+    bad.set(600, bad.at(600) + 1)
+    tar.read(bad.items()) or e { println("damaged: {e.message}") }
+
+    // too long: a part over 100 bytes
+    var huge = string.new()
+    for i in 0..30 { huge.push("abcd") }
+    t.addFile(huge.text(), "x".bytes(), 0o644) or e { println("long: {e.message}") }
+}

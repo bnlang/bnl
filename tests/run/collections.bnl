@@ -1,0 +1,64 @@
+// exit: 0
+// `m[key]` gives the value or null, `m[key] = v` sets it; list and map literals.
+function count(words: &List[&str]): Map[&str, i64] {
+    var m: Map[&str, i64] = Map.new()
+    for w in words { m[w] = m[w].or(0) + 1 }
+    return m
+}
+function add(m: &mut Map[&str, i64]) { m["new"] = 5 }
+function mainIndex() {
+    var scores: Map[&str, i64] = Map.new()
+    scores["ana"] = 90
+    scores["rahim"] = 85
+    scores["ana"] = 95
+    println("{scores["ana"].or(0)} {scores["karim"].or(-1)} {scores.len()}")
+    if let s = scores["rahim"] { println("rahim {s}") }
+    add(&mut scores)
+    println("new {scores["new"] or { 0 }}")
+    var words: List[&str] = List.new()
+    words.push("a")
+    words.push("b")
+    words.push("a")
+    let c = count(&words)
+    println("a {c["a"].or(0)} b {c["b"].or(0)}")
+    var ids: Map[i64, bool] = Map.new()
+    ids[7] = true
+    println("{ids[7].or(false)} {ids[8].or(false)}")
+}
+struct User { name: string, age: i32 }
+function sum(l: &List[i64]): i64 {
+    var t: i64 = 0
+    for x in l { t += x }
+    return t
+}
+function names(): List[string] { return [string.from("a"), string.from("বাংলা")] }
+function mainLiterals() {
+    let l: List[i64] = [1, 2, 3]
+    println("{l.len()} {sum(&l)} {sum(&[10, 20])}")
+    var e: List[i64] = []
+    e.push(4)
+    println("{e.len()} {e[0]}")
+    let users: List[User] = [User { name: string.from("Mina"), age: 3 }, User { name: string.from("Rahim"), age: 4 }]
+    for u in users { println("{u.name} {u.age}") }
+    for n in names() { println(n) }
+    var scores: Map[&str, i64] = ["ana": 90, "rahim": 85]
+    scores["karim"] = 70
+    println("{scores.len()} {scores["ana"].or(0)} {scores["karim"].or(0)} {scores["x"].or(-1)}")
+    let empty: Map[&str, i64] = [:]
+    println("{empty.len()}")
+    let nested: Map[&str, List[i64]] = [
+        "odd": [1, 3, 5],
+        "even": [2, 4],
+    ]
+    println("{nested.len()}")
+    for i in 0..100000 {
+        let tmp: List[i64] = [i, i + 1]
+        let m: Map[i64, i64] = [i: 1]
+    }
+    let arr = [1, 2, 3]
+    println("arr {arr.len()}")
+}
+function main() {
+    mainIndex()
+    mainLiterals()
+}

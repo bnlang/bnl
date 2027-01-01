@@ -1,0 +1,459 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Working on the same data from several threads, safely.
+//
+//   Mutex[T]    a value that one thread at a time may use: `lock()` waits for its turn
+//   Atomic      an integer that threads change without a lock (a counter)
+//   Receiver[T] / Sender[T]   a channel: threads send values, one thread receives them
+//
+//     import std.thread
+//     import std.sync { Mutex, Receiver }
+//
+//     let total = Mutex.new(0)
+//     let mine = total.share()                   // another handle to the same value
+//     let t = thread.spawn(move () => {
+//         var n = mine.lock()                    // waits until no other thread has it
+//         *n.getMut() += 1
+//     })                                         // unlocked when `n` goes away
+//     t.join()
+//
+//     let inbox: Receiver[string] = Receiver.new()
+//     let outbox = inbox.sender()
+//     thread.spawn(move () => { outbox.send(string.from("hello")) })
+//     while let message = inbox.receive() { println(message.text()) }   // until all senders are gone
+//
+// Every handle (`share()`, `sender()`) may go to another thread; the value is cleaned up when
+// the last handle goes away.
+
+import core.mem { sizeOf, alignOf }
+import core.atomic { atomicLoad, atomicStore, atomicAdd, atomicSwap, atomicCompareSwap }
+import alloc.box { Box }
+import alloc.list { List }
+import alloc.heap
+import std.libc
+import std.linux
+
+// ---- Mutex ----------------------------------------------------------------------
+
+struct MutexBlock[T] {
+    owners: i64 // handles
+    lock: usize
+    value: T
+}
+
+// A value shared by threads, used by one at a time.
+public struct Mutex[T: Send] {
+    block: *mut MutexBlock[T]
+
+    public function new(value: T): Mutex[T] {
+        let b = Box.new(MutexBlock { owners: 1, lock: 0, value }).intoRaw()
+        unsafe { initLock(&mut (*b).lock as *mut usize) }
+        return Mutex { block: b }
+    }
+
+    // Another handle to the same value (for another thread).
+    public function share(self): Mutex[T] {
+        unsafe { atomicAdd(&mut (*self.block).owners as *mut i64, 1) }
+        return Mutex { block: self.block }
+    }
+
+    // Waits until no other thread uses the value, then gives it: it is unlocked when the
+    // guard goes away.
+    public function lock(self): MutexGuard[T] {
+        unsafe { lockWord(&mut (*self.block).lock as *mut usize) }
+        return MutexGuard { block: self.block }
+    }
+
+    function drop(mut self) {
+        unsafe {
+            if atomicAdd(&mut (*self.block).owners as *mut i64, -1) == 1 {
+                destroyLock(&mut (*self.block).lock as *mut usize)
+                freeBlock(self.block)
+            }
+        }
+    }
+}
+
+// The value of a locked Mutex; unlocks it when it goes away. It stays on its thread.
+@notSend
+public struct MutexGuard[T: Send] {
+    block: *mut MutexBlock[T]
+
+    public function get(self): &T {
+        unsafe { return &(*self.block).value }
+    }
+
+    public function getMut(mut self): &mut T {
+        unsafe { return &mut (*self.block).value }
+    }
+
+    function drop(mut self) {
+        unsafe { unlockWord(&mut (*self.block).lock as *mut usize) }
+    }
+}
+
+// ---- Atomic ---------------------------------------------------------------------
+
+struct AtomicBlock {
+    owners: i64
+    value: i64
+}
+
+// An integer that threads change without a lock.
+public struct Atomic {
+    block: *mut AtomicBlock
+
+    public function new(value: i64): Atomic {
+        return Atomic { block: Box.new(AtomicBlock { owners: 1, value }).intoRaw() }
+    }
+
+    // Another handle to the same integer (for another thread).
+    public function share(self): Atomic {
+        unsafe { atomicAdd(&mut (*self.block).owners as *mut i64, 1) }
+        return Atomic { block: self.block }
+    }
+
+    public function get(self): i64 {
+        unsafe { return atomicLoad(&(*self.block).value as *const i64) }
+    }
+
+    public function set(self, value: i64) {
+        unsafe { atomicStore(&mut (*self.block).value as *mut i64, value) }
+    }
+
+    // Adds `n`; gives the new value.
+    public function add(self, n: i64): i64 {
+        unsafe { return atomicAdd(&mut (*self.block).value as *mut i64, n) + n }
+    }
+
+    // Puts `new` if the value is `expected`; true if it did.
+    public function compareSwap(self, expected: i64, new: i64): bool {
+        unsafe { return atomicCompareSwap(&mut (*self.block).value as *mut i64, expected, new) == expected }
+    }
+
+    function drop(mut self) {
+        unsafe {
+            if atomicAdd(&mut (*self.block).owners as *mut i64, -1) == 1 { freeBlock(self.block) }
+        }
+    }
+}
+
+// ---- Channel --------------------------------------------------------------------
+
+struct ChannelBlock[T] {
+    lock: usize
+    ready: usize    // signalled when an item comes, or the last sender goes away
+    owners: i64     // handles: the receiver and the senders
+    senders: i64
+    items: List[T]
+}
+
+// The receiving end of a channel; `sender()` makes the sending ends.
+public struct Receiver[T: Send] {
+    block: *mut ChannelBlock[T]
+
+    public function new(): Receiver[T] {
+        let b = Box.new(ChannelBlock { lock: 0, ready: 0, owners: 1, senders: 0, items: List.new() }).intoRaw()
+        unsafe {
+            initLock(&mut (*b).lock as *mut usize)
+            initCondition(&mut (*b).ready as *mut usize)
+        }
+        return Receiver { block: b }
+    }
+
+    // A sending end of this channel (for another thread).
+    public function sender(self): Sender[T] {
+        unsafe {
+            let b = self.block
+            lockWord(&mut (*b).lock as *mut usize)
+            (*b).owners += 1
+            (*b).senders += 1
+            unlockWord(&mut (*b).lock as *mut usize)
+        }
+        return Sender { block: self.block }
+    }
+
+    // The next value sent, in order; waits for one. Null when the channel is empty and all
+    // senders are gone (nothing more can come).
+    public function receive(self): T? {
+        unsafe {
+            let b = self.block
+            lockWord(&mut (*b).lock as *mut usize)
+            for {
+                if (*b).items.len() > 0 {
+                    let v = (*b).items.remove(0)
+                    unlockWord(&mut (*b).lock as *mut usize)
+                    return v
+                }
+                if (*b).senders == 0 { break }
+                waitOn(&mut (*b).ready as *mut usize, &mut (*b).lock as *mut usize)
+            }
+            unlockWord(&mut (*b).lock as *mut usize)
+        }
+        return null
+    }
+
+    // The next value if one is there now (does not wait).
+    public function tryReceive(self): T? {
+        var out: T? = null
+        unsafe {
+            let b = self.block
+            lockWord(&mut (*b).lock as *mut usize)
+            if (*b).items.len() > 0 { out = (*b).items.remove(0) }
+            unlockWord(&mut (*b).lock as *mut usize)
+        }
+        return out
+    }
+
+    function drop(mut self) { leaveChannel(self.block, false) }
+}
+
+// A sending end of a channel. `share()` makes more.
+public struct Sender[T: Send] {
+    block: *mut ChannelBlock[T]
+
+    // Sends `value` to the receiver (does not wait). If the receiver is gone, the value is
+    // cleaned up.
+    public function send(self, value: T) {
+        unsafe {
+            let b = self.block
+            lockWord(&mut (*b).lock as *mut usize)
+            (*b).items.push(value)
+            unlockWord(&mut (*b).lock as *mut usize)
+            wakeOne(&mut (*b).ready as *mut usize)
+        }
+    }
+
+    // Another sending end (for another thread).
+    public function share(self): Sender[T] {
+        unsafe {
+            let b = self.block
+            lockWord(&mut (*b).lock as *mut usize)
+            (*b).owners += 1
+            (*b).senders += 1
+            unlockWord(&mut (*b).lock as *mut usize)
+        }
+        return Sender { block: self.block }
+    }
+
+    function drop(mut self) { leaveChannel(self.block, true) }
+}
+
+// A handle goes away; the last one cleans up the channel.
+function leaveChannel[T](b: *mut ChannelBlock[T], isSender: bool) {
+    unsafe {
+        lockWord(&mut (*b).lock as *mut usize)
+        (*b).owners -= 1
+        var lastSender = false
+        if isSender {
+            (*b).senders -= 1
+            lastSender = (*b).senders == 0
+        }
+        let last = (*b).owners == 0
+        unlockWord(&mut (*b).lock as *mut usize)
+        if lastSender { wakeAll(&mut (*b).ready as *mut usize) } // a waiting receive() gets null
+        if last {
+            destroyLock(&mut (*b).lock as *mut usize)
+            destroyCondition(&mut (*b).ready as *mut usize)
+            freeBlock(b)
+        }
+    }
+}
+
+// The block's value taken out (cleaned up here) and its memory given back.
+function freeBlock[B](p: *mut B) {
+    unsafe {
+        let b = *p
+        heap.release(p as *mut u8, sizeOf[B](), alignOf[B]())
+    }
+}
+
+// ---- Locks and waiting, per system --------------------------------------------------
+// A lock is a word (Windows: an SRWLOCK; Linux: a futex: 0 free, 1 taken, 2 taken and
+// waited for; macOS: the address of a pthread mutex). A condition is a word (Windows: a
+// CONDITION_VARIABLE; Linux: a counter; macOS: the address of a pthread condition).
+// initLock / initCondition set one up before use, destroyLock / destroyCondition after.
+
+@os("windows")
+function initLock(w: *mut usize) {}
+
+@os("windows")
+function destroyLock(w: *mut usize) {}
+
+@os("windows")
+function initCondition(c: *mut usize) {}
+
+@os("windows")
+function destroyCondition(c: *mut usize) {}
+
+@os("linux")
+function initLock(w: *mut usize) {}
+
+@os("linux")
+function destroyLock(w: *mut usize) {}
+
+@os("linux")
+function initCondition(c: *mut usize) {}
+
+@os("linux")
+function destroyCondition(c: *mut usize) {}
+
+@os("windows")
+@link("kernel32")
+extern "C" function AcquireSRWLockExclusive(lock: *mut u8)
+
+@os("windows")
+@link("kernel32")
+extern "C" function ReleaseSRWLockExclusive(lock: *mut u8)
+
+@os("windows")
+@link("kernel32")
+extern "C" function SleepConditionVariableSRW(condition: *mut u8, lock: *mut u8, millis: u32, flags: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WakeConditionVariable(condition: *mut u8)
+
+@os("windows")
+@link("kernel32")
+extern "C" function WakeAllConditionVariable(condition: *mut u8)
+
+@os("windows")
+function lockWord(w: *mut usize) {
+    unsafe { AcquireSRWLockExclusive(w as *mut u8) }
+}
+
+@os("windows")
+function unlockWord(w: *mut usize) {
+    unsafe { ReleaseSRWLockExclusive(w as *mut u8) }
+}
+
+@os("windows")
+function waitOn(condition: *mut usize, w: *mut usize) {
+    unsafe { SleepConditionVariableSRW(condition as *mut u8, w as *mut u8, 0xFFFFFFFF, 0) }
+}
+
+@os("windows")
+function wakeOne(condition: *mut usize) {
+    unsafe { WakeConditionVariable(condition as *mut u8) }
+}
+
+@os("windows")
+function wakeAll(condition: *mut usize) {
+    unsafe { WakeAllConditionVariable(condition as *mut u8) }
+}
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize,
+                                 e: isize, f: isize): isize
+
+// futex(word, op, value): FUTEX_WAIT_PRIVATE 128, FUTEX_WAKE_PRIVATE 129.
+@os("linux")
+function futex(word: *mut u32, op: isize, value: u32) {
+    unsafe { bnl_syscall6(linux.FUTEX, word as isize, op, value as isize, 0, 0, 0) }
+}
+
+@os("linux")
+function lockWord(w: *mut usize) {
+    let x = w as *mut u32
+    unsafe {
+        if atomicCompareSwap(x, 0, 1) == 0 { return }
+        while atomicSwap(x, 2) != 0 { futex(x, 128, 2) }
+    }
+}
+
+@os("linux")
+function unlockWord(w: *mut usize) {
+    let x = w as *mut u32
+    unsafe {
+        if atomicSwap(x, 0) == 2 { futex(x, 129, 1) }
+    }
+}
+
+@os("linux")
+function waitOn(condition: *mut usize, w: *mut usize) {
+    let c = condition as *mut u32
+    unsafe {
+        let seen = atomicLoad(c as *const u32)
+        unlockWord(w)
+        futex(c, 128, seen) // sleeps unless the counter changed since
+        lockWord(w)
+    }
+}
+
+@os("linux")
+function wakeOne(condition: *mut usize) {
+    let c = condition as *mut u32
+    unsafe { atomicAdd(c, 1) }
+    futex(c, 129, 1)
+}
+
+@os("linux")
+function wakeAll(condition: *mut usize) {
+    let c = condition as *mut u32
+    unsafe { atomicAdd(c, 1) }
+    futex(c, 129, 2147483647)
+}
+
+// macOS: pthread mutexes (64 bytes) and conditions (48 bytes), on the heap.
+@os("macos")
+function initLock(w: *mut usize) {
+    unsafe {
+        let m = heap.allocate(64, 16)
+        libc.pthread_mutex_init(m, 0 as *const u8)
+        *w = m as usize
+    }
+}
+
+@os("macos")
+function destroyLock(w: *mut usize) {
+    unsafe {
+        let m = *w as *mut u8
+        libc.pthread_mutex_destroy(m)
+        heap.release(m, 64, 16)
+    }
+}
+
+@os("macos")
+function initCondition(c: *mut usize) {
+    unsafe {
+        let x = heap.allocate(48, 16)
+        libc.pthread_cond_init(x, 0 as *const u8)
+        *c = x as usize
+    }
+}
+
+@os("macos")
+function destroyCondition(c: *mut usize) {
+    unsafe {
+        let x = *c as *mut u8
+        libc.pthread_cond_destroy(x)
+        heap.release(x, 48, 16)
+    }
+}
+
+@os("macos")
+function lockWord(w: *mut usize) {
+    unsafe { libc.pthread_mutex_lock(*w as *mut u8) }
+}
+
+@os("macos")
+function unlockWord(w: *mut usize) {
+    unsafe { libc.pthread_mutex_unlock(*w as *mut u8) }
+}
+
+@os("macos")
+function waitOn(condition: *mut usize, w: *mut usize) {
+    unsafe { libc.pthread_cond_wait(*condition as *mut u8, *w as *mut u8) }
+}
+
+@os("macos")
+function wakeOne(condition: *mut usize) {
+    unsafe { libc.pthread_cond_signal(*condition as *mut u8) }
+}
+
+@os("macos")
+function wakeAll(condition: *mut usize) {
+    unsafe { libc.pthread_cond_broadcast(*condition as *mut u8) }
+}

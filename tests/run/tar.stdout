@@ -1,0 +1,9 @@
+4096 bytes, 0
+app size=0 mode=493 time=1700000000 dir=true file=false
+app/run size=18 mode=493 time=1700000000 dir=false file=true
+app/empty.txt size=0 mode=420 time=1700000000 dir=false file=true
+app/folder0/folder1/folder2/folder3/folder4/folder5/folder6/folder7/folder8/folder9/folder10/folder11/বাংলা.txt size=4 mode=384 time=1700000000 dir=false file=true
+run: #!/bin/sh
+echo hi
+damaged: tar: a bad header checksum at byte 512
+long: the name `abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd` is too long for tar (over 255 bytes, or a part over 100)

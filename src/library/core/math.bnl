@@ -1,0 +1,301 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Numbers: the smaller and larger of two, absolute values, and functions of `f64` (square
+// root, powers, logarithms, trigonometry). Written in Bnlang, so they work everywhere, a
+// microcontroller too. Results are within a few units of the last digit of the exact value
+// (sqrt, floor, ceil, round and trunc: exact).
+//
+//     import core.math
+//     let d = math.sqrt(x * x + y * y)
+//     let biggest = math.max(a, b)
+
+public const PI: f64 = 3.141592653589793
+public const TAU: f64 = 6.283185307179586 // 2π: a full turn
+public const E: f64 = 2.718281828459045
+public const LN2: f64 = 0.6931471805599453
+public const LN10: f64 = 2.302585092994046
+public const INFINITY: f64 = 1.0e308 * 10.0
+public const NAN: f64 = INFINITY - INFINITY
+
+// ---- Any numbers --------------------------------------------------------------
+
+public function min[T: Ord](a: T, b: T): T { return if b < a { b } else { a } }
+public function max[T: Ord](a: T, b: T): T { return if b > a { b } else { a } }
+
+// `x`, kept between `low` and `high`.
+public function clamp[T: Ord](x: T, low: T, high: T): T {
+    if x < low { return low }
+    if x > high { return high }
+    return x
+}
+
+// The value without its sign: abs(-3) is 3. (The smallest integer, like i32's -2147483648,
+// has none that fits: that stops the program, as an overflow.)
+public function abs[T: Num + Ord](x: T): T {
+    let zero = x - x
+    return if x < zero { zero - x } else { x }
+}
+
+// ---- f64 ---------------------------------------------------------------------------
+
+// The 64 bits of `x` (IEEE 754), and the f64 with these bits.
+public function bits(x: f64): u64 {
+    unsafe { return *(&x as *const f64 as *const u64) }
+}
+public function fromBits(b: u64): f64 {
+    unsafe { return *(&b as *const u64 as *const f64) }
+}
+
+public function isNan(x: f64): bool { return x != x }
+public function isInfinite(x: f64): bool { return x == INFINITY || x == 0.0 - INFINITY }
+public function isFinite(x: f64): bool { return !isNan(x) && !isInfinite(x) }
+
+// 2^52: from here on every f64 is a whole number.
+const WHOLE: f64 = 4503599627370496.0
+
+// The whole number toward zero: trunc(2.7) is 2, trunc(-2.7) is -2.
+public function trunc(x: f64): f64 {
+    if !(x < WHOLE && x > 0.0 - WHOLE) { return x } // already whole, or NaN / infinite
+    return (x as i64) as f64
+}
+
+// The whole number at or below: floor(-2.5) is -3.
+public function floor(x: f64): f64 {
+    let t = trunc(x)
+    return if t > x { t - 1.0 } else { t }
+}
+
+// The whole number at or above: ceil(2.1) is 3.
+public function ceil(x: f64): f64 {
+    let t = trunc(x)
+    return if t < x { t + 1.0 } else { t }
+}
+
+// The nearest whole number; halves go away from zero: round(2.5) is 3, round(-2.5) is -3.
+public function round(x: f64): f64 {
+    let t = trunc(x)
+    let rest = x - t
+    if rest >= 0.5 { return t + 1.0 }
+    if rest <= -0.5 { return t - 1.0 }
+    return t
+}
+
+// The square root; NaN below 0.
+public function sqrt(x: f64): f64 {
+    if x < 0.0 || isNan(x) { return NAN }
+    if x == 0.0 || x == INFINITY { return x }
+    // a first guess from the exponent: half of it, then Newton's steps
+    var y = fromBits((bits(x) >> 1) + 0x1FF8000000000000)
+    for i in 0..6 { y = 0.5 * (y + x / y) }
+    // the nearest f64: of y and its neighbours, the one whose square is closest to x
+    let down = fromBits(bits(y) - 1)
+    let up = fromBits(bits(y) + 1)
+    if abs(residual(x, down)) < abs(residual(x, y)) { y = down }
+    if abs(residual(x, up)) < abs(residual(x, y)) { y = up }
+    return y
+}
+
+// x - y·y, without rounding y·y (Dekker: y split into halves whose products are exact).
+function residual(x: f64, y: f64): f64 {
+    let c = 134217729.0 * y // 2^27 + 1
+    let hi = c - (c - y)
+    let lo = y - hi
+    let p = y * y
+    let err = ((hi * hi - p) + 2.0 * hi * lo) + lo * lo
+    return (x - p) - err
+}
+
+// x · 2^n.
+public function scale(x: f64, n: i32): f64 {
+    var r = x
+    var k = n
+    while k > 1000 { r = r * 8.98846567431158e307; k -= 1023 }  // 2^1023
+    while k < -1000 { r = r * 2.2250738585072014e-308; k += 1022 } // 2^-1022
+    return r * fromBits(((k + 1023) as u64) << 52)
+}
+
+// e^x.
+public function exp(x: f64): f64 {
+    if isNan(x) { return x }
+    if x > 709.8 { return INFINITY }
+    if x < -745.2 { return 0.0 }
+    // x = k·ln2 + r, |r| <= ln2/2: e^x = 2^k · e^r
+    let k = round(x / LN2)
+    let r = (x - k * 0.6931471803691238) - k * 1.9082149292705877e-10
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    for n in 1..18 {
+        term = term * r / n as f64
+        sum = sum + term
+    }
+    return scale(sum, k as i32)
+}
+
+// The natural logarithm (base e); NaN below 0, minus infinity at 0.
+public function log(x: f64): f64 {
+    if x < 0.0 || isNan(x) { return NAN }
+    if x == 0.0 { return 0.0 - INFINITY }
+    if x == INFINITY { return x }
+    var m = x
+    var e: i32 = 0
+    if m < 2.2250738585072014e-308 { // a very small (subnormal) number: make it normal first
+        m = m * 18014398509481984.0 // 2^54
+        e = -54
+    }
+    let b = bits(m)
+    e += ((b >> 52) & 0x7FF) as i32 - 1023
+    m = fromBits((b & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000) // in [1, 2)
+    if m > 1.4142135623730951 {
+        m = m / 2.0
+        e += 1
+    }
+    // log(m) = 2·atanh(s), s = (m - 1) / (m + 1), |s| < 0.172
+    let s = (m - 1.0) / (m + 1.0)
+    let s2 = s * s
+    var power = s
+    var sum: f64 = 0.0
+    var n: f64 = 1.0
+    for i in 0..14 {
+        sum = sum + power / n
+        power = power * s2
+        n = n + 2.0
+    }
+    return 2.0 * sum + e as f64 * LN2
+}
+
+public function log2(x: f64): f64 { return log(x) / LN2 }
+public function log10(x: f64): f64 { return log(x) / LN10 }
+
+// x^y. A negative x needs a whole y.
+public function pow(x: f64, y: f64): f64 {
+    if y == 0.0 { return 1.0 }
+    if isNan(x) || isNan(y) { return NAN }
+    let whole = trunc(y) == y
+    if whole && y > -1024.0 && y < 1024.0 { // by squaring: exact where the result fits
+        var k = y as i64
+        let invert = k < 0
+        if invert { k = 0 - k }
+        var r: f64 = 1.0
+        var b = x
+        while k > 0 {
+            if k % 2 == 1 { r = r * b }
+            b = b * b
+            k = k / 2
+        }
+        return if invert { 1.0 / r } else { r }
+    }
+    if x < 0.0 { return NAN }
+    if x == 0.0 { return if y > 0.0 { 0.0 } else { INFINITY } }
+    return exp(y * log(x))
+}
+
+// sin and cos of r, |r| <= π/4.
+function sinSmall(r: f64): f64 {
+    let r2 = r * r
+    var term = r
+    var sum = r
+    var n: f64 = 1.0
+    for i in 0..10 {
+        term = 0.0 - term * r2 / ((n + 1.0) * (n + 2.0))
+        sum = sum + term
+        n = n + 2.0
+    }
+    return sum
+}
+
+function cosSmall(r: f64): f64 {
+    let r2 = r * r
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    var n: f64 = 0.0
+    for i in 0..10 {
+        term = 0.0 - term * r2 / ((n + 1.0) * (n + 2.0))
+        sum = sum + term
+        n = n + 2.0
+    }
+    return sum
+}
+
+// x = k·π/2 + r: the quarter turn k (0 to 3) and r, |r| <= π/4. Exact enough for |x| up to
+// about 10^9; beyond that the result drifts.
+function quarter(x: f64, r: &mut f64): i64 {
+    let k = round(x / (PI / 2.0))
+    *r = ((x - k * 1.5707963267341256) - k * 6.077100506506192e-11) - k * 2.0222662487959506e-21
+    var q = (k as i64) % 4
+    if q < 0 { q += 4 }
+    return q
+}
+
+public function sin(x: f64): f64 {
+    if !isFinite(x) { return NAN }
+    var r: f64 = 0.0
+    let q = quarter(x, &mut r)
+    if q == 0 { return sinSmall(r) }
+    if q == 1 { return cosSmall(r) }
+    if q == 2 { return 0.0 - sinSmall(r) }
+    return 0.0 - cosSmall(r)
+}
+
+public function cos(x: f64): f64 {
+    if !isFinite(x) { return NAN }
+    var r: f64 = 0.0
+    let q = quarter(x, &mut r)
+    if q == 0 { return cosSmall(r) }
+    if q == 1 { return 0.0 - sinSmall(r) }
+    if q == 2 { return 0.0 - cosSmall(r) }
+    return sinSmall(r)
+}
+
+public function tan(x: f64): f64 { return sin(x) / cos(x) }
+
+// The angle (in radians, -π/2 to π/2) whose tangent is x.
+public function atan(x: f64): f64 {
+    if isNan(x) { return x }
+    if x < 0.0 { return 0.0 - atan(0.0 - x) }
+    if x > 1.0 { return PI / 2.0 - atan(1.0 / x) }
+    // atan(x) = π/6 + atan((x·√3 - 1) / (x + √3)) brings x below tan(π/12)
+    var base: f64 = 0.0
+    var t = x
+    if t > 0.2679491924311227 {
+        base = PI / 6.0
+        t = (t * 1.7320508075688772 - 1.0) / (t + 1.7320508075688772)
+    }
+    let t2 = t * t
+    var power = t
+    var sum: f64 = 0.0
+    var n: f64 = 1.0
+    var sign: f64 = 1.0
+    for i in 0..16 {
+        sum = sum + sign * power / n
+        power = power * t2
+        n = n + 2.0
+        sign = 0.0 - sign
+    }
+    return base + sum
+}
+
+// The angle of the point (x, y), from -π to π: atan2(1.0, 1.0) is π/4.
+public function atan2(y: f64, x: f64): f64 {
+    if isNan(x) || isNan(y) { return NAN }
+    if x > 0.0 { return atan(y / x) }
+    if x < 0.0 { return if y >= 0.0 { atan(y / x) + PI } else { atan(y / x) - PI } }
+    if y > 0.0 { return PI / 2.0 }
+    if y < 0.0 { return 0.0 - PI / 2.0 }
+    return 0.0
+}
+
+// The angle (radians) whose sine / cosine is x; NaN outside -1 to 1.
+public function asin(x: f64): f64 {
+    if x > 1.0 || x < -1.0 || isNan(x) { return NAN }
+    return atan2(x, sqrt((1.0 - x) * (1.0 + x)))
+}
+
+public function acos(x: f64): f64 {
+    if x > 1.0 || x < -1.0 || isNan(x) { return NAN }
+    return atan2(sqrt((1.0 - x) * (1.0 + x)), x)
+}
+
+// Radians from degrees, and back: radians(180.0) is π.
+public function radians(degrees: f64): f64 { return degrees * (PI / 180.0) }
+public function degrees(radians: f64): f64 { return radians * (180.0 / PI) }

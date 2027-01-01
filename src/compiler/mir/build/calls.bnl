@@ -1,0 +1,462 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Building MIR (app.mir.build): the functions of Builder for calls.
+
+import alloc.list { List }
+import app.resolve.load { LIBRARY_PREFIX }
+import core.text
+import app.ast.ast {
+    FORMAT_PRECISION, FORMAT_WIDTH, FORMAT_ZERO, FORMAT_RIGHT, FORMAT_LEFT, NONE, Range,
+    BinaryOp, SelfKind, Span,
+}
+import app.hir.hir { ItemKind }
+import app.types.types { Kind, UNIT, NEVER, USIZE, U8, F64, STR }
+import app.mir.mir {
+    Proj, ConstKind, Rvalue, StatementKind, Callee, Terminator, ATOMIC_LOAD, ATOMIC_STORE,
+    ATOMIC_ADD, ATOMIC_SWAP, ATOMIC_COMPARE_SWAP, VOLATILE_LOAD, VOLATILE_STORE, CORO_RESUME,
+    CORO_DONE, CORO_DESTROY, CORO_PROMISE,
+}
+import app.mir.build { Builder }
+
+implement Builder {
+    // ---- calls ---------------------------------------------------------------------------------
+
+    function lowerCall(mut self, dest0: u32, e: u32, callee: u32, args: Range) {
+        let t = self.ty(e)
+        let dest = if self.hasValue(t) { dest0 } else { NONE }
+        let v = self.ck.exprVariant.at(e as usize)
+        if v != NONE { // Shape.Circle(1.0)
+            var ops: List[u32] = List.new()
+            for a in self.ast.idsOf(args) { ops.push(self.operand(a)) }
+            let r = self.keep(ops.items())
+            self.store(dest, t, Rvalue.Variant(t, self.variantPos(v), r))
+            return
+        }
+        if self.ck.callValue.at(e as usize) {
+            self.lowerValueCall(dest, e, callee, args, t)
+            return
+        }
+        let f = self.ck.callTarget.at(e as usize)
+        if f == NONE {
+            self.lowerBuiltin(dest, e, t, callee, args)
+            return
+        }
+        let iname = self.ck.intrinsicName(f)
+        if iname == "error" {
+            self.lowerError(e, args)
+            return
+        }
+        if iname != "" {
+            self.lowerIntrinsic(dest, e, t, iname, args)
+            return
+        }
+        let d = self.ast.functions.at(f as usize)
+        let mark = self.frees.len()
+        var ops: List[u32] = List.new()
+        var recvType = NONE
+        if self.ck.callRecv.at(e as usize) {
+            match self.ast.expr(callee).node {
+                .Field(base, name, nameSpan) => {
+                    var bt = self.usedType(base)
+                    var depth = 0
+                    while self.kind(bt) == Kind.Ref {
+                        bt = self.ck.resolve(self.pointee(bt))
+                        depth += 1
+                    }
+                    recvType = bt
+                    if d.selfKind == SelfKind.Move {
+                        if depth >= 1 { // pass *r (**r, ...)
+                            let old = self.enter(self.ast.expr(base).span)
+                            var p = self.place(self.toLocal(self.operand(base), self.usedType(base)))
+                            for k in 0..depth { p = self.project(p, Proj.Deref) }
+                            ops.push(self.value(bt, Rvalue.Use(self.copy(p))))
+                            self.body.at = old
+                        } else {
+                            ops.push(self.operand(base))
+                        }
+                    } else if depth == 1 { // r is a reference: pass it
+                        ops.push(self.operand(base))
+                    } else if depth > 1 { // a reference to a reference: pass the one to the value
+                        let old = self.enter(self.ast.expr(base).span)
+                        var rt = self.usedType(base)
+                        var p = self.place(self.toLocal(self.operand(base), rt))
+                        for k in 1..depth {
+                            p = self.project(p, Proj.Deref)
+                            rt = self.ck.resolve(self.pointee(rt))
+                        }
+                        ops.push(self.value(rt, Rvalue.Use(self.copy(p))))
+                        self.body.at = old
+                    } else { // r is a value: pass &r
+                        let p = self.asPlace(base)
+                        ops.push(self.value(self.ck.types.ref(bt, d.selfKind == SelfKind.MutRef), Rvalue.Ref(p)))
+                    }
+                }
+                _ => {}
+            }
+        }
+        for a in self.ast.idsOf(args) {
+            ops.push(if self.ck.shown.at(a as usize) { self.lowerShown(a) } else { self.operand(a) })
+        }
+        if !self.open() { // an argument left (return, ...)
+            while self.frees.len() > mark { self.frees.pop() }
+            return
+        }
+        let inst = self.ck.callInst.at(e as usize)
+        var targs: List[u32] = List.new()
+        for i in 0..inst.count { targs.push(self.ck.resolve(self.ck.instArgs.at((inst.start + i) as usize))) }
+        let iface = self.ck.callIface.at(e as usize)
+        var target = f
+        if f == self.preludeFunction("panic") { // panic(message): also where it was called
+            let at = self.preludeFunction("preludePanicAt")
+            if at != NONE {
+                target = at
+                ops.push(self.textConstant(self.placeText(self.ast.expr(e).span)))
+            }
+        }
+        self.call(target, targs.items(), iface, recvType, ops.items(), dest, t)
+        // Strings made for `&str` arguments ("{x}" passed as text) are freed after the call;
+        // if what it returns may hold a reference (to one of them), at the end of the block
+        // instead, so that the borrow checker sees how long they last.
+        if self.hasValue(t) && !self.ck.isSend(t) {
+            while self.frees.len() > mark {
+                if let s = self.frees.pop() { self.scope(s) }
+            }
+        }
+        while self.frees.len() > mark {
+            if let s = self.frees.pop() {
+                let r = self.value(self.ck.types.ref(self.stringType, true), Rvalue.Ref(self.place(s)))
+                self.call(self.stringFree, &[], false, NONE, &[r], NONE, UNIT)
+            }
+        }
+    }
+
+    // Emits a call of f; the code goes on in a new block (or a dead one if f never returns).
+    function call(mut self, f: u32, targs: &[]u32, iface: bool, recvType: u32, ops: &[]u32, dest: u32, ret: u32) {
+        let start = self.body.ids.len() as u32
+        for a in targs { self.body.ids.push(a) }
+        self.body.callees.push(Callee { fn: f, inst: Range { start, count: targs.len() as u32 }, viaIface: iface, recvType, span: self.body.at, value: NONE })
+        let c = self.body.callees.len() as u32 - 1
+        let r = self.keep(ops)
+        if self.kind(ret) == Kind.Never {
+            self.terminate(Terminator.Call(c, r, NONE, NONE))
+            self.dead()
+            return
+        }
+        let next = self.body.addBlock()
+        self.terminate(Terminator.Call(c, r, dest, next))
+        self.block = next
+    }
+
+    function store(mut self, dest: u32, t: u32, rv: Rvalue) {
+        if dest != NONE {
+            self.assign(dest, rv)
+        } else {
+            self.assign(self.place(self.temp(t)), rv)
+        }
+    }
+
+    // .len() .bytes() .ptr() on arrays, slices and text; .add(n) on pointers; wrapping
+    // arithmetic on integers.
+    function lowerBuiltin(mut self, dest: u32, e: u32, t: u32, callee: u32, args: Range) {
+        match self.ast.expr(callee).node {
+            .Field(base, name, nameSpan) => {
+                let n = self.ast.str(name)
+                let wm = self.ck.wrapperMethod.at(e as usize)
+                if wm == 1 { // x.or(value): as `x or {{ value }}`
+                    self.lowerOrElse(dest, e, base, NONE, self.ast.ids.at(args.start as usize))
+                    return
+                }
+                if wm == 2 {
+                    self.lowerContext(dest, e, base, self.ast.ids.at(args.start as usize))
+                    return
+                }
+                if n == "len" || n == "ptr" || n == "bytes" {
+                    let p = self.derefPlace(base)
+                    let rv = if n == "len" { Rvalue.Len(p) } else if n == "ptr" { Rvalue.Addr(p) } else { Rvalue.Ref(p) }
+                    self.store(dest, t, rv)
+                    return
+                }
+                if n == "add" {
+                    let p = self.operand(base)
+                    let k = self.operand(self.ast.ids.at(args.start as usize))
+                    self.store(dest, t, Rvalue.PtrAdd(p, k))
+                    return
+                }
+                let op = if n == "wrappingAdd" { BinaryOp.Add } else if n == "wrappingSub" { BinaryOp.Sub } else { BinaryOp.Mul }
+                var a = NONE
+                if self.kind(self.usedType(base)) == Kind.Ref {
+                    a = self.value(t, Rvalue.Use(self.copy(self.derefPlace(base))))
+                } else {
+                    a = self.operand(base)
+                }
+                let b = self.operand(self.ast.ids.at(args.start as usize))
+                self.store(dest, t, Rvalue.Wrapping(op, a, b))
+            }
+            _ => {}
+        }
+    }
+
+    // `assert(condition)`: when it is false, preludeAssertFailed("FILE:LINE: condition").
+    function lowerAssert(mut self, args: Range) {
+        let a = self.ast.ids.at(args.start as usize)
+        let c = self.operand(a)
+        if !self.open() { return }
+        let failed = self.preludeFunction("preludeAssertFailed")
+        if failed == NONE { return }
+        let span = self.ast.expr(a).span
+        var what = self.whereText(span)
+        what.push(": ")
+        let sources = &self.ck.diag.sources
+        if let lc = sources.lookup(span.lo) {
+            let f = &sources.files.items()[lc.file]
+            let bytes = f.text.items()
+            let lo = (span.lo - f.base) as usize
+            var hi = (span.hi - f.base) as usize
+            if hi > bytes.len() { hi = bytes.len() }
+            for k in lo..hi { what.pushByte(bytes[k]) }
+        }
+        let msg = self.textConstant(what)
+        let failB = self.body.addBlock()
+        let okB = self.body.addBlock()
+        self.terminate(Terminator.Branch(c, okB, failB))
+        self.block = failB
+        self.call(failed, &[], false, NONE, &[msg], NONE, NEVER)
+        self.block = okB
+    }
+
+    // "FILE:LINE:COLUMN" of a place in the source; "std/fs.bnl:3:5 (library)" in the library.
+    function placeText(mut self, span: Span): string {
+        var out = string.new()
+        let sources = &self.ck.diag.sources
+        if let lc = sources.lookup(span.lo) {
+            let name = sources.files.items()[lc.file].name.text()
+            if text.startsWith(name, LIBRARY_PREFIX) {
+                out.push("{&name[LIBRARY_PREFIX.len()..]}:{lc.line}:{lc.col} (library)")
+            } else {
+                out.push("{name}:{lc.line}:{lc.col}")
+            }
+        }
+        return out
+    }
+
+    // "FILE:LINE" of a place in the source.
+    function whereText(mut self, span: Span): string {
+        var out = string.new()
+        let sources = &self.ck.diag.sources
+        if let lc = sources.lookup(span.lo) {
+            out.push("{sources.files.items()[lc.file].name.text()}:{lc.line}")
+        }
+        return out
+    }
+
+    // A `&str` constant of text made here (Body.texts).
+    function textConstant(mut self, text: string): u32 {
+        self.body.texts.push(text)
+        let strT = self.ck.types.ref(STR, false)
+        return self.constant(ConstKind.Str, strT, (self.body.texts.len() - 1) as u64, 0.0, NONE, false)
+    }
+
+    // An error is made or passed up here: the prelude's `name` keeps "FILE:LINE" (ended by
+    // a 0 byte: the trace keeps only its address) for the error trace main prints.
+    function traceCall(mut self, name: &str, span: Span) {
+        let f = self.preludeFunction(name)
+        if f == NONE { return }
+        var at = self.whereText(span)
+        at.pushByte(0)
+        let c = self.textConstant(at)
+        self.call(f, &[], false, NONE, &[c], NONE, UNIT)
+    }
+
+    function preludeFunction(self, name: &str): u32 {
+        if let item = self.preludeItem(name) {
+            if item.kind == ItemKind.Function { return item.id }
+        }
+        return NONE
+    }
+
+    // Calls of `@intrinsic` library functions (library/core/mem.bnl), made inline.
+    function lowerIntrinsic(mut self, dest: u32, e: u32, t: u32, name: &str, args: Range) {
+        if name == "functionAddress" {
+            match self.hir.exprs.at(self.ast.ids.at(args.start as usize) as usize) {
+                .Function(g) => self.store(dest, t, Rvalue.FnAddr(g)),
+                _ => {}
+            }
+            return
+        }
+        if name == "assert" || name == "নিশ্চিতকরুন" {
+            self.lowerAssert(args)
+            return
+        }
+        var ops: List[u32] = List.new()
+        for a in self.ast.idsOf(args) { ops.push(self.operand(a)) }
+        if name == "sizeOf" || name == "alignOf" {
+            let inst = self.ck.callInst.at(e as usize)
+            let ta = self.ck.resolve(self.ck.instArgs.at(inst.start as usize))
+            self.store(dest, t, if name == "sizeOf" { Rvalue.SizeOf(ta) } else { Rvalue.AlignOf(ta) })
+        } else if name == "sliceOf" || name == "sliceOfMut" || name == "textOf" {
+            self.store(dest, t, Rvalue.Fat(t, ops.at(0), ops.at(1)))
+        } else if name == "copyBytes" {
+            self.body.push(self.block, StatementKind.CopyBytes(ops.at(0), ops.at(1), ops.at(2)))
+        } else if name == "fillBytes" {
+            self.body.push(self.block, StatementKind.FillBytes(ops.at(0), ops.at(1), ops.at(2)))
+        } else if self.ck.isAtomicIntrinsic(name) || name == "volatileRead" || name == "volatileWrite" {
+            let op = if name == "atomicLoad" { ATOMIC_LOAD } else if name == "atomicStore" { ATOMIC_STORE }
+                     else if name == "atomicAdd" { ATOMIC_ADD } else if name == "atomicSwap" { ATOMIC_SWAP }
+                     else if name == "volatileRead" { VOLATILE_LOAD } else if name == "volatileWrite" { VOLATILE_STORE }
+                     else { ATOMIC_COMPARE_SWAP }
+            let b = if ops.len() > 1 { ops.at(1) } else { NONE }
+            let c = if ops.len() > 2 { ops.at(2) } else { NONE }
+            if op == ATOMIC_STORE || op == VOLATILE_STORE {
+                let unit = self.temp(t)
+                self.assign(self.place(unit), Rvalue.Atomic(op, ops.at(0), b, c))
+            } else {
+                self.store(dest, t, Rvalue.Atomic(op, ops.at(0), b, c))
+            }
+        } else if name == "suspendNow" { // an async function waits once (the runtime's waiting)
+            let next = self.body.addBlock()
+            self.suspend(next)
+        } else if self.ck.isCoroIntrinsic(name) {
+            let op = if name == "coroResume" { CORO_RESUME } else if name == "coroDone" { CORO_DONE }
+                     else if name == "coroDestroy" { CORO_DESTROY } else { CORO_PROMISE }
+            if op == CORO_RESUME || op == CORO_DESTROY {
+                let unit = self.temp(t)
+                self.assign(self.place(unit), Rvalue.Atomic(op, ops.at(0), NONE, NONE))
+            } else if op == CORO_PROMISE { // b: a constant of the result's type (its alignment)
+                self.store(dest, t, Rvalue.Atomic(op, ops.at(0), self.zero(self.ck.resolve(self.pointee(t))), NONE))
+            } else {
+                self.store(dest, t, Rvalue.Atomic(op, ops.at(0), NONE, NONE))
+            }
+        } else if name == "forget" { // moved into a variable that is never cleaned up
+            let a = self.ast.ids.at(args.start as usize)
+            let kt = self.usedType(a)
+            let keep = self.body.addLocal(kt, NONE)
+            self.assign(self.place(keep), Rvalue.Use(ops.at(0)))
+        }
+    }
+
+    // Part p of a string, with format f (Ast.formats): written to the string in local s,
+    // then padded to the width by the prelude. False if computing the value left.
+    function formattedPart(mut self, p: u32, s: u32, f: u64): bool {
+        let st = self.stringType
+        let sref = self.ck.types.ref(st, true)
+        let pad = self.preludeFunction("preludePad")
+        let fixed = self.preludeFunction("preludeFormatFixed")
+        let len = self.method(self.ck.types.get(st).decl, "len")
+        if pad == NONE || fixed == NONE || len == NONE { return true }
+        let start = self.temp(USIZE)
+        let sr = self.value(self.ck.types.ref(st, false), Rvalue.Ref(self.place(s)))
+        self.call(len, &[], false, NONE, &[sr], self.place(start), USIZE)
+        var t = self.usedType(p)
+        var v = self.operand(p)
+        if !self.open() { return false }
+        // &&T
+        while self.kind(t) == Kind.Ref && self.kind(self.ck.resolve(self.pointee(t))) == Kind.Ref {
+            let inner = self.ck.resolve(self.pointee(t))
+            v = self.value(inner, Rvalue.Use(self.copy(self.project(self.place(self.toLocal(v, t)), Proj.Deref))))
+            t = inner
+        }
+        let out = self.value(sref, Rvalue.Ref(self.place(s)))
+        let precision = f >> FORMAT_PRECISION
+        var value = t // the type shown
+        if self.kind(t) == Kind.Ref && self.kind(self.ck.resolve(self.pointee(t))) == Kind.Str {
+            self.call(self.stringPush, &[], false, NONE, &[out, v], NONE, UNIT)
+        } else if precision != 0 && self.ck.types.isFloat(t) {
+            let x = if t == F64 { v } else { self.value(F64, Rvalue.Cast(v, F64)) }
+            self.call(fixed, &[], false, NONE, &[out, x, self.constInt(USIZE, precision - 1)], NONE, UNIT)
+        } else {
+            var me = v
+            if self.kind(t) == Kind.Ref {
+                value = self.ck.resolve(self.pointee(t))
+            } else {
+                me = self.value(self.ck.types.ref(t, false), Rvalue.Ref(self.place(self.toLocal(v, t))))
+            }
+            self.call(self.format, &[], true, value, &[me, out], NONE, UNIT)
+        }
+        var align = f & 3
+        if align == 0 { align = if self.ck.types.isNumeric(value) { FORMAT_RIGHT } else { FORMAT_LEFT } }
+        let width = (f >> FORMAT_WIDTH) & 0xFFFFFF
+        let zero = (f & FORMAT_ZERO) != 0
+        let out2 = self.value(sref, Rvalue.Ref(self.place(s)))
+        self.call(pad, &[], false, NONE, &[out2, self.copy(self.place(start)), self.constInt(USIZE, width),
+                                           self.constInt(U8, align), self.constBool(zero)], NONE, UNIT)
+        return true
+    }
+
+    // "a {x} b": string.new(), then push / format for each part. As `&str` (a call
+    // argument), the string's text is given and the string freed after the call.
+    function lowerInterp(mut self, e: u32, parts: Range): u32 {
+        let st = self.stringType
+        let s = self.temp(st)
+        self.call(self.stringNew, &[], false, NONE, &[], self.place(s), st)
+        for p in self.ast.idsOf(parts) {
+            if let f = self.ast.formats.get(p) { // "{x:>8.2}"
+                if !self.formattedPart(p, s, f) { return self.zero(self.ty(e)) }
+                continue
+            }
+            if !self.formatPart(p, s) { return self.zero(self.ty(e)) } // the value left
+        }
+        let et = self.ty(e)
+        if self.kind(et) == Kind.Ref { // given as text
+            self.frees.push(s)
+            let r = self.value(self.ck.types.ref(st, false), Rvalue.Ref(self.place(s)))
+            let text = self.temp(et)
+            self.call(self.stringText, &[], false, NONE, &[r], self.place(text), et)
+            return self.copy(self.place(text))
+        }
+        return self.copy(self.place(s))
+    }
+
+    // `println(value)` with a value that is not text: the value as "{value}" makes it, given as
+    // `&str` (the string is freed after the call).
+    function lowerShown(mut self, p: u32): u32 {
+        let st = self.stringType
+        let et = self.ck.types.ref(STR, false)
+        let s = self.temp(st)
+        self.call(self.stringNew, &[], false, NONE, &[], self.place(s), st)
+        if !self.formatPart(p, s) { return self.zero(et) }
+        self.frees.push(s)
+        let r = self.value(self.ck.types.ref(st, false), Rvalue.Ref(self.place(s)))
+        let text = self.temp(et)
+        self.call(self.stringText, &[], false, NONE, &[r], self.place(text), et)
+        return self.copy(self.place(text))
+    }
+
+    // Value p (without a format) added to string local s by its `Display`; false if it left
+    // (return, ...).
+    function formatPart(mut self, p: u32, s: u32): bool {
+        let sref = self.ck.types.ref(self.stringType, true)
+        // A variable or field is borrowed for its `format`, not copied (or moved).
+        let pt = self.usedType(p)
+        if self.isPlace(p) && self.ck.coerceTo.at(p as usize) == NONE && self.kind(pt) != Kind.Ref {
+            let place = self.asPlace(p)
+            let me = self.value(self.ck.types.ref(pt, false), Rvalue.Ref(place))
+            let o = self.value(sref, Rvalue.Ref(self.place(s)))
+            self.call(self.format, &[], true, pt, &[me, o], NONE, UNIT)
+            return true
+        }
+        var v = self.operand(p)
+        if !self.open() { return false } // the value left
+        var t = self.usedType(p)
+        // &&T
+        while self.kind(t) == Kind.Ref && self.kind(self.ck.resolve(self.pointee(t))) == Kind.Ref {
+            let inner = self.ck.resolve(self.pointee(t))
+            v = self.value(inner, Rvalue.Use(self.copy(self.project(self.place(self.toLocal(v, t)), Proj.Deref))))
+            t = inner
+        }
+        let out = self.value(sref, Rvalue.Ref(self.place(s)))
+        if self.kind(t) == Kind.Ref && self.kind(self.ck.resolve(self.pointee(t))) == Kind.Str {
+            self.call(self.stringPush, &[], false, NONE, &[out, v], NONE, UNIT)
+            return true
+        }
+        var me = v // format(self, out): self is passed by address
+        if self.kind(t) == Kind.Ref {
+            t = self.ck.resolve(self.pointee(t))
+        } else {
+            let held = self.toLocal(v, t)
+            me = self.value(self.ck.types.ref(t, false), Rvalue.Ref(self.place(held)))
+        }
+        self.call(self.format, &[], true, t, &[me, out], NONE, UNIT)
+        return true
+    }
+}

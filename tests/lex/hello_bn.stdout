@@ -1,0 +1,33 @@
+2:1     KwFunction      ফাংশন  (bn)
+2:7     Ident           main
+2:11    LParen          (
+2:12    RParen          )
+2:13    Colon           :
+2:15    Ident           i32
+2:19    LBrace          {
+3:5     KwLet           ধরি  (bn)
+3:9     Ident           x
+3:11    Eq              =
+3:13    IntLit          ৪০  = 40
+3:15    Newline         \n
+4:5     KwIf            যদি  (bn)
+4:9     Ident           x
+4:11    Gt              >
+4:13    IntLit          ১০  = 10
+4:16    LBrace          {
+5:9     KwReturn        ফেরত  (bn)
+5:14    Ident           x
+5:16    Plus            +
+5:18    IntLit          ২  = 2
+5:19    Newline         \n
+6:5     RBrace          }
+6:7     KwElse          নাহলে  (bn)
+6:13    LBrace          {
+7:9     KwReturn        ফেরত  (bn)
+7:14    IntLit          ০  = 0
+7:15    Newline         \n
+8:5     RBrace          }
+8:6     Newline         \n
+9:1     RBrace          }
+9:2     Newline         \n
+10:1    Eof             

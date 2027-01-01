@@ -1,0 +1,51 @@
+error: comparison operators cannot be chained
+ --> tests/ui/parse_errors.bnl:2:19
+  |
+2 |     let a = 1 < 2 < 3
+  |                   ^
+  = help: split it: `a < b && b < c`
+
+error: expected an expression, found `let`
+ --> tests/ui/parse_errors.bnl:4:5
+  |
+4 |     let s = "text"
+  |     ^^^
+
+error: expected `{` or `if` after `else`, found `return`
+ --> tests/ui/parse_errors.bnl:7:12
+  |
+7 |     } else return 2
+  |            ^^^^^^
+
+error: `async` goes before `function`: `async function load() { ... }`
+ --> tests/ui/parse_errors.bnl:8:5
+  |
+8 |     async Point {}
+  |     ^^^^^
+
+error: `super` is reserved for a future version of Bnlang
+ --> tests/ui/parse_errors.bnl:9:13
+  |
+9 |     let w = super
+  |             ^^^^^
+
+error: expected `)`, found `}`
+  --> tests/ui/parse_errors.bnl:11:1
+   |
+11 | }
+   | ^
+
+error: expected a function name, found `)`
+  --> tests/ui/parse_errors.bnl:13:10
+   |
+13 | function )
+   |          ^
+
+error: `or { ... }` ends the expression, so `+` cannot follow it
+  --> tests/ui/parse_errors.bnl:16:32
+   |
+16 |     return fallible() or { 0 } + 1
+   |                                ^
+   = help: wrap it in parentheses: `(value or { ... }) + ...`
+
+bnl0: 8 errors

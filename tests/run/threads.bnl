@@ -1,0 +1,62 @@
+// arch: !wasm32 (needs threads: not in WebAssembly)
+// exit: 0
+// Threads on several cores; Mutex, Atomic and a channel between them.
+import alloc.list { List }
+import std.thread
+import std.thread { Thread }
+import std.sync { Mutex, Atomic, Receiver }
+
+function sumRange(from: i64, to: i64): i64 {
+    var s: i64 = 0
+    for i in from..to { s += i }
+    return s
+}
+
+function main() {
+    println("cores ok {thread.cores() >= 1}")
+    let t = thread.spawn(move () => sumRange(0, 1000000))
+    println("sum {t.join()}")
+
+    // one worker per part, results joined
+    var workers: List[Thread[i64]] = List.new()
+    for k in 0..4 {
+        let from = k as i64 * 250000
+        workers.push(thread.spawn(move () => sumRange(from, from + 250000)))
+    }
+    var total: i64 = 0
+    while let w = workers.pop() { total += w.join() }
+    println("parts {total}")
+
+    // a shared counter, with a Mutex and with an Atomic
+    let counter = Mutex.new(0i64)
+    let hits = Atomic.new(0)
+    var ts: List[Thread[()]] = List.new()
+    for k in 0..8 {
+        let c = counter.share()
+        let h = hits.share()
+        ts.push(thread.spawn(move () => {
+            for i in 0..10000 {
+                var g = c.lock()
+                *g.getMut() += 1
+                h.add(1)
+            }
+        }))
+    }
+    while let w = ts.pop() { w.join() }
+    let g = counter.lock()
+    println("mutex {*g.get()} atomic {hits.get()}")
+
+    // a channel: 3 senders, one receiver
+    let inbox: Receiver[string] = Receiver.new()
+    var senders: List[Thread[()]] = List.new()
+    for k in 0..3 {
+        let out = inbox.sender()
+        senders.push(thread.spawn(move () => {
+            for i in 0..5 { out.send("worker {k} item {i}") }
+        }))
+    }
+    var count = 0
+    while let m = inbox.receive() { count += 1 }
+    println("received {count}")
+    while let w = senders.pop() { w.join() }
+}

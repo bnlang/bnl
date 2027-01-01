@@ -1,0 +1,9 @@
+// A part of app.modules.sheet: `implement Type` errors.
+
+implement Missing {
+    function a(self) {}
+}
+
+implement List[i32] {
+    function b(self) {}
+}

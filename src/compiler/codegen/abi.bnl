@@ -1,0 +1,333 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// C's calling rules for `@repr("C")` structs passed to and from C functions, per target
+// (x86_64 System V and Windows, x86, arm64, Cortex-M): in registers, as the address of a copy,
+// on the stack, or a result through a hidden pointer (sret). LLVM handles plain values.
+
+import alloc.list { List }
+import app.llvm.llvm as ll
+import app.codegen.target { Target }
+
+public const DIRECT: u32 = 0    // as it is
+public const PIECES: u32 = 1    // its bytes, read as `pieces`, each one argument (a result: one value)
+public const INDIRECT: u32 = 2  // the address of a copy the caller makes
+public const BYVAL: u32 = 3     // the address of a copy, which the call puts on the stack
+public const SRET: u32 = 4      // a result: written where the hidden first parameter points
+public const NOTHING: u32 = 5   // no value
+public const SPLIT: u32 = 6     // a struct's fields, each one argument (text for `extern "js"`: address, length)
+
+public const EXT_NONE: u32 = 0
+public const EXT_SIGN: u32 = 1
+public const EXT_ZERO: u32 = 2
+
+// How one value goes.
+public struct Part {
+    public kind: u32
+    public ty: *mut u8            // the value's own LLVM type (null: no value)
+    public pieces: List[*mut u8]  // PIECES: the types its bytes are read as, at offsets 0 and 8
+    public ext: u32
+    public align: u32             // BYVAL, INDIRECT, SRET: the alignment of the copy
+}
+
+// A C function's parameters and result.
+public struct Signature {
+    public ret: Part
+    public params: List[Part]
+    public fty: *mut u8           // its LLVM type
+}
+
+// Type kinds (LLVMTypeKind).
+const KIND_VOID: u32 = 0
+const KIND_FLOAT: u32 = 2
+const KIND_DOUBLE: u32 = 3
+const KIND_INT: u32 = 8
+const KIND_STRUCT: u32 = 10
+const KIND_ARRAY: u32 = 11
+const KIND_POINTER: u32 = 12
+
+// A scalar inside a struct: where it is, and what it is.
+struct Leaf {
+    offset: u64
+    size: u64
+    isFloat: bool
+}
+
+public struct Abi {
+    ctx: *mut u8
+    layout: *mut u8
+    arch: string
+    os: string
+
+    public function new(ctx: *mut u8, layout: *mut u8, target: &Target): Abi {
+        return Abi { ctx, layout, arch: string.from(target.arch), os: string.from(target.os) }
+    }
+
+    // The signature for parameters of LLVM types `params` and a result of type `ret` (null:
+    // none). `exts` says how each small integer widens (EXT_*), with the result's last.
+    public function signature(mut self, params: &[]*mut u8, ret: *mut u8, exts: &[]u32): Signature {
+        var sig = Signature { ret: self.result(ret, exts[params.len()]), params: List.new(), fty: 0 as *mut u8 }
+        var intRegs: u32 = 6 // System V's registers left (rdi rsi rdx rcx r8 r9; xmm0-7)
+        var floatRegs: u32 = 8
+        if sig.ret.kind == SRET { intRegs -= 1 }
+        for i, p in params {
+            sig.params.push(self.parameter(p, exts[i], &mut intRegs, &mut floatRegs))
+        }
+        self.finish(&mut sig)
+        return sig
+    }
+
+    // sig.fty, from its parts.
+    public function finish(mut self, sig: &mut Signature) {
+        var tys: List[*mut u8] = List.new()
+        if sig.ret.kind == SRET { tys.push(self.pointer()) }
+        for p in sig.params {
+            if p.kind == DIRECT { tys.push(p.ty) }
+            else if p.kind == PIECES || p.kind == SPLIT { tys.pushAll(p.pieces.items()) }
+            else { tys.push(self.pointer()) }
+        }
+        unsafe {
+            var rt = ll.LLVMVoidTypeInContext(self.ctx)
+            if sig.ret.kind == DIRECT { rt = sig.ret.ty }
+            if sig.ret.kind == PIECES { rt = self.joined(sig.ret.pieces.items()) }
+            sig.fty = ll.LLVMFunctionType(rt, tys.items().ptr(), tys.len() as u32, 0)
+        }
+    }
+
+    // A text or byte slice for the page (`extern "js"`): its address and its length, as two
+    // parameters.
+    public function asTwo(mut self, p: &mut Part, len: *mut u8) {
+        p.kind = SPLIT
+        p.ext = EXT_NONE
+        p.pieces = List.new()
+        p.pieces.push(self.pointer())
+        p.pieces.push(len)
+    }
+
+    // The type a result in PIECES is returned as: one piece, or a struct of two.
+    public function joined(mut self, pieces: &[]*mut u8): *mut u8 {
+        if pieces.len() == 1 { return pieces[0] }
+        unsafe { return ll.LLVMStructTypeInContext(self.ctx, pieces.ptr(), pieces.len() as u32, 0) }
+    }
+
+    function result(mut self, t: *mut u8, ext: u32): Part {
+        var p = Part { kind: DIRECT, ty: t, pieces: List.new(), ext, align: 0 }
+        if t == 0 as *mut u8 {
+            p.kind = NOTHING
+            return p
+        }
+        if !self.isAggregate(t) { return p }
+        p.ext = EXT_NONE
+        let size = self.size(t)
+        p.align = self.alignment(t)
+        let arch = self.arch.text()
+        if arch == "x86_64" && self.os.text() == "windows" {
+            if size == 1 || size == 2 || size == 4 || size == 8 { self.asInteger(&mut p, size) } else { p.kind = SRET }
+        } else if arch == "x86_64" {
+            if size > 16 || !self.eightbytes(t, &mut p.pieces) { p.kind = SRET } else { p.kind = PIECES }
+        } else if arch == "x86" {
+            let small = size == 1 || size == 2 || size == 4 || size == 8
+            if self.os.text() == "windows" && small { self.asInteger(&mut p, size) } else { p.kind = SRET }
+        } else if arch == "arm64" {
+            if self.homogeneous(t, &mut p.pieces) {
+                p.kind = PIECES
+            } else if size <= 8 {
+                self.asInteger(&mut p, size)
+            } else if size <= 16 {
+                p.kind = PIECES
+                unsafe {
+                    if p.align >= 16 { p.pieces.push(ll.LLVMIntTypeInContext(self.ctx, 128)) }
+                    else { p.pieces.push(ll.LLVMArrayType2(ll.LLVMInt64TypeInContext(self.ctx), 2)) }
+                }
+            } else {
+                p.kind = SRET
+            }
+        } else { // arm, and the other 32-bit targets
+            if size <= 4 { self.asInteger(&mut p, 4) } else { p.kind = SRET }
+        }
+        return p
+    }
+
+    function parameter(mut self, t: *mut u8, ext: u32, intRegs: &mut u32, floatRegs: &mut u32): Part {
+        var p = Part { kind: DIRECT, ty: t, pieces: List.new(), ext, align: 0 }
+        let arch = self.arch.text()
+        let sysv = arch == "x86_64" && self.os.text() != "windows"
+        if !self.isAggregate(t) {
+            if sysv {
+                unsafe {
+                    let k = ll.LLVMGetTypeKind(t)
+                    if k == KIND_FLOAT || k == KIND_DOUBLE {
+                        if *floatRegs > 0 { *floatRegs -= 1 }
+                    } else {
+                        let n: u32 = if k == KIND_INT && ll.LLVMGetIntTypeWidth(t) > 64 { 2 } else { 1 }
+                        *intRegs = if *intRegs >= n { *intRegs - n } else { 0 }
+                    }
+                }
+            }
+            return p
+        }
+        p.ext = EXT_NONE
+        let size = self.size(t)
+        p.align = self.alignment(t)
+        if arch == "x86_64" && self.os.text() == "windows" {
+            if size == 1 || size == 2 || size == 4 || size == 8 { self.asInteger(&mut p, size) } else { p.kind = INDIRECT }
+        } else if sysv {
+            var pieces: List[*mut u8] = List.new()
+            if size > 16 || !self.eightbytes(t, &mut pieces) {
+                p.kind = BYVAL
+                if p.align < 8 { p.align = 8 }
+                return p
+            }
+            var ints: u32 = 0
+            var floats: u32 = 0
+            for x in pieces {
+                unsafe {
+                    let k = ll.LLVMGetTypeKind(x)
+                    if k == KIND_INT { ints += 1 } else { floats += 1 }
+                }
+            }
+            // not enough registers left: all on the stack
+            if ints > *intRegs || floats > *floatRegs {
+                p.kind = BYVAL
+                if p.align < 8 { p.align = 8 }
+                return p
+            }
+            *intRegs -= ints
+            *floatRegs -= floats
+            p.kind = PIECES
+            p.pieces = pieces
+        } else if arch == "x86" {
+            p.kind = BYVAL
+            p.align = 4
+        } else if arch == "arm64" {
+            if self.homogeneous(t, &mut p.pieces) {
+                p.kind = PIECES
+            } else if size <= 16 {
+                p.kind = PIECES
+                unsafe {
+                    if p.align >= 16 { p.pieces.push(ll.LLVMIntTypeInContext(self.ctx, 128)) }
+                    else if size <= 8 { p.pieces.push(ll.LLVMInt64TypeInContext(self.ctx)) }
+                    else { p.pieces.push(ll.LLVMArrayType2(ll.LLVMInt64TypeInContext(self.ctx), 2)) }
+                }
+            } else {
+                p.kind = INDIRECT
+            }
+        } else { // arm, and the other 32-bit targets
+            if size > 64 {
+                p.kind = BYVAL
+                if p.align < 4 { p.align = 4 }
+            } else {
+                p.kind = PIECES
+                unsafe {
+                    if p.align >= 8 {
+                        p.pieces.push(ll.LLVMArrayType2(ll.LLVMInt64TypeInContext(self.ctx), (size + 7) / 8))
+                    } else {
+                        p.pieces.push(ll.LLVMArrayType2(ll.LLVMInt32TypeInContext(self.ctx), (size + 3) / 4))
+                    }
+                }
+            }
+        }
+        return p
+    }
+
+    // As one integer of `size` bytes.
+    function asInteger(mut self, p: &mut Part, size: u64) {
+        p.kind = PIECES
+        unsafe { p.pieces.push(ll.LLVMIntTypeInContext(self.ctx, (size * 8) as u32)) }
+    }
+
+    // System V: the type of each 8 bytes of struct `t` (at most two): a float, two floats, a
+    // double, or an integer of the bytes used. False if it cannot go in registers.
+    function eightbytes(mut self, t: *mut u8, out: &mut List[*mut u8]): bool {
+        var leaves: List[Leaf] = List.new()
+        self.leaves(t, 0, &mut leaves)
+        let size = self.size(t)
+        var part: u64 = 0
+        while part * 8 < size {
+            var anyInt = false
+            var floats: u32 = 0
+            var doubles: u32 = 0
+            var lastEnd: u64 = part * 8
+            for l in leaves {
+                if l.offset < part * 8 || l.offset >= part * 8 + 8 { continue }
+                if l.offset % l.size != 0 && !l.isFloat { return false } // not at its alignment
+                if !l.isFloat { anyInt = true } else if l.size == 4 { floats += 1 } else { doubles += 1 }
+                if l.offset + l.size > lastEnd { lastEnd = l.offset + l.size }
+            }
+            unsafe {
+                if anyInt {
+                    let used = if size - part * 8 < 8 { size - part * 8 } else { 8 }
+                    out.push(ll.LLVMIntTypeInContext(self.ctx, (used * 8) as u32))
+                } else if doubles == 1 {
+                    out.push(ll.LLVMDoubleTypeInContext(self.ctx))
+                } else if floats == 2 {
+                    out.push(ll.LLVMVectorType(ll.LLVMFloatTypeInContext(self.ctx), 2))
+                } else if floats == 1 {
+                    // a float, and nothing (or padding) after it in these 8 bytes
+                    out.push(ll.LLVMFloatTypeInContext(self.ctx))
+                } else {
+                    let used = if size - part * 8 < 8 { size - part * 8 } else { 8 }
+                    out.push(ll.LLVMIntTypeInContext(self.ctx, (used * 8) as u32))
+                }
+            }
+            part += 1
+        }
+        return true
+    }
+
+    // arm64: 1 to 4 floats (or doubles) and nothing else: their array.
+    function homogeneous(mut self, t: *mut u8, out: &mut List[*mut u8]): bool {
+        var leaves: List[Leaf] = List.new()
+        self.leaves(t, 0, &mut leaves)
+        if leaves.len() == 0 || leaves.len() > 4 { return false }
+        let first = leaves.items()[0]
+        for l in leaves {
+            if !l.isFloat || l.size != first.size { return false }
+        }
+        unsafe {
+            let e = if first.size == 4 { ll.LLVMFloatTypeInContext(self.ctx) } else { ll.LLVMDoubleTypeInContext(self.ctx) }
+            out.push(ll.LLVMArrayType2(e, leaves.len() as u64))
+        }
+        return true
+    }
+
+    // The scalars of `t`, at their offsets from `base`.
+    function leaves(mut self, t: *mut u8, base: u64, out: &mut List[Leaf]) {
+        unsafe {
+            let k = ll.LLVMGetTypeKind(t)
+            if k == KIND_STRUCT {
+                let n = ll.LLVMCountStructElementTypes(t)
+                for i in 0..n {
+                    let e = ll.LLVMStructGetTypeAtIndex(t, i)
+                    self.leaves(e, base + ll.LLVMOffsetOfElement(self.layout, t, i), out)
+                }
+            } else if k == KIND_ARRAY {
+                let e = ll.LLVMGetElementType(t)
+                let step = ll.LLVMABISizeOfType(self.layout, e)
+                for i in 0..ll.LLVMGetArrayLength2(t) { self.leaves(e, base + i * step, out) }
+            } else {
+                out.push(Leaf { offset: base, size: ll.LLVMStoreSizeOfType(self.layout, t),
+                                isFloat: k == KIND_FLOAT || k == KIND_DOUBLE })
+            }
+        }
+    }
+
+    function isAggregate(self, t: *mut u8): bool {
+        unsafe {
+            let k = ll.LLVMGetTypeKind(t)
+            return k == KIND_STRUCT || k == KIND_ARRAY
+        }
+    }
+
+    public function size(self, t: *mut u8): u64 {
+        unsafe { return ll.LLVMABISizeOfType(self.layout, t) }
+    }
+
+    public function alignment(self, t: *mut u8): u32 {
+        unsafe { return ll.LLVMABIAlignmentOfType(self.layout, t) }
+    }
+
+    function pointer(mut self): *mut u8 {
+        unsafe { return ll.LLVMPointerTypeInContext(self.ctx, 0) }
+    }
+}

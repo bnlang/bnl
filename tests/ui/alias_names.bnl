@@ -1,0 +1,29 @@
+// `@alias` and `type` aliases: names that clash, aliases of themselves, unknown types.
+
+@alias("যোগ")
+function add(a: i32, b: i32): i32 { return a + b }
+
+function যোগ() {}
+
+struct User {
+    @alias("নাম") name: string
+    @alias("name") title: string
+
+    @alias("বয়স")
+    function age(self): u32 { return 1 }
+    function বয়স(self): u32 { return 2 }
+}
+
+enum Color { @alias("Red") Crimson, Red }
+
+type Loop = Loop2
+type Loop2 = Loop
+type i32 = u8
+type Bad = Missing
+type Number = u8
+
+function main() {
+    let x: Number = 300
+    let u = User { নাম: string.new(), title: string.new() }
+    println(u.nam)
+}

@@ -1,0 +1,1226 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Starting other programs: arguments, folder, environment, input, output, waiting with a
+// time limit, killing. `std.process` gives these names too (`process.Command`).
+//
+//     import std.process { Command, Stdio }
+//     import std.process
+//
+//     let r = Command.new("git").args(&["log", "-1", "--oneline"]).dir("repo").output()?
+//     if r.success() { println(r.outText()) } else { eprint(r.errText()) }
+//
+//     let sorted = Command.new("sort").inputText("b\na\n").output()?      // standard input
+//     let code = Command.new("make").env("CC", "clang").status()?       // on this console
+//     let slow = Command.new("server").timeout(Duration.seconds(5)).output()? // killed after 5 s
+//
+//     var child = Command.new("ping").arg("example.com").stdout(Stdio.Piped).spawn()?
+//     if let out = child.takeStdout() { ... read lines ... }
+//     child.kill()
+//     let code = child.wait()?
+//
+//     let r = process.shell("ls -l | grep bnl")?      // through sh -c, or cmd /c on Windows
+//
+// A program name without a folder is looked for in the PATH (and, on Windows, with .exe
+// added). Output is kept as bytes (outText()/errText() as text); the exit code of a
+// program a signal ended is 128 + the signal, as shells say.
+
+import alloc.list { List }
+import core.io { Reader, Writer }
+import core.mem { replace, sizeOf, sliceOf }
+import core.atomic { atomicSwap, atomicStore }
+import std.env
+import std.time { Duration, Instant }
+import std.time
+import std.thread
+import std.thread { Thread }
+import std.task
+import std.utf16 { toUtf16 }
+import std.libc
+import std.linux
+import core.text
+
+// Where a started program's standard input, output or error goes.
+public enum Stdio {
+    Inherit, // this program's (the console, or where this program's goes)
+    Piped,   // a pipe this program reads or writes (Child.takeStdout(), ...)
+    Null,    // nowhere: no input, output thrown away
+}
+
+// A finished program: its exit code and what it wrote.
+public struct Completed {
+    public code: i32
+    public stdout: List[u8]
+    public stderr: List[u8]
+    public timedOut: bool    // it was killed at the time limit
+
+    // Exit code 0, in time.
+    public function success(self): bool { return self.code == 0 && !self.timedOut }
+
+    // The output as text (bytes that are not UTF-8 become U+FFFD).
+    public function outText(self): string { return lossyText(self.stdout.items()) }
+
+    public function errText(self): string { return lossyText(self.stderr.items()) }
+}
+
+struct EnvChange {
+    name: string
+    value: string
+    remove: bool
+}
+
+// A program to start, with its arguments and settings; `output`, `status` or `spawn`
+// start it (a Command can start it more than once).
+public struct Command {
+    program: string
+    arguments: List[string]
+    directory: string
+    changes: List[EnvChange]
+    clearAll: bool
+    inputData: List[u8]
+    hasInput: bool
+    inMode: Stdio
+    outMode: Stdio
+    errMode: Stdio
+    limitMillis: i64      // -1: none
+    windowsLine: string   // the whole command line (process.shell on Windows)
+
+    public function new(program: &str): Command {
+        return Command {
+            program: string.from(program), arguments: List.new(), directory: string.new(), changes: List.new(),
+            clearAll: false, inputData: List.new(), hasInput: false, inMode: Stdio.Inherit, outMode: Stdio.Inherit,
+            errMode: Stdio.Inherit, limitMillis: -1, windowsLine: string.new(),
+        }
+    }
+
+    public function arg(move self, a: &str): Command {
+        var c = self
+        c.arguments.push(string.from(a))
+        return c
+    }
+
+    public function args(move self, list: &[]&str): Command {
+        var c = self
+        for a in list { c.arguments.push(string.from(a)) }
+        return c
+    }
+
+    // The folder it starts in.
+    public function dir(move self, path: &str): Command {
+        var c = self
+        c.directory = string.from(path)
+        return c
+    }
+
+    // Sets an environment variable for it (the others are this program's).
+    public function env(move self, name: &str, value: &str): Command {
+        var c = self
+        c.changes.push(EnvChange { name: string.from(name), value: string.from(value), remove: false })
+        return c
+    }
+
+    public function removeEnv(move self, name: &str): Command {
+        var c = self
+        c.changes.push(EnvChange { name: string.from(name), value: string.new(), remove: true })
+        return c
+    }
+
+    // Starts it with no environment variables but those set with `env`.
+    public function clearEnv(move self): Command {
+        var c = self
+        c.clearAll = true
+        c.changes.clear()
+        return c
+    }
+
+    // Bytes for its standard input (then the input ends).
+    public function input(move self, data: &[]u8): Command {
+        var c = self
+        c.inputData.clear()
+        c.inputData.pushAll(data)
+        c.hasInput = true
+        return c
+    }
+
+    public function inputText(move self, text: &str): Command { return self.input(text.bytes()) }
+
+    public function stdin(move self, mode: Stdio): Command {
+        var c = self
+        c.inMode = mode
+        return c
+    }
+
+    public function stdout(move self, mode: Stdio): Command {
+        var c = self
+        c.outMode = mode
+        return c
+    }
+
+    public function stderr(move self, mode: Stdio): Command {
+        var c = self
+        c.errMode = mode
+        return c
+    }
+
+    // How long `output` and `status` let it run before killing it.
+    public function timeout(move self, limit: Duration): Command {
+        var c = self
+        c.limitMillis = limit.asMillis()
+        return c
+    }
+
+    // `output`, for async functions: the program runs (and its output is read) on a thread
+    // of its own; other tasks run meanwhile.
+    public async function outputAsync(move self): Completed! {
+        let cmd = self
+        return await task.blocking(move () => cmd.output())?
+    }
+
+    // Runs it to the end and gives its output (standard output and error captured; input
+    // from `input`, else none).
+    public function output(self): Completed! {
+        var child = self.start(if self.hasInput { Stdio.Piped } else { Stdio.Null }, Stdio.Piped, Stdio.Piped)?
+        return child.finish(self.inputData.items(), self.hasInput, self.limitMillis)?
+    }
+
+    // Runs it to the end on this console (output not captured) and gives its exit code. At
+    // the time limit it is killed and this fails with TimedOut.
+    public function status(self): i32! {
+        let input = if self.hasInput { Stdio.Piped } else { self.inMode }
+        var child = self.start(input, self.outMode, self.errMode)?
+        let done = child.finish(self.inputData.items(), self.hasInput, self.limitMillis)?
+        if done.timedOut { return error(Error.of(ErrorKind.TimedOut, "{self.program} did not end in time and was killed")) }
+        return done.code
+    }
+
+    // Starts it and gives a Child at once (Stdio.Inherit unless set; `input` makes the
+    // input piped and written).
+    public function spawn(self): Child! {
+        let input = if self.hasInput { Stdio.Piped } else { self.inMode }
+        var child = self.start(input, self.outMode, self.errMode)?
+        if self.hasInput {
+            if let w_ = child.takeStdin() {
+                var w = w_
+                var data: List[u8] = List.new()
+                data.pushAll(self.inputData.items())
+                let writer = thread.spawn(move () => {
+                    writeEverything(&mut w, data.items())
+                    w.close()
+                    return true
+                })
+                child.feeder = writer
+            }
+        }
+        return child
+    }
+
+    // The command line, for messages: program and arguments.
+    public function describe(self): string {
+        var s = string.from(self.program.text())
+        for a in self.arguments.iter() {
+            s.push(" ")
+            s.push(a.text())
+        }
+        return s
+    }
+
+    function start(self, input: Stdio, output: Stdio, errors: Stdio): Child! {
+        flush() // what print kept comes before the program's own output
+        var child = Child {
+            pid: 0, handle: 0, inPipe: null, outPipe: null, errPipe: null, exited: false, code: 0, name: self.describe(), feeder: null,
+        }
+        systemSpawn(self, input, output, errors, &mut child)?
+        return child
+    }
+}
+
+// A program started by `spawn`, running or ended.
+public struct Child {
+    pid: i64
+    handle: isize   // Windows: the process
+    inPipe: Pipe?
+    outPipe: Pipe?
+    errPipe: Pipe?
+    exited: bool
+    code: i32
+    name: string
+    feeder: Thread[bool]?   // writing `input` (spawn)
+
+    // The system's process id.
+    public function id(self): i64 { return self.pid }
+
+    // Its standard input (when Stdio.Piped): write to it, close it to end the input.
+    public function takeStdin(mut self): Pipe? { return replace(&mut self.inPipe, null) }
+
+    // Its standard output (when Stdio.Piped): read from it.
+    public function takeStdout(mut self): Pipe? { return replace(&mut self.outPipe, null) }
+
+    public function takeStderr(mut self): Pipe? { return replace(&mut self.errPipe, null) }
+
+    // Waits until it ends; its exit code. Its input pipe, if still here, is closed first.
+    public function wait(mut self): i32! {
+        let _ = replace(&mut self.inPipe, null) // closed as it goes
+        if self.exited { return self.code }
+        let c = systemWait(self.pid, self.handle, -1)
+        if c == STILL_RUNNING { return error(Error.of(ErrorKind.Other, "cannot wait for {self.name}")) }
+        self.exited = true
+        self.code = c as i32
+        if let f = replace(&mut self.feeder, null) { let _ = f.join() }
+        return self.code
+    }
+
+    // Its exit code if it has ended, else null (does not wait).
+    public function tryWait(mut self): i32? { return self.waitFor(Duration.millis(0)) }
+
+    // Waits for the program to end, for async functions (other tasks run meanwhile).
+    public async function waitAsync(mut self): i32! {
+        var pause: i64 = 1
+        for {
+            if let code = self.tryWait() { return code }
+            await task.sleep(Duration.millis(pause))
+            if pause < 20 { pause += 1 }
+        }
+    }
+
+    // Waits at most `limit`: its exit code, or null if it is still running.
+    public function waitFor(mut self, limit: Duration): i32? {
+        if self.exited { return self.code }
+        let c = systemWait(self.pid, self.handle, limit.asMillis())
+        if c == STILL_RUNNING { return null }
+        self.exited = true
+        self.code = c as i32
+        return self.code
+    }
+
+    // Ends it at once (SIGKILL; TerminateProcess on Windows). Nothing happens if it ended.
+    public function kill(mut self) {
+        if self.exited { return }
+        systemKill(self.pid, self.handle)
+    }
+
+    // Reads what it writes until it ends (the pipes not taken), then waits; with `limit`
+    // (milliseconds, -1 none) it is killed at that time.
+    function finish(mut self, input: &[]u8, hasInput: bool, limit: i64): Completed! {
+        var writer: Thread[bool]? = null
+        if hasInput {
+            if let w_ = self.takeStdin() {
+                var w = w_
+                var data: List[u8] = List.new()
+                data.pushAll(input)
+                writer = thread.spawn(move () => {
+                    writeEverything(&mut w, data.items())
+                    w.close()
+                    return true
+                })
+            }
+        }
+        var outReader: Thread[List[u8]]? = null
+        var errReader: Thread[List[u8]]? = null
+        if let o_ = self.takeStdout() {
+            var o = o_
+            outReader = thread.spawn(move () => readEverything(&mut o))
+        }
+        if let e_ = self.takeStderr() {
+            var e = e_
+            errReader = thread.spawn(move () => readEverything(&mut e))
+        }
+        var timedOut = false
+        if limit >= 0 {
+            if self.waitFor(Duration.millis(limit)) == null {
+                self.kill()
+                timedOut = true
+            }
+        }
+        let code = self.wait()?
+        var done = Completed { code: code, stdout: List.new(), stderr: List.new(), timedOut: timedOut }
+        if let t = outReader { done.stdout = t.join() }
+        if let t = errReader { done.stderr = t.join() }
+        if let t = writer { let _ = t.join() }
+        return done
+    }
+
+    function drop(mut self) {
+        systemRelease(self.handle)
+    }
+}
+
+// One end of a pipe to a started program: a Reader (its output) or a Writer (its input).
+public struct Pipe {
+    handle: isize
+    open: bool
+
+    // Closes it (for its input: the program then sees the end of the input).
+    public function close(mut self) {
+        if !self.open { return }
+        self.open = false
+        systemClose(self.handle)
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+implement Reader for Pipe {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if !self.open || buffer.len() == 0 { return 0 }
+        let n = systemRead(self.handle, buffer)
+        if n < 0 { return error(Error.of(ErrorKind.Other, "cannot read from the program")) }
+        return n as usize
+    }
+}
+
+implement Writer for Pipe {
+    function write(mut self, data: &[]u8): usize! {
+        if !self.open { return error(Error.of(ErrorKind.BrokenPipe, "the pipe is closed")) }
+        if data.len() == 0 { return 0 }
+        let n = systemWrite(self.handle, data)
+        if n < 0 { return error(Error.of(ErrorKind.BrokenPipe, "the program does not read its input any more")) }
+        return n as usize
+    }
+
+    function flush(mut self): ! {}
+}
+
+// Runs `line` through the system's shell (sh -c on Linux and macOS, cmd /c on Windows) to
+// the end, with its output captured.
+public function shell(line: &str): Completed! { return shellCommand(line).output()? }
+
+// The Command for `line` through the system's shell, to add settings to.
+public function shellCommand(line: &str): Command {
+    if systemIsWindows() {
+        var c = Command.new("cmd.exe")
+        c.windowsLine = string.from("cmd.exe /d /s /c \"{line}\"")
+        return c
+    }
+    return Command.new("/bin/sh").arg("-c").arg(line)
+}
+
+// ---- helpers ----
+
+const STILL_RUNNING: i64 = -1000000
+
+function readEverything(p: &mut Pipe): List[u8] {
+    var out: List[u8] = List.new()
+    var buffer: List[u8] = List.new()
+    for i in 0..65536 { buffer.push(0) }
+    for {
+        let n = p.read(buffer.itemsMut()) or err { return out }
+        if n == 0 { return out }
+        out.pushAll(&buffer.items()[0..n])
+    }
+}
+
+function writeEverything(p: &mut Pipe, data: &[]u8) {
+    var at: usize = 0
+    while at < data.len() {
+        let n = p.write(&data[at..]) or err { return }
+        if n == 0 { return }
+        at += n
+    }
+}
+
+function lossyText(b: &[]u8): string {
+    var copy: List[u8] = List.new()
+    copy.pushAll(b)
+    if let s = string.fromBytes(copy) { return s }
+    // not UTF-8: each bad byte becomes U+FFFD
+    var out = string.new()
+    var i: usize = 0
+    while i < b.len() {
+        let c = b[i]
+        var n: usize = 0
+        if c < 0x80 { n = 1 } else if (c & 0xE0) == 0xC0 && c >= 0xC2 { n = 2 } else if (c & 0xF0) == 0xE0 { n = 3 } else if (c & 0xF8) == 0xF0 && c <= 0xF4 { n = 4 }
+        var ok = n > 0 && i + n <= b.len()
+        if ok {
+            for k in 1..n {
+                if (b[i + k] & 0xC0) != 0x80 { ok = false }
+            }
+        }
+        if ok {
+            var piece: List[u8] = List.new()
+            piece.pushAll(&b[i..i + n])
+            if let t = string.fromBytes(piece) { out.push(t.text()); i += n; continue }
+        }
+        out.push("\u{FFFD}")
+        i += 1
+    }
+    return out
+}
+
+// The environment for the program: this program's with the changes, as "NAME=value".
+function environment(c: &Command, caseless: bool): List[string] {
+    var entries: List[string] = List.new()
+    var names: List[string] = List.new()
+    if !c.clearAll {
+        for v in env.vars().iter() {
+            names.push(string.from(v.name.text()))
+            entries.push(string.from("{v.name}={v.value}"))
+        }
+    }
+    for ch in c.changes.iter() {
+        var i: usize = 0
+        while i < names.len() {
+            if sameName(names.items()[i].text(), ch.name.text(), caseless) {
+                let _ = names.remove(i)
+                let _ = entries.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        if !ch.remove {
+            names.push(string.from(ch.name.text()))
+            entries.push(string.from("{ch.name}={ch.value}"))
+        }
+    }
+    return entries
+}
+
+function sameName(a: &str, b: &str, caseless: bool): bool {
+    if a.len() != b.len() { return false }
+    if !caseless { return a == b }
+    for i in 0..a.len() {
+        var x = a.bytes()[i]
+        var y = b.bytes()[i]
+        if x >= 'a' as u8 && x <= 'z' as u8 { x -= 32 }
+        if y >= 'a' as u8 && y <= 'z' as u8 { y -= 32 }
+        if x != y { return false }
+    }
+    return true
+}
+
+// One spawn at a time (Windows: so another spawn's pipes are not inherited too).
+static SPAWNING: usize = 0
+
+function lockSpawning() {
+    unsafe {
+        while atomicSwap(&mut SPAWNING as *mut usize, 1) != 0 { time.sleep(0) }
+    }
+}
+
+function unlockSpawning() {
+    unsafe { atomicStore(&mut SPAWNING as *mut usize, 0) }
+}
+
+// ---- Windows ----------------------------------------------------------------
+
+@os("windows")
+function systemIsWindows(): bool { return true }
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreatePipe(read: *mut isize, write: *mut isize, security: *mut u8, size: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetHandleInformation(handle: isize, mask: u32, flags: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateFileW(name: *const u16, access: u32, share: u32, security: *mut u8,
+                                disposition: u32, flags: u32, template: isize): isize
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateProcessW(application: *const u16, commandLine: *mut u16,
+                                   processSecurity: *mut u8, threadSecurity: *mut u8,
+                                   inherit: i32, flags: u32, environment: *mut u8,
+                                   directory: *const u16, startup: *mut StartupInfo,
+                                   info: *mut ProcessInformation): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WaitForSingleObject(handle: isize, milliseconds: u32): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetExitCodeProcess(process: isize, code: *mut u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function TerminateProcess(process: isize, code: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CloseHandle(handle: isize): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetStdHandle(which: u32): isize
+
+@os("windows")
+@link("kernel32")
+extern "C" function ReadFile(file: isize, buffer: *mut u8, size: u32, done: *mut u32, overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteFile(file: isize, buffer: *const u8, size: u32, done: *mut u32, overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetLastError(): u32
+
+struct SecurityAttributes {
+    length: u32
+    descriptor: *mut u8
+    inherit: i32
+}
+
+struct StartupInfo {
+    size: u32
+    reserved: *mut u8
+    desktop: *mut u8
+    title: *mut u8
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+    columns: u32
+    rows: u32
+    fill: u32
+    flags: u32
+    showWindow: u16
+    reserved2Size: u16
+    reserved2: *mut u8
+    input: isize
+    output: isize
+    error: isize
+}
+
+struct ProcessInformation {
+    process: isize
+    thread: isize
+    processId: u32
+    threadId: u32
+}
+
+// Quotes an argument so that the program splits the line back into the same arguments.
+@os("windows")
+function quoteArgument(line: &mut string, arg: &str) {
+    var plain = arg.len() > 0
+    for c in arg.bytes() {
+        if c == ' ' as u8 || c == '\t' as u8 || c == '"' as u8 { plain = false }
+    }
+    if plain { line.push(arg); return }
+    line.pushByte('"' as u8)
+    var slashes: usize = 0
+    for c in arg.bytes() {
+        if c == '\\' as u8 {
+            slashes += 1
+        } else {
+            if c == '"' as u8 { for k in 0..slashes + 1 { line.pushByte('\\' as u8) } }
+            slashes = 0
+        }
+        line.pushByte(c)
+    }
+    for k in 0..slashes { line.pushByte('\\' as u8) }
+    line.pushByte('"' as u8)
+}
+
+// The child's end of a stream: a new pipe (the parent's end into `parentEnd`), NUL, or
+// this program's own; `owned` says whether it is to be closed after the start.
+@os("windows")
+function childEnd(mode: Stdio, which: u32, forInput: bool, parentEnd: &mut isize, owned: &mut bool): isize {
+    var security = SecurityAttributes { length: sizeOf[SecurityAttributes]() as u32, descriptor: 0 as *mut u8, inherit: 1 }
+    unsafe {
+        match mode {
+            .Inherit => {
+                *owned = false
+                return GetStdHandle(which)
+            }
+            .Null => {
+                *owned = true
+                var name = toUtf16("NUL")
+                // GENERIC_READ | GENERIC_WRITE, share read+write, OPEN_EXISTING
+                return CreateFileW(name.items().ptr(), 0xC0000000, 3, &mut security as *mut SecurityAttributes as *mut u8, 3, 0, 0)
+            }
+            .Piped => {
+                *owned = true
+                var r: isize = 0
+                var w: isize = 0
+                if CreatePipe(&mut r as *mut isize, &mut w as *mut isize, &mut security as *mut SecurityAttributes as *mut u8, 0) == 0 {
+                    return -1
+                }
+                // the parent's end is not inherited
+                if forInput {
+                    SetHandleInformation(w, 1, 0)
+                    *parentEnd = w
+                    return r
+                }
+                SetHandleInformation(r, 1, 0)
+                *parentEnd = r
+                return w
+            }
+        }
+    }
+}
+
+@os("windows")
+function systemSpawn(c: &Command, input: Stdio, output: Stdio, errors: Stdio, child: &mut Child): ! {
+    var line = string.new()
+    if c.windowsLine.len() > 0 {
+        line.push(c.windowsLine.text())
+    } else {
+        var program = string.new()
+        for b in c.program.bytes() { program.pushByte(if b == '/' as u8 { '\\' as u8 } else { b }) }
+        quoteArgument(&mut line, program.text())
+        for a in c.arguments.iter() {
+            line.pushByte(' ' as u8)
+            quoteArgument(&mut line, a.text())
+        }
+    }
+    var wide = toUtf16(line.text())
+    var block: List[u16] = List.new()
+    let custom = c.clearAll || c.changes.len() > 0
+    if custom {
+        for e in environment(c, true).iter() {
+            let w = toUtf16(e.text())
+            for k in 0..w.len() - 1 { block.push(w.items()[k]) } // without its 0
+            block.push(0)
+        }
+        if block.len() == 0 { block.push(0) }
+        block.push(0)
+    }
+    var directory: List[u16] = List.new()
+    if c.directory.len() > 0 { directory = toUtf16(c.directory.text()) }
+    lockSpawning()
+    var inParent: isize = -1
+    var outParent: isize = -1
+    var errParent: isize = -1
+    var inOwned = false
+    var outOwned = false
+    var errOwned = false
+    let inChild = childEnd(input, 4294967286, true, &mut inParent, &mut inOwned)
+    let outChild = childEnd(output, 4294967285, false, &mut outParent, &mut outOwned)
+    let errChild = childEnd(errors, 4294967284, false, &mut errParent, &mut errOwned)
+    var ok: i32 = 0
+    var failure: u32 = 0
+    var info = ProcessInformation { process: 0, thread: 0, processId: 0, threadId: 0 }
+    unsafe {
+        var startup = StartupInfo { size: sizeOf[StartupInfo]() as u32, reserved: 0 as *mut u8, desktop: 0 as *mut u8,
+            title: 0 as *mut u8, x: 0, y: 0, width: 0, height: 0, columns: 0, rows: 0, fill: 0,
+            flags: 0x100, showWindow: 0, reserved2Size: 0, reserved2: 0 as *mut u8,
+            input: inChild, output: outChild, error: errChild } // STARTF_USESTDHANDLES
+        if inChild != -1 && outChild != -1 && errChild != -1 {
+            ok = CreateProcessW(0 as *const u16, wide.itemsMut().ptr() as *mut u16, 0 as *mut u8, 0 as *mut u8, 1,
+                                if custom { 0x400 } else { 0 }, // CREATE_UNICODE_ENVIRONMENT
+                                if custom { block.itemsMut().ptr() as *mut u8 } else { 0 as *mut u8 },
+                                if directory.len() > 0 { directory.items().ptr() } else { 0 as *const u16 },
+                                &mut startup as *mut StartupInfo, &mut info as *mut ProcessInformation)
+            if ok == 0 { failure = GetLastError() }
+        }
+        if inOwned && inChild != -1 { CloseHandle(inChild) }
+        if outOwned && outChild != -1 { CloseHandle(outChild) }
+        if errOwned && errChild != -1 { CloseHandle(errChild) }
+    }
+    unlockSpawning()
+    if ok == 0 {
+        unsafe {
+            if inParent != -1 { CloseHandle(inParent) }
+            if outParent != -1 { CloseHandle(outParent) }
+            if errParent != -1 { CloseHandle(errParent) }
+        }
+        if failure == 2 || failure == 3 { return error(Error.of(ErrorKind.NotFound, "cannot start {c.program}: no such program")) }
+        if failure == 267 { return error(Error.of(ErrorKind.NotFound, "cannot start {c.program}: no folder {c.directory}")) }
+        if failure == 5 { return error(Error.of(ErrorKind.PermissionDenied, "cannot start {c.program}: access denied")) }
+        return error(Error.of(ErrorKind.Other, "cannot start {c.program} (Windows error {failure})"))
+    }
+    unsafe { CloseHandle(info.thread) }
+    child.pid = info.processId as i64
+    child.handle = info.process
+    if inParent != -1 { child.inPipe = Pipe { handle: inParent, open: true } }
+    if outParent != -1 { child.outPipe = Pipe { handle: outParent, open: true } }
+    if errParent != -1 { child.errPipe = Pipe { handle: errParent, open: true } }
+}
+
+@os("windows")
+function systemWait(pid: i64, handle: isize, millis: i64): i64 {
+    unsafe {
+        let r = WaitForSingleObject(handle, if millis < 0 { 4294967295 } else { millis as u32 })
+        if r != 0 { return STILL_RUNNING }
+        var code: u32 = 0
+        GetExitCodeProcess(handle, &mut code as *mut u32)
+        return code as i32 as i64
+    }
+}
+
+@os("windows")
+function systemKill(pid: i64, handle: isize) {
+    unsafe { TerminateProcess(handle, 1) }
+}
+
+@os("windows")
+function systemRelease(handle: isize) {
+    if handle != 0 { unsafe { CloseHandle(handle) } }
+}
+
+@os("windows")
+function systemRead(handle: isize, buffer: &mut []u8): isize {
+    var done: u32 = 0
+    unsafe {
+        if ReadFile(handle, buffer.ptr() as *mut u8, buffer.len() as u32, &mut done as *mut u32, 0 as *mut u8) == 0 {
+            let e = GetLastError()
+            if e == 109 { return 0 } // ERROR_BROKEN_PIPE: the program closed it
+            return -1
+        }
+    }
+    return done as isize
+}
+
+@os("windows")
+function systemWrite(handle: isize, data: &[]u8): isize {
+    var done: u32 = 0
+    unsafe {
+        if WriteFile(handle, data.ptr(), data.len() as u32, &mut done as *mut u32, 0 as *mut u8) == 0 { return -1 }
+    }
+    return done as isize
+}
+
+@os("windows")
+function systemClose(handle: isize) {
+    unsafe { CloseHandle(handle) }
+}
+
+// ---- Linux ------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize, e: isize, f: isize): isize
+
+@os("linux")
+function systemIsWindows(): bool { return false }
+
+// A 0-terminated copy of `text`, kept in `store`.
+function cText(store: &mut List[List[u8]], text: &str): isize {
+    var b: List[u8] = List.withCapacity(text.len() + 1)
+    b.pushAll(text.bytes())
+    b.push(0)
+    let p = b.items().ptr() as isize
+    store.push(b)
+    return p
+}
+
+// Writing to a pipe whose reader is gone is then an error, not the end of this program.
+static PIPE_SIGNAL_IGNORED: usize = 0
+
+struct SignalAction {
+    handler: usize
+    flags: usize
+    restorer: usize
+    mask: u64
+}
+
+@os("linux")
+function ignorePipeSignal() {
+    unsafe {
+        if atomicSwap(&mut PIPE_SIGNAL_IGNORED as *mut usize, 1) != 0 { return }
+        var act = SignalAction { handler: 1, flags: 0, restorer: 0, mask: 0 } // SIG_IGN
+        bnl_syscall6(linux.RT_SIGACTION, 13, &mut act as *mut SignalAction as isize, 0, 8, 0, 0)
+    }
+}
+
+@os("linux")
+function linuxPipe(fds: &mut [2]i32): bool {
+    unsafe { return bnl_syscall3(linux.PIPE2, fds.ptr() as isize, 0x80000, 0) == 0 } // O_CLOEXEC
+}
+
+// The child's descriptor for a stream (-1: this program's), the parent's end into `parentEnd`.
+@os("linux")
+function linuxEnd(mode: Stdio, forInput: bool, parentEnd: &mut isize, store: &mut List[List[u8]]): isize {
+    match mode {
+        .Inherit => { return -1 }
+        .Null => {
+            let path = cText(store, "/dev/null")
+            unsafe { return linux.open(path, 2 | 0x80000 | linux.OPEN_LARGE, 0) } // O_RDWR|O_CLOEXEC
+        }
+        .Piped => {
+            var fds: [2]i32 = [-1, -1]
+            if !linuxPipe(&mut fds) { return -2 }
+            if forInput {
+                *parentEnd = fds[1] as isize
+                return fds[0] as isize
+            }
+            *parentEnd = fds[0] as isize
+            return fds[1] as isize
+        }
+    }
+}
+
+@os("linux")
+function systemSpawn(c: &Command, input: Stdio, output: Stdio, errors: Stdio, child: &mut Child): ! {
+    ignorePipeSignal()
+    var store: List[List[u8]] = List.new()
+    var argv: List[isize] = List.new()
+    argv.push(cText(&mut store, c.program.text()))
+    for a in c.arguments.iter() { argv.push(cText(&mut store, a.text())) }
+    argv.push(0)
+    // the environment
+    var envp: isize = 0
+    var envList: List[isize] = List.new()
+    var pathValue = string.new()
+    if c.clearAll || c.changes.len() > 0 {
+        for e in environment(c, false).iter() {
+            if e.len() > 5 && text.isAt(e.text(), 0, "PATH=") { pathValue = string.from(&e.text()[5..]) }
+            envList.push(cText(&mut store, e.text()))
+        }
+        envList.push(0)
+        envp = envList.items().ptr() as isize
+    } else {
+        envp = env.current() as isize
+        if let p = env.get("PATH") { pathValue = p }
+    }
+    // where to look for the program
+    var candidates: List[isize] = List.new()
+    var hasSlash = false
+    for b in c.program.bytes() { if b == '/' as u8 { hasSlash = true } }
+    if hasSlash {
+        candidates.push(argv.items()[0])
+    } else {
+        if pathValue.len() == 0 { pathValue = string.from("/usr/local/bin:/usr/bin:/bin") }
+        for dir in text.split(pathValue.text(), ":").iter() {
+            let d = if dir.len() == 0 { "." } else { *dir }
+            candidates.push(cText(&mut store, "{d}/{c.program}"))
+        }
+    }
+    let directory = if c.directory.len() > 0 { cText(&mut store, c.directory.text()) } else { 0 }
+    var inParent: isize = -1
+    var outParent: isize = -1
+    var errParent: isize = -1
+    let inChild = linuxEnd(input, true, &mut inParent, &mut store)
+    let outChild = linuxEnd(output, false, &mut outParent, &mut store)
+    let errChild = linuxEnd(errors, false, &mut errParent, &mut store)
+    var report: [2]i32 = [-1, -1]
+    let reportOk = linuxPipe(&mut report)
+    if inChild < -1 || outChild < -1 || errChild < -1 || !reportOk {
+        closeAll([inChild, outChild, errChild, inParent, outParent, errParent, report[0] as isize, report[1] as isize])
+        return error(Error.of(ErrorKind.Other, "cannot make pipes for {c.program}"))
+    }
+    var pid: isize = 0
+    unsafe {
+        pid = linux.fork()
+        if pid == 0 {
+            // the child: only system calls from here (no memory is allocated)
+            var errno: i32 = 0
+            if inChild >= 0 { linux.dup2(inChild, 0) }
+            if outChild >= 0 { linux.dup2(outChild, 1) }
+            if errChild >= 0 { linux.dup2(errChild, 2) }
+            if directory != 0 {
+                let r = bnl_syscall3(linux.CHDIR, directory, 0, 0)
+                if r < 0 {
+                    errno = (-r) as i32 + 1000 // the folder
+                    bnl_syscall3(linux.WRITE, report[1] as isize, &errno as *const i32 as isize, 4)
+                    bnl_syscall3(linux.EXIT_GROUP, 127, 0, 0)
+                }
+            }
+            errno = 2
+            for k in 0..candidates.len() {
+                let r = bnl_syscall3(linux.EXECVE, *candidates.items().ptr().add(k), argv.items().ptr() as isize, envp)
+                if r != -2 { errno = (-r) as i32 } // not "no such file": keep that one
+            }
+            bnl_syscall3(linux.WRITE, report[1] as isize, &errno as *const i32 as isize, 4)
+            bnl_syscall3(linux.EXIT_GROUP, 127, 0, 0)
+        }
+    }
+    closeAll([inChild, outChild, errChild, report[1] as isize, -1, -1, -1, -1])
+    if pid < 0 {
+        closeAll([inParent, outParent, errParent, report[0] as isize, -1, -1, -1, -1])
+        return error(Error.of(ErrorKind.Other, "cannot start {c.program} (fork failed)"))
+    }
+    // the report pipe: empty when the program started (closed by the exec)
+    var errno: i32 = 0
+    var got: isize = 0
+    unsafe {
+        for {
+            got = bnl_syscall3(linux.READ, report[0] as isize, &mut errno as *mut i32 as isize, 4)
+            if got != -4 { break } // EINTR
+        }
+        bnl_syscall3(linux.CLOSE, report[0] as isize, 0, 0)
+    }
+    if got == 4 {
+        let _ = systemWait(pid as i64, 0, -1)
+        closeAll([inParent, outParent, errParent, -1, -1, -1, -1, -1])
+        if errno >= 1000 { return error(Error.of(ErrorKind.NotFound, "cannot start {c.program}: cannot go to the folder {c.directory}")) }
+        if errno == 2 { return error(Error.of(ErrorKind.NotFound, "cannot start {c.program}: no such program")) }
+        if errno == 13 { return error(Error.of(ErrorKind.PermissionDenied, "cannot start {c.program}: permission denied")) }
+        return error(Error.of(ErrorKind.Other, "cannot start {c.program} (error {errno})"))
+    }
+    child.pid = pid as i64
+    if inParent >= 0 { child.inPipe = Pipe { handle: inParent, open: true } }
+    if outParent >= 0 { child.outPipe = Pipe { handle: outParent, open: true } }
+    if errParent >= 0 { child.errPipe = Pipe { handle: errParent, open: true } }
+}
+
+@os("linux")
+function closeAll(fds: [8]isize) {
+    for fd in fds {
+        if fd >= 0 { unsafe { bnl_syscall3(linux.CLOSE, fd, 0, 0) } }
+    }
+}
+
+@os("linux")
+function decodeStatus(status: i32): i64 {
+    if (status & 0x7F) != 0 { return 128 + (status & 0x7F) as i64 } // ended by a signal
+    return ((status >> 8) & 255) as i64
+}
+
+@os("linux")
+function systemWait(pid: i64, handle: isize, millis: i64): i64 {
+    var status: i32 = 0
+    if millis < 0 {
+        unsafe {
+            for {
+                let r = bnl_syscall6(linux.WAIT4, pid as isize, &mut status as *mut i32 as isize, 0, 0, 0, 0)
+                if r == pid as isize { return decodeStatus(status) }
+                if r != -4 { return STILL_RUNNING }
+            }
+        }
+    }
+    let deadline = time.now().plus(Duration.millis(millis))
+    var pause: u64 = 1
+    for {
+        unsafe {
+            let r = bnl_syscall6(linux.WAIT4, pid as isize, &mut status as *mut i32 as isize, 1, 0, 0, 0) // WNOHANG
+            if r == pid as isize { return decodeStatus(status) }
+            if r < 0 && r != -4 { return STILL_RUNNING }
+        }
+        if deadline.hasPassed() { return STILL_RUNNING }
+        time.sleep(pause)
+        if pause < 20 { pause = pause * 2 }
+    }
+}
+
+@os("linux")
+function systemKill(pid: i64, handle: isize) {
+    unsafe { bnl_syscall3(linux.KILL, pid as isize, 9, 0) } // SIGKILL
+}
+
+@os("linux")
+function systemRelease(handle: isize) {}
+
+@os("linux")
+function systemRead(handle: isize, buffer: &mut []u8): isize {
+    unsafe {
+        for {
+            let r = bnl_syscall3(linux.READ, handle, buffer.ptr() as isize, buffer.len() as isize)
+            if r != -4 { return r }
+        }
+    }
+}
+
+@os("linux")
+function systemWrite(handle: isize, data: &[]u8): isize {
+    unsafe {
+        for {
+            let r = bnl_syscall3(linux.WRITE, handle, data.ptr() as isize, data.len() as isize)
+            if r != -4 { return r }
+        }
+    }
+}
+
+@os("linux")
+function systemClose(handle: isize) {
+    unsafe { bnl_syscall3(linux.CLOSE, handle, 0, 0) }
+}
+
+// ---- macOS ------------------------------------------------------------------
+
+@os("macos")
+extern "C" function pipe(fds: *mut i32): i32
+
+@os("macos")
+@variadic("2")
+extern "C" function fcntl(fd: i32, command: i32, value: i32): i32
+
+@os("macos")
+extern "C" function kill(pid: i32, signal: i32): i32
+
+@os("macos")
+extern "C" function signal(number: i32, handler: usize): usize
+
+@os("macos")
+extern "C" function posix_spawn_file_actions_adddup2(actions: *mut *mut u8, fd: i32, to: i32): i32
+
+@os("macos")
+extern "C" function posix_spawn_file_actions_addchdir_np(actions: *mut *mut u8, path: *const u8): i32
+
+@os("macos")
+function systemIsWindows(): bool { return false }
+
+@os("macos")
+function macPipe(fds: &mut [2]i32): bool {
+    unsafe {
+        if pipe(fds.ptr() as *mut i32) != 0 { return false }
+        fcntl(fds[0], 2, 1) // F_SETFD, FD_CLOEXEC
+        fcntl(fds[1], 2, 1)
+    }
+    return true
+}
+
+@os("macos")
+function macEnd(mode: Stdio, forInput: bool, parentEnd: &mut isize, store: &mut List[List[u8]]): isize {
+    match mode {
+        .Inherit => { return -1 }
+        .Null => {
+            let path = cText(store, "/dev/null")
+            unsafe {
+                let fd = libc.open(path as *const u8, 2, 0)
+                if fd >= 0 { fcntl(fd, 2, 1) }
+                return fd as isize
+            }
+        }
+        .Piped => {
+            var fds: [2]i32 = [-1, -1]
+            if !macPipe(&mut fds) { return -2 }
+            if forInput {
+                *parentEnd = fds[1] as isize
+                return fds[0] as isize
+            }
+            *parentEnd = fds[0] as isize
+            return fds[1] as isize
+        }
+    }
+}
+
+@os("macos")
+function macClose(fd: isize) {
+    if fd >= 0 { unsafe { libc.close(fd as i32) } }
+}
+
+@os("macos")
+function systemSpawn(c: &Command, input: Stdio, output: Stdio, errors: Stdio, child: &mut Child): ! {
+    unsafe {
+        if atomicSwap(&mut PIPE_SIGNAL_IGNORED as *mut usize, 1) == 0 { signal(13, 1) } // SIGPIPE: SIG_IGN
+    }
+    var store: List[List[u8]] = List.new()
+    var argv: List[*mut u8] = List.new()
+    argv.push(cText(&mut store, c.program.text()) as *mut u8)
+    for a in c.arguments.iter() { argv.push(cText(&mut store, a.text()) as *mut u8) }
+    argv.push(0 as *mut u8)
+    var envList: List[*mut u8] = List.new()
+    let custom = c.clearAll || c.changes.len() > 0
+    if custom {
+        for e in environment(c, false).iter() { envList.push(cText(&mut store, e.text()) as *mut u8) }
+        envList.push(0 as *mut u8)
+    }
+    var inParent: isize = -1
+    var outParent: isize = -1
+    var errParent: isize = -1
+    let inChild = macEnd(input, true, &mut inParent, &mut store)
+    let outChild = macEnd(output, false, &mut outParent, &mut store)
+    let errChild = macEnd(errors, false, &mut errParent, &mut store)
+    if inChild < -1 || outChild < -1 || errChild < -1 {
+        for fd in [inChild, outChild, errChild, inParent, outParent, errParent] { macClose(fd) }
+        return error(Error.of(ErrorKind.Other, "cannot make pipes for {c.program}"))
+    }
+    var pid: i32 = 0
+    var r: i32 = 0
+    unsafe {
+        var actions = 0 as *mut u8
+        libc.posix_spawn_file_actions_init(&mut actions as *mut *mut u8)
+        if inChild >= 0 { posix_spawn_file_actions_adddup2(&mut actions as *mut *mut u8, inChild as i32, 0) }
+        if outChild >= 0 { posix_spawn_file_actions_adddup2(&mut actions as *mut *mut u8, outChild as i32, 1) }
+        if errChild >= 0 { posix_spawn_file_actions_adddup2(&mut actions as *mut *mut u8, errChild as i32, 2) }
+        if c.directory.len() > 0 {
+            posix_spawn_file_actions_addchdir_np(&mut actions as *mut *mut u8, cText(&mut store, c.directory.text()) as *const u8)
+        }
+        let envp = if custom { envList.items().ptr() as *const *mut u8 } else { *libc.environAddress() as *const *mut u8 }
+        r = libc.posix_spawnp(&mut pid as *mut i32, argv.at(0) as *const u8, &actions as *const *mut u8,
+                              0 as *const *mut u8, argv.items().ptr(), envp)
+        libc.posix_spawn_file_actions_destroy(&mut actions as *mut *mut u8)
+    }
+    for fd in [inChild, outChild, errChild] { macClose(fd) }
+    if r != 0 {
+        for fd in [inParent, outParent, errParent] { macClose(fd) }
+        if r == 2 { return error(Error.of(ErrorKind.NotFound, "cannot start {c.program}: no such program (or folder)")) }
+        if r == 13 { return error(Error.of(ErrorKind.PermissionDenied, "cannot start {c.program}: permission denied")) }
+        return error(Error.of(ErrorKind.Other, "cannot start {c.program} (error {r})"))
+    }
+    child.pid = pid as i64
+    if inParent >= 0 { child.inPipe = Pipe { handle: inParent, open: true } }
+    if outParent >= 0 { child.outPipe = Pipe { handle: outParent, open: true } }
+    if errParent >= 0 { child.errPipe = Pipe { handle: errParent, open: true } }
+}
+
+@os("macos")
+function systemWait(pid: i64, handle: isize, millis: i64): i64 {
+    var status: i32 = 0
+    let deadline = time.now().plus(Duration.millis(if millis < 0 { 0 } else { millis }))
+    var pause: u64 = 1
+    for {
+        unsafe {
+            let r = libc.waitpid(pid as i32, &mut status as *mut i32, if millis < 0 { 0 } else { 1 })
+            if r == pid as i32 {
+                if (status & 0x7F) != 0 { return 128 + (status & 0x7F) as i64 }
+                return ((status >> 8) & 255) as i64
+            }
+            if r < 0 && *libc.errnoAddress() != 4 { return STILL_RUNNING }
+        }
+        if millis >= 0 {
+            if deadline.hasPassed() { return STILL_RUNNING }
+            time.sleep(pause)
+            if pause < 20 { pause = pause * 2 }
+        }
+    }
+}
+
+@os("macos")
+function systemKill(pid: i64, handle: isize) {
+    unsafe { kill(pid as i32, 9) }
+}
+
+@os("macos")
+function systemRelease(handle: isize) {}
+
+@os("macos")
+function systemRead(handle: isize, buffer: &mut []u8): isize {
+    unsafe {
+        for {
+            let r = libc.read(handle as i32, buffer.ptr() as *mut u8, buffer.len())
+            if r >= 0 || *libc.errnoAddress() != 4 { return r }
+        }
+    }
+}
+
+@os("macos")
+function systemWrite(handle: isize, data: &[]u8): isize {
+    unsafe {
+        for {
+            let r = libc.write(handle as i32, data.ptr(), data.len())
+            if r >= 0 || *libc.errnoAddress() != 4 { return r }
+        }
+    }
+}
+
+@os("macos")
+function systemClose(handle: isize) {
+    unsafe { libc.close(handle as i32) }
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// No other programs.
+
+@os("wasi")
+function systemIsWindows(): bool { return false }
+
+@os("wasi")
+function systemSpawn(c: &Command, input: Stdio, output: Stdio, errors: Stdio, child: &mut Child): ! {
+    return error("WebAssembly programs cannot start other programs")
+}
+
+@os("wasi")
+function systemWait(pid: i64, handle: isize, millis: i64): i64 { return STILL_RUNNING }
+
+@os("wasi")
+function systemKill(pid: i64, handle: isize) {}
+
+@os("wasi")
+function systemRelease(handle: isize) {}
+
+@os("wasi")
+function systemRead(handle: isize, buffer: &mut []u8): isize { return -1 }
+
+@os("wasi")
+function systemWrite(handle: isize, data: &[]u8): isize { return -1 }
+
+@os("wasi")
+function systemClose(handle: isize) {}

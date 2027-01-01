@@ -1,0 +1,24 @@
+// exit: 1
+// Conversions with `as`. Returns 1 when every check passes, otherwise the failed check number.
+
+function main(): i32 {
+    let wide = 300
+    let minus = -1
+    if (wide as u8) != 44 { return 10 }              // keeps the low 8 bits
+    if (minus as u8) != 255 { return 11 }
+    let small: i8 = -2
+    if (small as i64) != -2 { return 12 }            // sign-extends
+    if (small as u16) != 65534 { return 13 }
+    if (3.99 as int) != 3 { return 14 }              // rounds toward zero
+    if (-3.99 as int) != -3 { return 15 }
+    if (1e20 as i32) != 2147483647 { return 16 }     // saturates
+    if (-5.0 as u32) != 0 { return 17 }
+    if (7 as f64) / 2.0 != 3.5 { return 18 }
+    if ('A' as u32) != 65 { return 19 }
+    if ('অ' as u32) != 0x0985 { return 20 }
+    if (66u8 as char) != 'B' { return 21 }
+    if (true as i32) + (false as i32) != 1 { return 22 }
+    let big: u64 = 0x1_0000_0001
+    if (big as u32) != 1 { return 23 }
+    return 1
+}

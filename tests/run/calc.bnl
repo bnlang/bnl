@@ -1,0 +1,81 @@
+// exit: 0
+// A calculator with variables, in three files. It uses modules,
+// structs, enums with data, match, T? / T!E with `?`, `or` and `return error`, slices and strings.
+
+import app.calc.eval
+import app.calc.lexer { CalcError }
+
+interface Describe {
+    function describe(self, line: &str)
+}
+
+implement Describe for CalcError {
+    function describe(self, line: &str) {
+        print("error: ")
+        match *self {
+            .BadChar(at) => {
+                print("unexpected character `")
+                print(&line[at..at + 1])
+                print("`")
+                showPosition(at)
+            }
+            .Expected(what, at) => {
+                print("expected ")
+                print(what)
+                showPosition(at)
+            }
+            .Unknown(start, end) => {
+                print("unknown name `")
+                print(&line[start..end])
+                print("`")
+            }
+            .DivideByZero => print("division by zero")
+            .TooBig => print("the number is too big")
+            .TooManyNames => print("too many names")
+        }
+        println("")
+    }
+}
+
+function showPosition(at: usize) {
+    print(" at column ")
+    printInt(at as i64 + 1)
+}
+
+function report[E: Describe](err: &E, line: &str) {
+    err.describe(line)
+}
+
+function main() {
+    let lines = [
+        "1 + 2 * 3",
+        "(1 + 2) * 3",
+        "x = 2 ^ 3 ^ 2",
+        "y = x / 7 - -4",
+        "x % 100 + y",
+        "answer = (x - y) * 2 % 97",
+        "answer",
+        "x = x + 1",
+        "x",
+        "10 / (5 - 5)",
+        "2 + * 3",
+        "z + 1",
+        "1 $ 2",
+        "(1 + 2",
+        "3 4",
+        "99999999 * 99999999 * 99999999",
+    ]
+    var memory = eval.Memory.new()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        print("> ")
+        println(line)
+        let outcome = eval.run(line, &mut memory) or err {
+            report(&err, line)
+            continue
+        }
+        if outcome.stored { print("= ") }
+        printInt(outcome.value)
+        println("")
+    }
+}

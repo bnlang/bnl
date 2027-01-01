@@ -1,0 +1,219 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The Windows resource file (.res) that LLD links into an .exe: the version details
+// (Properties → Details), the icon and the manifest (run as the user, Windows 10 and 11, long
+// paths, UTF-8). Written here in Microsoft's VS_VERSIONINFO format; no resource compiler.
+
+import alloc.list { List }
+import std.utf16 { toUtf16 }
+import app.basic.package { Package }
+
+// The .res file for `package` (the program's file name is `fileName`, e.g. "bnl.exe"), with
+// the icon `ico` (the bytes of an .ico file; empty: none). Sets `error` for a bad .ico.
+public function versionResource(package: &Package, fileName: &str, ico: &[]u8, manifest: bool,
+                                error: &mut string): List[u8] {
+    var res: List[u8] = List.new()
+    entry(&mut res, 0, 0, &[]) // the empty first entry that starts every .res file
+    if package.found { addVersion(&mut res, package, fileName) }
+    if ico.len() > 0 { iconResources(ico, &mut res, error) }
+    if manifest { entry(&mut res, 24, 1, MANIFEST.bytes()) } // RT_MANIFEST, for a program
+    return res
+}
+
+const MANIFEST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
+<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">
+  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">
+    <application>
+      <supportedOS Id=\"{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}\"/>
+    </application>
+  </compatibility>
+  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">
+    <windowsSettings>
+      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>
+      <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
+"
+
+function addVersion(res: &mut List[u8], package: &Package, fileName: &str) {
+    let version = if package.version.isEmpty() { "0.0.0" } else { package.version.text() }
+    let product = if package.product.isEmpty() { package.name.text() } else { package.product.text() }
+
+    // The texts: StringFileInfo → StringTable "040904B0" (US English, UTF-16) → one block each.
+    var table = block("040904B0", 0, 1)
+    addText(&mut table, "CompanyName", package.company.text())
+    addText(&mut table, "FileDescription", package.description.text())
+    addText(&mut table, "FileVersion", version)
+    addText(&mut table, "InternalName", package.name.text())
+    addText(&mut table, "LegalCopyright", package.copyright.text())
+    addText(&mut table, "OriginalFilename", fileName)
+    addText(&mut table, "ProductName", product)
+    addText(&mut table, "ProductVersion", version)
+    var strings = block("StringFileInfo", 0, 1)
+    addChild(&mut strings, &mut table)
+
+    // VarFileInfo → Translation: the language and code page of the table above.
+    var translation = block("Translation", 4, 0)
+    put16(&mut translation, 0x0409)
+    put16(&mut translation, 0x04B0)
+    finish(&mut translation)
+    var vars = block("VarFileInfo", 0, 1)
+    addChild(&mut vars, &mut translation)
+
+    // VS_VERSIONINFO with VS_FIXEDFILEINFO (the version as numbers) as its value.
+    var info = block("VS_VERSION_INFO", 52, 0)
+    let n = versionNumbers(version)
+    put32(&mut info, 0xFEEF04BD)                 // signature
+    put32(&mut info, 0x00010000)                 // structure version
+    put32(&mut info, (n.at(0) << 16) | n.at(1)) // file version
+    put32(&mut info, (n.at(2) << 16) | n.at(3))
+    put32(&mut info, (n.at(0) << 16) | n.at(1)) // product version
+    put32(&mut info, (n.at(2) << 16) | n.at(3))
+    put32(&mut info, 0x3F)                       // flags mask
+    put32(&mut info, 0)                          // flags
+    put32(&mut info, 0x00040004)                 // VOS_NT_WINDOWS32
+    put32(&mut info, 1)                          // VFT_APP
+    put32(&mut info, 0)                          // subtype
+    put32(&mut info, 0)                          // date
+    put32(&mut info, 0)
+    addChild(&mut info, &mut strings)
+    addChild(&mut info, &mut vars)
+
+    entry(res, 16, 1, info.items()) // RT_VERSION, id 1
+}
+
+// An .ico file as resources: each image (RT_ICON, ids 1, 2, ...), then the group that lists
+// them (RT_GROUP_ICON, id 1), which Windows shows as the program's icon (the first group).
+//
+// .ico: u16 0, u16 1 (icon), u16 count, then per image 16 bytes: width, height, colours,
+// 0, u16 planes, u16 bits per pixel, u32 size, u32 offset in the file. The group is the same
+// list with 14-byte entries: the offset replaced by a u16 resource id.
+function iconResources(ico: &[]u8, res: &mut List[u8], error: &mut string) {
+    if ico.len() < 6 || get16(ico, 0) != 0 || get16(ico, 2) != 1 || get16(ico, 4) == 0 {
+        error.push("the icon is not an .ico file")
+        return
+    }
+    let count = get16(ico, 4) as usize
+    if ico.len() < 6 + 16 * count {
+        error.push("the .ico file is cut short")
+        return
+    }
+    var group: List[u8] = List.new()
+    put16(&mut group, 0)
+    put16(&mut group, 1)
+    put16(&mut group, count as u32)
+    for i in 0..count {
+        let at = 6 + 16 * i
+        let size = get32(ico, at + 8) as usize
+        let offset = get32(ico, at + 12) as usize
+        if offset > ico.len() || size > ico.len() - offset {
+            error.push("the .ico file is cut short (image {i + 1})")
+            return
+        }
+        entry(res, 3, (i + 1) as u32, &ico[offset..offset + size]) // RT_ICON
+        group.pushAll(&ico[at..at + 12])                            // width ... size
+        put16(&mut group, (i + 1) as u32)                           // the RT_ICON's id
+    }
+    entry(res, 14, 1, group.items()) // RT_GROUP_ICON
+}
+
+function get16(b: &[]u8, at: usize): u32 { return b[at] as u32 | ((b[at + 1] as u32) << 8) }
+function get32(b: &[]u8, at: usize): u32 { return get16(b, at) | (get16(b, at + 2) << 16) }
+
+// A resource entry: header (type and name as numbers), then the data, padded to 4 bytes.
+function entry(res: &mut List[u8], kind: u32, id: u32, data: &[]u8) {
+    put32(res, data.len() as u32) // data size
+    put32(res, 32)                // header size
+    put16(res, 0xFFFF)
+    put16(res, kind)
+    put16(res, 0xFFFF)
+    put16(res, id)
+    put32(res, 0)                                   // data version
+    put16(res, if kind == 0 { 0 } else { 0x0030 }) // memory flags: moveable, pure
+    put16(res, if kind == 0 { 0 } else { 0x0409 }) // language: US English
+    put32(res, 0)                                   // version
+    put32(res, 0)                                   // characteristics
+    res.pushAll(data)
+    pad(res)
+}
+
+// A block with its key, before its value and children; `finish` sets its length.
+function block(key: &str, valueLength: u32, kind: u32): List[u8] {
+    var b: List[u8] = List.new()
+    put16(&mut b, 0) // the length, set by finish
+    put16(&mut b, valueLength)
+    put16(&mut b, kind)
+    putWide(&mut b, key)
+    pad(&mut b)
+    return b
+}
+
+// A text block (key = value) added to `table`. Empty values are left out.
+function addText(table: &mut List[u8], key: &str, value: &str) {
+    if value.len() == 0 { return }
+    var wide = toUtf16(value) // with the ending 0
+    var b = block(key, wide.len() as u32, 1)
+    for u in wide { put16(&mut b, u as u32) }
+    addChild(table, &mut b)
+}
+
+// Adds the finished `child` to `parent` (at a 4-byte boundary) and frees it.
+function addChild(parent: &mut List[u8], child: &mut List[u8]) {
+    finish(child)
+    pad(parent)
+    parent.pushAll(child.items())
+    finish(parent)
+}
+
+function finish(b: &mut List[u8]) {
+    let n = b.len() as u32
+    b.set(0, (n & 0xFF) as u8)
+    b.set(1, ((n >> 8) & 0xFF) as u8)
+}
+
+// "0.1.0" -> [0, 1, 0, 0] (up to four numbers; missing ones are 0).
+function versionNumbers(version: &str): List[u32] {
+    var n: List[u32] = List.new()
+    var current: u32 = 0
+    for c in version.bytes() {
+        if c >= '0' as u8 && c <= '9' as u8 {
+            current = (current * 10 + (c - '0' as u8) as u32) & 0xFFFF
+        } else if c == '.' as u8 {
+            n.push(current)
+            current = 0
+        } else {
+            break // "1.0.0-beta": the numbers before the rest
+        }
+    }
+    n.push(current)
+    while n.len() < 4 { n.push(0) }
+    return n
+}
+
+function putWide(b: &mut List[u8], text: &str) {
+    var wide = toUtf16(text) // with the ending 0
+    for u in wide { put16(b, u as u32) }
+}
+
+function put16(b: &mut List[u8], v: u32) {
+    b.push((v & 0xFF) as u8)
+    b.push(((v >> 8) & 0xFF) as u8)
+}
+
+function put32(b: &mut List[u8], v: u32) {
+    put16(b, v & 0xFFFF)
+    put16(b, v >> 16)
+}
+
+function pad(b: &mut List[u8]) {
+    while b.len() % 4 != 0 { b.push(0) }
+}

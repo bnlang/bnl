@@ -1,0 +1,44 @@
+// exit: 0
+// `T?!`: a function that may fail, and may also find nothing. `return value`, `return null`
+// and `return error(...)` all fit it.
+
+enum LookupError { Broken }
+
+// The name for an id: an error for a negative id, null for an unknown one.
+function nameOf(id: i32): string?! {
+    if id < 0 { return error("no negative ids") }
+    if id == 0 { return null }
+    return string.from("user {id}")
+}
+
+function count(id: i32): i64?!LookupError {
+    if id == 99 { return error(LookupError.Broken) }
+    return if id > 10 { null } else { id as i64 * 100 }
+}
+
+// The `?` passes the error up and keeps the optional.
+function upper(id: i32): string?! {
+    let name = nameOf(id)?
+    if let n = name { return string.from("<{n}>") }
+    return null
+}
+
+function main(): ! {
+    let a = nameOf(7)?
+    let b = nameOf(0)?
+    println("{a.or(string.from("-"))} {b.or(string.from("-"))}")
+    if let n = nameOf(3)? { println("found {n}") }
+    let c = nameOf(-1) or err {
+        println("failed: {err.message}")
+        null
+    }
+    println("{c == null}")
+    match nameOf(-5) {
+        .Ok(v) => println("ok {v.or(string.new())}"),
+        .Error(e) => println("error {e.message}"),
+    }
+    let x: i32?! = 5
+    println("{(x?).or(0)}")
+    println("{(count(2) or { null }).or(-1)} {(count(20) or { null }).or(-1)} {(count(99) or { null }).or(-1)}")
+    println("{(upper(4)?).or(string.new())} {(upper(0)?) == null}")
+}

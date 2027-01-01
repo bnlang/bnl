@@ -1,0 +1,765 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Name resolution (app.resolve.resolve): the functions of Resolver for bodies and patterns.
+
+import alloc.list { List }
+import app.ast.ast { NONE, Span, Range, TypeKind, UnaryOp }
+import app.hir.hir { Res, Item, ItemKind, itemKindText }
+import app.resolve.resolve { Resolver, Binding, OpenClosure, isError }
+
+implement Resolver {
+    // ---- bodies ------------------------------------------------------------------------------
+
+    function checkFunction(mut self, f: u32) {
+        let d = self.ast.functions.at(f as usize)
+        if d.body == NONE { return } // no body (a C function, @intrinsic, or reported)
+        self.current = self.hir.fnModule.at(f as usize)
+        let im = self.hir.fnImpl.at(f as usize)
+        self.currentStruct = if im != NONE { self.hir.implStruct.at(im as usize) } else { self.hir.fnOwner.at(f as usize) }
+        self.hasSelf = im != NONE
+        self.currentFn = f
+        let generics = self.pushGenericsOf(f)
+        self.pushScope()
+        for k in 0..d.params.count { self.declareLocal(self.ast.params.at((d.params.start + k) as usize).local) }
+        self.expr(d.body)
+        self.popScope()
+        self.popGenericParams(generics)
+        self.currentStruct = NONE
+        self.hasSelf = false
+    }
+
+    // A constant at the top of a file: checked in its own module, on its own.
+    function checkGlobalConst(mut self, c: u32) {
+        self.current = self.hir.constModule.at(c as usize)
+        self.checkConst(c)
+    }
+
+    function checkConst(mut self, c: u32) {
+        let d = self.ast.consts.at(c as usize)
+        let saved = self.inConst
+        self.inConst = true
+        self.inStatic = d.isStatic
+        if d.typeExpr != NONE { self.resolveType(d.typeExpr) }
+        if d.init != NONE && self.constShapeOk(d.init) { self.expr(d.init) }
+        self.inStatic = false
+        self.inConst = saved
+    }
+
+    function block(mut self, stmts: Range) {
+        self.pushScope()
+        for s in self.ast.idsOf(stmts) {
+            match self.ast.stmts.at(s as usize).node {
+                .Const(decl) => {
+                    self.checkConst(decl)
+                    // after its value: no self-reference
+                    self.bindings.push(Binding { name: self.ast.consts.at(decl as usize).name, res: Res.Const(decl), isVar: false })
+                }
+                .Let(local, typeExpr, init) => {
+                    if typeExpr != NONE { self.resolveType(typeExpr) }
+                    if init != NONE { self.expr(init) }
+                    self.declareLocal(local) // after the value: `let x = x + 1` uses the outer `x`
+                }
+                .Expr(e) => self.expr(e),
+            }
+        }
+        self.popScope()
+    }
+
+    function exprs(mut self, r: Range) {
+        for e in self.ast.idsOf(r) { self.expr(e) }
+    }
+
+    function expr(mut self, e: u32) {
+        if e == NONE { return }
+        match self.ast.expr(e).node {
+            .Name(name) => self.name(e, name),
+            .Cast(operand, target) => {
+                self.resolveType(target)
+                self.expr(operand)
+            }
+            .Field(base, name, nameSpan) => self.field(e, base, name, nameSpan),
+            .StructLit(typeName, fields) => self.structLit(typeName, fields),
+            .MapLit(pairs) => self.exprs(pairs),
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                if repeatValue != NONE {
+                    self.expr(repeatValue)
+                    self.evalLength(repeatCount)
+                } else {
+                    self.exprs(elems)
+                }
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                self.expr(base)
+                self.expr(index)
+                self.expr(lo)
+                self.expr(hi)
+            }
+            .Match(value, arms) => {
+                self.expr(value)
+                for k in 0..arms.count {
+                    let arm = self.ast.arms.at((arms.start + k) as usize)
+                    self.pushScope()
+                    var bound: List[u32] = List.new()
+                    let none: List[u32] = List.new()
+                    self.pattern(arm.pattern, &mut bound, &none, false)
+                    self.expr(arm.guard)
+                    self.expr(arm.body)
+                    self.popScope()
+                }
+            }
+            .Try(value) => self.expr(value),
+            .Await(value) => self.expr(value),
+            .OrElse(value, errorVar, handler) => {
+                self.expr(value)
+                self.pushScope()
+                if errorVar != NONE { self.declareLocal(errorVar) }
+                self.expr(handler)
+                self.popScope()
+            }
+            .Unary(op, operand) => self.expr(operand),
+            .Binary(op, lhs, rhs) => {
+                self.expr(lhs)
+                self.expr(rhs)
+            }
+            .Assign(op, target, value) => {
+                self.expr(target)
+                self.expr(value)
+            }
+            .Call(callee, args) => self.call(callee, args),
+            .Block(stmts, close, isUnsafe) => self.block(stmts),
+            .If(bind, cond, thenBlock, elseBranch) => {
+                self.expr(cond)
+                if bind != NONE { // if let x = value
+                    self.pushScope()
+                    self.declareLocal(bind)
+                    self.expr(thenBlock)
+                    self.popScope()
+                } else {
+                    self.expr(thenBlock)
+                }
+                self.expr(elseBranch)
+            }
+            .While(cond, body, bind) => {
+                self.expr(cond)
+                if bind != NONE { // while let x = value
+                    self.pushScope()
+                    self.declareLocal(bind)
+                    self.expr(body)
+                    self.popScope()
+                } else {
+                    self.expr(body)
+                }
+            }
+            .For(local, start, end, inclusive, body, indexVar) => {
+                self.expr(start)
+                self.expr(end)
+                if start != NONE {
+                    self.pushScope()
+                    if indexVar != NONE { self.declareLocal(indexVar) }
+                    self.declareLocal(local)
+                    self.expr(body)
+                    self.popScope()
+                } else {
+                    self.expr(body)
+                }
+            }
+            .Return(value) => self.expr(value),
+            .Interp(parts) => self.exprs(parts),
+            .Closure(f, isMove) => self.closure(f),
+            _ => {} // literals, `null`, `break`, `continue`, errors
+        }
+    }
+
+    function set(mut self, e: u32, r: Res) { self.hir.exprs.set(e as usize, r) }
+
+    // A closure: its parameters, then its body. It belongs to the function it is written in.
+    function closure(mut self, f: u32) {
+        let d = self.ast.functions.at(f as usize)
+        let parent = self.currentFn
+        self.hir.fnModule.set(f as usize, self.current)
+        self.hir.fnParent.set(f as usize, parent)
+        if parent != NONE {
+            self.hir.fnOwner.set(f as usize, self.hir.fnOwner.at(parent as usize))
+            self.hir.fnImpl.set(f as usize, self.hir.fnImpl.at(parent as usize))
+        }
+        for k in 0..d.params.count {
+            let p = self.ast.params.at((d.params.start + k) as usize)
+            if p.typeExpr != NONE { self.resolveType(p.typeExpr) }
+        }
+        if d.retExpr != NONE { self.resolveType(d.retExpr) }
+        self.pushScope()
+        self.closures.push(OpenClosure { start: self.bindings.len(), caps: List.new() })
+        for k in 0..d.params.count { self.declareLocal(self.ast.params.at((d.params.start + k) as usize).local) }
+        self.currentFn = f
+        self.expr(d.body)
+        self.currentFn = parent
+        if let open = self.closures.pop() {
+            let start = self.hir.captureIds.len() as u32
+            for v in open.caps { self.hir.captureIds.push(v) }
+            self.hir.captures.set(f as usize, Range { start, count: open.caps.len() as u32 })
+        }
+        self.popScope()
+    }
+
+    // Variable v is used: the closures it is declared outside of capture it.
+    function noteCapture(mut self, v: u32) {
+        if self.closures.len() == 0 { return }
+        var at: usize = 0
+        var i = self.bindings.len()
+        while i > 0 {
+            i -= 1
+            match self.bindings.at(i).res {
+                .Local(x) => {
+                    if x == v {
+                        at = i
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in self.closures.itemsMut() {
+            if at >= c.start { continue }
+            var seen = false
+            for x in c.caps {
+                if x == v { seen = true }
+            }
+            if !seen { c.caps.push(v) }
+        }
+    }
+
+    // A name used as a value.
+    function name(mut self, e: u32, name: u32) {
+        let span = self.ast.span(e)
+        let n = self.ast.str(name)
+        let found = self.lookup(name)
+        match found {
+            .Local(v) => {
+                if self.inConst {
+                    self.error(span, "a constant cannot use the variable `{n}`")
+                    self.help("constants are computed while compiling; use `let` for values computed while the program runs")
+                    self.set(e, Res.Error)
+                    return
+                }
+                self.set(e, found)
+                self.noteCapture(v)
+                return
+            }
+            .Const(c) => {
+                self.set(e, found)
+                return
+            }
+            _ => {}
+        }
+        let fnItem = self.findFunction(name)
+        if fnItem != NONE && !self.inConst { // a function used as a value
+            self.set(e, Res.Function(fnItem))
+            return
+        }
+        self.set(e, Res.Error)
+        if self.moduleNamed(name) != NONE {
+            self.error(span, "`{n}` is a module, not a value")
+            self.help("use one of its items: `{n}.name`")
+        } else if self.findInterface(name) != NONE {
+            self.error(span, "`{n}` is an interface, not a value")
+        } else if self.findFunction(name) != NONE {
+            self.error(span, "function `{n}` must be called: `{n}(...)`")
+        } else if self.typeNameStruct(e) != NONE {
+            self.error(span, "`{n}` is a type, not a value")
+            self.help("create a value with `{n} {{ ... }}` or call one of its functions, e.g. `{n}.new(...)`")
+        } else if n == "self" {
+            self.error(span, "`self` can only be used in methods that take `self`")
+        } else {
+            self.error(span, "cannot find `{n}` here")
+            let near = self.similarName(n, NONE)
+            if near.len() > 0 {
+                self.help("did you mean `{near}`?")
+            } else {
+                self.help("declare it first, e.g. `let {n} = ...`")
+            }
+        }
+    }
+
+    // The struct `e` names if it is a type name (`User` in `User.new()`,
+    // `geometry.Point` in `geometry.Point.new()`), else NONE.
+    function typeNameStruct(mut self, e: u32): u32 {
+        match self.ast.expr(e).node {
+            .Field(base, name, nameSpan) => {
+                if base == NONE { return NONE }
+                let m = self.moduleNamedExpr(base)
+                if m == NONE { return NONE }
+                if let item = self.findIn(m, name, nameSpan, false) {
+                    let s = if item.kind == ItemKind.TypeAlias { self.aliasStruct(item) } else if item.kind == ItemKind.Struct { item.id } else { NONE }
+                    if s != NONE {
+                        self.set(base, Res.Module(m))
+                        self.set(e, Res.Struct(s))
+                        return s
+                    }
+                }
+                return NONE
+            }
+            .Name(name) => {
+                if !self.isNone(self.lookup(name)) { return NONE }
+                var s = if self.ast.str(name) == "Self" { self.currentStruct } else { self.findStruct(name) }
+                if s == NONE {
+                    if let item = self.findItem(name) {
+                        if item.kind == ItemKind.TypeAlias { s = self.aliasStruct(item) }
+                    }
+                }
+                if s != NONE { self.set(e, Res.Struct(s)) }
+                return s
+            }
+            _ => return NONE,
+        }
+    }
+
+    // The struct a type alias names (`Table` in `Table.new()`, for `type Table = Map[string, i32]`:
+    // Map, its type arguments found from where the value goes), else NONE.
+    function aliasStruct(mut self, item: Item): u32 {
+        let r = self.resolveAlias(item.id, item.home)
+        let target = self.ast.typeAliases.at(item.id as usize).target
+        if self.ast.typeExpr(target).kind != TypeKind.Named { return NONE }
+        match self.hir.types.at(target as usize) {
+            .Struct(s) => return s,
+            _ => return NONE,
+        }
+    }
+
+    // `Pair[i32, f64]` in `Pair[i32, f64].new()`: the generic struct, else NONE.
+    function genericTypeName(mut self, e: u32): u32 {
+        match self.ast.expr(e).node {
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                if index == NONE || lo != NONE || hi != NONE { return NONE }
+                let s = self.typeNameStruct(base)
+                if s == NONE { return NONE }
+                let params = self.ast.structs.at(s as usize).typeParams.count
+                if params == 0 { return NONE }
+                var bad = isError(self.exprToType(index))
+                for m in self.ast.idsOf(more) {
+                    if isError(self.exprToType(m)) { bad = true }
+                }
+                if bad { return s }
+                let given = more.count + 1
+                if given != params {
+                    self.error(self.ast.span(e), "`{self.ast.str(self.ast.structs.at(s as usize).name)}` takes {params} type arguments, but {given} were given")
+                }
+                return s
+            }
+            _ => return NONE,
+        }
+    }
+
+    // A type written as an expression: `i32` in `max[i32](a, b)`.
+    function exprToType(mut self, e: u32): Res {
+        let x = self.ast.expr(e)
+        match x.node {
+            .Name(name) => {
+                let r = self.resolveNamed(x.span, name, 0, x.span, Range { start: 0, count: 0 })
+                self.set(e, r)
+                return r
+            }
+            .Unary(op, operand) => {
+                if op == UnaryOp.Ref || op == UnaryOp.RefMut { return self.exprToType(operand) }
+            }
+            // `Pair[i32, f64]` in `sizeOf[Pair[i32, f64]]()`
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                let s = self.genericTypeName(e)
+                if s != NONE { return Res.Struct(s) }
+            }
+            _ => {}
+        }
+        self.error(x.span, "expected a type here")
+        self.help("write a type name, e.g. `max[i32](a, b)`; let the compiler infer other types")
+        return Res.Error
+    }
+
+    // `base.name` used as a value (not called).
+    function field(mut self, e: u32, base: u32, name: u32, nameSpan: Span) {
+        if base == NONE { return } // `.Red`: its enum comes from the expected type
+        let span = self.ast.span(e)
+        let n = self.ast.str(name)
+        let m = self.moduleNamedExpr(base)
+        if m != NONE { // `config.SIZE`
+            self.set(base, Res.Module(m))
+            let mn = self.ast.str(self.program.modules.items()[m as usize].name)
+            if let item = self.findIn(m, name, nameSpan, true) {
+                match item.kind {
+                    .Const => self.set(e, Res.Const(item.id)),
+                    .Function => self.error(span, "function `{mn}.{n}` must be called: `{mn}.{n}(...)`"),
+                    .Struct => {
+                        self.error(span, "`{mn}.{n}` is a type, not a value")
+                        self.help("create a value with `{mn}.{n} {{ ... }}` or call one of its functions, e.g. `{mn}.{n}.new(...)`")
+                    }
+                    _ => self.error(span, "`{mn}.{n}` is a {itemKindText(item.kind)}, not a value"),
+                }
+            }
+            return
+        }
+        var s = self.typeNameStruct(base)
+        if s == NONE { s = self.genericTypeName(base) }
+        if s != NONE {
+            let sd = self.ast.structs.at(s as usize)
+            if sd.isEnum && (self.findVariant(s, name) != NONE || self.findMethod(s, name) == NONE) {
+                // `Color.Red`
+                self.variantValue(e, s, name, nameSpan, false, Range { start: 0, count: 0 })
+                return
+            }
+            let sn = self.ast.str(sd.name)
+            if self.findMethod(s, name) != NONE {
+                self.error(span, "`{sn}.{n}` is a function; call it: `{sn}.{n}(...)`")
+            } else {
+                self.error(nameSpan, "`{sn}` has no function `{n}`")
+            }
+            return
+        }
+        self.expr(base) // a field of a value: types decide
+    }
+
+    // `Color.Red` or `Shape.Circle(2.0)` (with `args` if called).
+    function variantValue(mut self, e: u32, s: u32, name: u32, nameSpan: Span, called: bool, args: Range) {
+        let v = self.findVariant(s, name)
+        if v == NONE {
+            if called { self.exprs(args) }
+            self.error(nameSpan, "enum `{self.ast.str(self.ast.structs.at(s as usize).name)}` has no variant `{self.ast.str(name)}`")
+            if self.ast.structs.at(s as usize).variants.count > 0 {
+                var list = self.variantList(s)
+                self.help("its variants are: {list.text()}")
+            }
+            return
+        }
+        self.set(e, Res.Variant(v))
+        if called { self.exprs(args) }
+    }
+
+    function structLit(mut self, typeName: u32, fields: Range) {
+        let t = self.ast.typeExpr(typeName)
+        var done = false
+        if t.kind == TypeKind.Named && t.args.count == 0 && self.lookupTypeParam(t.name) == NONE {
+            var gs = NONE
+            if t.module == 0 {
+                gs = self.findStruct(t.name)
+            } else {
+                let m = self.moduleNamed(t.module)
+                if m != NONE {
+                    if let item = self.findIn(m, t.name, t.span, false) {
+                        if item.kind == ItemKind.Struct { gs = item.id }
+                    }
+                }
+            }
+            if gs != NONE && self.ast.structs.at(gs as usize).typeParams.count > 0 {
+                // `Pair { a: 1, b: 2.0 }`: the type arguments come from the fields.
+                self.hir.types.set(typeName as usize, Res.Struct(gs))
+                done = true
+            }
+        }
+        if !done { self.resolveType(typeName) }
+        for k in 0..fields.count { self.expr(self.ast.fieldInits.at((fields.start + k) as usize).value) }
+    }
+
+    function call(mut self, callee: u32, args: Range) {
+        let c = self.ast.expr(callee)
+        match c.node {
+            .Field(base, name, nameSpan) => {
+                self.methodCall(callee, base, name, nameSpan, args)
+                return
+            }
+            _ => {}
+        }
+        var target = callee
+        // `max[i32](a, b)`: a generic function with its type arguments written.
+        match c.node {
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                if index != NONE && lo == NONE && hi == NONE {
+                    var gf = NONE
+                    var viaModule = NONE
+                    match self.ast.expr(base).node {
+                        .Name(name) => {
+                            if self.isNone(self.lookup(name)) { gf = self.findFunction(name) }
+                        }
+                        .Field(fb, fname, fspan) => { // `util.max[i32]`
+                            if fb != NONE {
+                                let m = self.moduleNamedExpr(fb)
+                                if m != NONE {
+                                    if let item = self.findIn(m, fname, fspan, false) {
+                                        if item.kind == ItemKind.Function {
+                                            gf = item.id
+                                            viaModule = m
+                                            self.set(fb, Res.Module(m))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if gf != NONE {
+                        self.exprToType(index)
+                        for m in self.ast.idsOf(more) { self.exprToType(m) }
+                        target = base
+                        if viaModule != NONE {
+                            self.set(base, Res.Function(gf))
+                            self.exprs(args)
+                            return
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let t = self.ast.expr(target)
+        match t.node {
+            .Name(name) => {
+                let n = self.ast.str(name)
+                let found = self.lookup(name)
+                match found {
+                    .Local(v) => { // a function value: its type is checked
+                        self.name(target, name)
+                        self.exprs(args)
+                        return
+                    }
+                    .Const(k) => {
+                        self.exprs(args)
+                        self.error(t.span, "`{n}` is a constant, not a function")
+                        return
+                    }
+                    _ => {}
+                }
+                let f = self.findFunction(name)
+                if f != NONE {
+                    self.set(target, Res.Function(f))
+                    self.exprs(args)
+                    return
+                }
+                self.exprs(args)
+                self.set(target, Res.Error)
+                let s = self.typeNameStruct(target)
+                if s != NONE {
+                    if self.ast.structs.at(s as usize).isEnum {
+                        self.error(t.span, "`{n}` is an enum, not a function")
+                        if self.ast.structs.at(s as usize).variants.count > 0 {
+                            var list = self.variantList(s)
+                            self.help("build a value with one of its variants: {list.text()}")
+                        }
+                    } else {
+                        self.error(t.span, "`{n}` is a struct, not a function")
+                        var list = self.fieldList(s)
+                        self.help("create a value with `{n} {{ {list.text()} }}`")
+                    }
+                } else if self.moduleNamed(name) != NONE {
+                    self.error(t.span, "`{n}` is a module, not a function")
+                    self.help("call one of its functions: `{n}.name(...)`")
+                } else {
+                    self.error(t.span, "cannot find function `{n}`")
+                }
+            }
+            _ => { // a function value (its type is checked)
+                self.expr(target)
+                self.exprs(args)
+            }
+        }
+    }
+
+    // `base.name(args)`.
+    function methodCall(mut self, callee: u32, base: u32, name: u32, nameSpan: Span, args: Range) {
+        if base == NONE { // `.Circle(1.0)`: its enum comes from the expected type
+            self.exprs(args)
+            return
+        }
+        let span = self.ast.span(callee)
+        let n = self.ast.str(name)
+        let m = self.moduleNamedExpr(base)
+        if m != NONE { // `geometry.area(c)`
+            self.set(base, Res.Module(m))
+            let mn = self.ast.str(self.program.modules.items()[m as usize].name)
+            let found = self.findIn(m, name, nameSpan, true)
+            if let item = found {
+                if item.kind == ItemKind.Function {
+                    self.set(callee, Res.Function(item.id))
+                    self.exprs(args)
+                    return
+                }
+            }
+            self.exprs(args)
+            if let item = found {
+                if item.kind == ItemKind.Struct {
+                    let what = if self.ast.structs.at(item.id as usize).isEnum { "enum" } else { "struct" }
+                    self.error(span, "`{mn}.{n}` is a {what}, not a function")
+                    self.help("create a value with `{mn}.{n} {{ ... }}`")
+                } else {
+                    self.error(span, "`{mn}.{n}` is a {itemKindText(item.kind)}, not a function")
+                }
+            }
+            return
+        }
+        var s = self.typeNameStruct(base)
+        if s == NONE { s = self.genericTypeName(base) }
+        if s != NONE {
+            let sd = self.ast.structs.at(s as usize)
+            if sd.isEnum && (self.findVariant(s, name) != NONE || self.findMethod(s, name) == NONE) {
+                self.variantValue(callee, s, name, nameSpan, true, args) // `Shape.Circle(2.0)`
+                return
+            }
+            let sn = self.ast.str(sd.name)
+            let f = self.findMethod(s, name)
+            if f == NONE {
+                self.exprs(args)
+                self.error(nameSpan, "`{sn}` has no function `{n}`")
+                if self.findField(s, name) { self.note("`{n}` is a field of each `{sn}` value") }
+                return
+            }
+            let fd = self.ast.functions.at(f as usize)
+            let home = self.hir.fnModule.at(f as usize)
+            if !self.memberVisible(home, fd.isPublic) {
+                var mt = self.moduleText(home)
+                self.error(nameSpan, "function `{n}` of `{sn}` is private to {mt.text()}")
+                var h = self.privacyHelp(home, "mark it `public` to use it from other files")
+                self.help(h.text())
+            }
+            self.set(callee, Res.Function(f))
+            self.exprs(args)
+            return
+        }
+        self.expr(base) // a method of a value: types decide
+        self.exprs(args)
+    }
+
+    // ---- patterns ----------------------------------------------------------------------------
+
+    // Declares the names pattern `p` binds. `shared`: in the 2nd, 3rd, ... alternative of
+    // `a | b`, the names the first one bound (`hasShared`).
+    function pattern(mut self, p: u32, bound: &mut List[u32], shared: &List[u32], hasShared: bool) {
+        let pt = self.ast.pattern(p)
+        match pt.kind {
+            .Wild => { return }
+            .Bind => {
+                let name = self.ast.local(pt.local).name
+                match self.lookup(name) {
+                    .Const(c) => { // a constant: compare with its value
+                        self.hir.patterns.set(p as usize, Res.Const(c))
+                        if self.ast.consts.at(c as usize).isStatic {
+                            self.error(pt.span, "a static cannot be a pattern: its value changes")
+                            self.help("compare with `==` instead")
+                            return
+                        }
+                        self.patternValue(pt.lo)
+                        return
+                    }
+                    _ => {}
+                }
+                let n = self.ast.str(name)
+                if hasShared { // a later alternative of `|`: the same variable as in the first
+                    for first in shared {
+                        if self.ast.local(first).name != name { continue }
+                        self.hir.patterns.set(p as usize, Res.Local(first))
+                        bound.push(first)
+                        return
+                    }
+                    self.error(pt.span, "`{n}` is not named in the first alternative of `|`")
+                    self.help("every alternative must name the same variables")
+                    return
+                }
+                for other in bound {
+                    if self.ast.local(other).name == name {
+                        self.error(pt.span, "`{n}` is bound more than once in this pattern")
+                    }
+                }
+                bound.push(pt.local)
+                self.declareLocal(pt.local)
+                self.hir.patterns.set(p as usize, Res.Local(pt.local))
+            }
+            .Or => {
+                let alts = self.ast.idsOf(pt.args)
+                // `|` inside a later alternative: names come from the outer first one
+                if hasShared {
+                    for alt in alts { self.pattern(alt, bound, shared, true) }
+                    return
+                }
+                var first: List[u32] = List.new()
+                for i, alt in alts {
+                    var mine: List[u32] = List.new()
+                    self.pattern(alt, &mut mine, &first, i > 0)
+                    if i == 0 {
+                        first = mine
+                        continue
+                    }
+                    for v in first {
+                        var named = false
+                        for x in mine {
+                            if x == v { named = true }
+                        }
+                        if !named {
+                            self.error(self.ast.pattern(alt).span, "`{self.ast.str(self.ast.local(v).name)}` is not named in this alternative")
+                            self.help("every alternative of `|` must name the same variables")
+                        }
+                    }
+                }
+                for v in first {
+                    let lv = self.ast.local(v)
+                    for other in bound {
+                        if self.ast.local(other).name == lv.name {
+                            self.error(lv.span, "`{self.ast.str(lv.name)}` is bound more than once in this pattern")
+                        }
+                    }
+                    bound.push(v)
+                }
+            }
+            .Variant => {
+                if pt.typeName != NONE {
+                    let t = self.ast.typeExpr(pt.typeName)
+                    var named = false
+                    if t.kind == TypeKind.Named && t.args.count == 0 && t.module == 0 {
+                        // `Tree.Leaf` for a value of type Tree[i32]: the arguments are the value's.
+                        let gs = self.findStruct(t.name)
+                        if gs != NONE && self.ast.structs.at(gs as usize).typeParams.count > 0 && self.lookupTypeParam(t.name) == NONE {
+                            self.hir.types.set(pt.typeName as usize, Res.Struct(gs))
+                            named = true
+                        }
+                    }
+                    if !named {
+                        let r = self.resolveType(pt.typeName)
+                        var isEnum = true
+                        match r {
+                            .Error => { return }
+                            .Struct(s) => isEnum = self.ast.structs.at(s as usize).isEnum,
+                            .Builtin(_) | .TypeParam(_) => isEnum = false,
+                            .SelfType => {
+                                isEnum = self.currentStruct != NONE && self.ast.structs.at(self.currentStruct as usize).isEnum
+                                if !isEnum && !self.hasSelf && self.currentStruct != NONE {
+                                    self.error(t.span, "`{self.ast.str(self.ast.structs.at(self.currentStruct as usize).name)}` is not an enum")
+                                }
+                                if !isEnum { return }
+                            }
+                            _ => {}
+                        }
+                        if !isEnum {
+                            if let tn = self.typeName(pt.typeName) {
+                                self.error(t.span, "`{tn.text()}` is not an enum")
+                            }
+                            return
+                        }
+                    }
+                }
+                for a in self.ast.idsOf(pt.args) { self.pattern(a, bound, shared, hasShared) }
+            }
+            .Literal => self.patternValue(pt.lo),
+            .Range => {
+                self.patternValue(pt.lo)
+                self.patternValue(pt.hi)
+            }
+        }
+    }
+
+    // A value in a pattern, compared with the matched value.
+    function patternValue(mut self, x: u32) {
+        if x == NONE { return }
+        match self.ast.expr(x).node {
+            .StrLit(_) => self.error(self.ast.span(x), "text patterns are not supported yet"),
+            .FloatLit(_, _, _) => {
+                self.error(self.ast.span(x), "float patterns are not allowed")
+                self.help("compare floats with `if` instead")
+            }
+            _ => self.expr(x),
+        }
+    }
+}

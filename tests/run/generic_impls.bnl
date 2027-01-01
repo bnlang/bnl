@@ -1,0 +1,50 @@
+// exit: 0
+// Generic `implement` blocks.
+interface Describe {
+    function describe(self): string
+}
+
+implement Describe for i32 {
+    function describe(self): string { return "int {*self}" }
+}
+
+implement Describe for bool {
+    function describe(self): string { return if *self { string.from("yes") } else { string.from("no") } }
+}
+
+struct Pair[A, B] {
+    first: A
+    second: B
+}
+
+implement[A: Describe, B: Describe] Describe for Pair[A, B] {
+    function describe(self): string {
+        let a = self.first.describe()
+        let b = self.second.describe()
+        return "({a.text()}, {b.text()})"
+    }
+}
+
+struct Wrap[T] {
+    value: T
+}
+
+implement[T: Describe] Describe for Wrap[T] {
+    function describe(self): string {
+        let inner = self.value.describe()
+        return "wrap {inner.text()}"
+    }
+}
+
+function show[T: Describe](x: &T) {
+    let d = x.describe()
+    println(d.text())
+}
+
+function main() {
+    let p = Pair { first: 7i32, second: true }
+    println(p.describe().text())
+    show(&p)
+    let w = Wrap { value: Pair { first: 1i32, second: Wrap { value: false } } }
+    show(&w)
+}

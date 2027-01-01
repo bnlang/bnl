@@ -1,0 +1,19 @@
+// exit: 42
+// `&mut x` where `*mut T` is wanted, `&x` for `*const T`, `*mut T` for `*const T`: making a
+// raw pointer is safe (as for C functions that write through a pointer); using it is not.
+
+function setTo(out: *mut i32, value: i32) {
+    unsafe { *out = value }
+}
+
+function read(p: *const i32): i32 {
+    unsafe { return *p }
+}
+
+function main(): i32 {
+    var x = 0
+    setTo(&mut x, 40)
+    let p: *mut i32 = &mut x
+    let q: *const i32 = p
+    return read(&x) + read(q) - 40 + 2
+}

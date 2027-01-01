@@ -1,0 +1,474 @@
+// exit: 0
+// core.asn1, core.pem, core.x509 and std.certs: reading certificates, and checking chains
+// made for the test (with OpenSSL): names, wildcards, IP addresses, dates, CAs,
+// path lengths, key usages, critical extensions, name constraints, RSA-PSS, P-521, SHA-1,
+// changed signatures and an impostor CA; then Mozilla's roots built into Bnlang.
+
+import alloc.list { List }
+import core.encoding { toHex }
+import core.asn1
+import core.pem
+import core.x509 { Certificate, Pool, Options, Purpose }
+import core.x509
+import std.certs
+import std.certs.mozilla
+
+function cert(p: &str): Certificate { return Certificate.fromPem(p) or err { panic("bad test certificate: {err.message}") } }
+
+function now(): i64 { return asn1.unixSeconds(2030, 6, 1) }
+
+// verify, printed as "ok" or the reason
+function check(what: &str, leaf: &str, inter: &[]&str, roots: &[]&str, host: &str) {
+    var pool = Pool.new()
+    for p in inter { pool.add(cert(p)) }
+    var trusted = Pool.new()
+    for p in roots { trusted.add(cert(p)) }
+    let l = cert(leaf)
+    x509.verify(&l, &pool, &trusted, &Options.server(host, now())) or err {
+        println("{what}: {err.message}")
+        return
+    }
+    println("{what}: ok")
+}
+
+function reading(): ! {
+    let leaf = cert(LEAF)
+    println("subject {leaf.subject}")
+    println("issuer {leaf.issuer}")
+    println("common name {leaf.subject.commonName() != null} version {leaf.version} serial {toHex(leaf.serial.items())}")
+    println("valid {leaf.notBefore} .. {leaf.notAfter} now {leaf.isValidAt(now())}")
+    println("key {leaf.keyKind == x509.KeyKind.EcP256} {leaf.keyBytes().len()} bytes, ca {leaf.isCa}")
+    for n in leaf.dnsNames { println("  dns {n}") }
+    for h in ["example.test", "EXAMPLE.test.", "a.wild.test", "wild.test", "a.b.wild.test", "127.0.0.1", "::1", "[::1]", "0:0:0:0:0:0:0:1",
+              "127.0.0.2", "other.test", ".wild.test"] {
+        println("  {h} -> {leaf.matchesHost(h)}")
+    }
+    let inter = cert(INTER)
+    println("intermediate: ca {inter.isCa} path length {inter.pathLength} key {inter.keyKind == x509.KeyKind.Rsa} signed by root {inter.isSignedBy(&cert(ROOT))}")
+    println("leaf signed by intermediate {leaf.isSignedBy(&inter)}, by root {leaf.isSignedBy(&cert(ROOT))}")
+    println("fingerprint {toHex(&leaf.fingerprint()).text().len()} hex digits")
+    // PEM both ways
+    let again = pem.encode("CERTIFICATE", leaf.der())
+    let back = Certificate.fromPem(again.text())?
+    println("pem round trip {toHex(&back.fingerprint()).text() == toHex(&leaf.fingerprint()).text()}")
+    // broken DER
+    var der: List[u8] = List.new()
+    der.pushAll(leaf.der())
+    der.set(1, 0x83) // a length that is not minimal / too long
+    Certificate.fromDer(der.items()) or err { println("broken: {err.message}") }
+    Certificate.fromDer(&leaf.der()[0..100]) or err { println("cut: {err.message}") }
+    Certificate.fromPem("no pem here") or err { println("no pem: {err.message}") }
+    pem.decode("-----BEGIN CERTIFICATE-----\nAAAA\n") or err { println("open block: {err.message}") }
+}
+
+function chains() {
+    let i: [1]&str = [INTER]
+    let r: [1]&str = [ROOT]
+    let none: [0]&str = []
+    check("leaf", LEAF, &i, &r, "example.test")
+    check("wildcard", LEAF, &i, &r, "www.wild.test")
+    check("IP address", LEAF, &i, &r, "127.0.0.1")
+    check("IPv6 address", LEAF, &i, &r, "::1")
+    check("no host check", LEAF, &i, &r, "")
+    check("other name", LEAF, &i, &r, "other.test")
+    check("two labels under a wildcard", LEAF, &i, &r, "a.b.wild.test")
+    check("other IP", LEAF, &i, &r, "10.0.0.1")
+    check("no names", NONAME, &i, &r, "noname.test")
+    check("expired", EXPIRED, &i, &r, "old.test")
+    check("not yet valid", FUTURE, &i, &r, "future.test")
+    check("no intermediate", LEAF, &none, &r, "example.test")
+    check("no root", LEAF, &i, &none, "example.test")
+    check("intermediate as root", LEAF, &none, &i, "example.test")
+    check("client certificate", CLIENT, &i, &r, "client.test")
+    check("unknown critical extension", CRITICAL, &i, &r, "critical.test")
+    check("signed with RSA-PSS", PSS, &i, &r, "pss.test")
+    check("signed with SHA-1", SHA1, &i, &r, "sha1.test")
+    let notCa: [1]&str = [NOT_CA]
+    check("issuer not a CA", UNDER_NOT_CA, &notCa, &r, "under.test")
+    let deep: [2]&str = [INTER2, INTER]
+    check("path length", DEEP, &deep, &r, "deep.test")
+    let nc: [1]&str = [NC]
+    check("name constraints: permitted", NC_GOOD, &nc, &r, "x.good.test")
+    check("name constraints: outside", NC_EVIL, &nc, &r, "evil.test")
+    check("name constraints: excluded", NC_EXCLUDED, &nc, &r, "a.bad.good.test")
+    let impostorFirst: [2]&str = [IMPOSTOR, INTER]
+    check("impostor first", LEAF, &impostorFirst, &r, "example.test")
+    let impostorOnly: [1]&str = [IMPOSTOR]
+    check("impostor only", LEAF, &impostorOnly, &r, "example.test")
+    let big: [1]&str = [BIG]
+    check("P-521 root", BIG_LEAF, &none, &big, "big.test")
+    let own: [1]&str = [SELF]
+    check("self-signed, trusted", SELF, &none, &own, "self.test")
+    check("self-signed, not trusted", SELF, &none, &r, "self.test")
+    // a changed signature
+    let leaf = cert(LEAF)
+    var der: List[u8] = List.new()
+    der.pushAll(leaf.der())
+    let last = der.len() - 1
+    der.set(last, der.items()[last] ^ 1)
+    let changed = Certificate.fromDer(der.items()) or err { panic("{err.message}") }
+    var pool = Pool.new()
+    pool.add(cert(INTER))
+    var trusted = Pool.new()
+    trusted.add(cert(ROOT))
+    x509.verify(&changed, &pool, &trusted, &Options.server("example.test", now())) or err { println("changed signature: {err.message}") }
+    // any purpose
+    let c = cert(CLIENT)
+    var options = Options.server("client.test", now())
+    options.purpose = Purpose.ClientAuth
+    x509.verify(&c, &pool, &trusted, &options) or err {
+        println("as a client: {err.message}")
+        return
+    }
+    println("as a client: ok")
+}
+
+function roots(): ! {
+    let m = certs.builtIn()
+    var selfSigned = 0
+    var rsa = 0
+    var ec = 0
+    for c in m {
+        if c.isSignedBy(c) { selfSigned += 1 }
+        if c.keyKind == x509.KeyKind.Rsa { rsa += 1 } else { ec += 1 }
+    }
+    println("mozilla: {m.len()} of {mozilla.COUNT} read, {selfSigned} self-signatures checked (the rest are SHA-1), {rsa} RSA, {ec} EC")
+    let system = certs.roots()
+    println("system roots: {system.len() > 0}")
+}
+
+function main(): ! {
+    reading()?
+    chains()
+    roots()?
+}
+
+// made by the test generator (with OpenSSL)
+const ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBvTCCAUSgAwIBAgICA+kwCgYIKoZIzj0EAwMwNzELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlUZXN0IFJvb3QwHhcNMjUwMTAx
+MDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA3MQswCQYDVQQGEwJCRDEUMBIGA1UECgwL
+Qm5sYW5nIFRlc3QxEjAQBgNVBAMMCVRlc3QgUm9vdDB2MBAGByqGSM49AgEGBSuB
+BAAiA2IABOGO3y+ZtMaaTuOkEaxAXrA6VJMffyaGnj886FmjvBtIpqO8OiLJBB4C
+IMZm73vFEMS7u86v/b6bw1GVnQKoDi3QfacaxslbAIrmTy28dnTIrcdlitlWAn9B
+bzeuS+rEHqMjMCEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYwCgYI
+KoZIzj0EAwMDZwAwZAIwU+WhZ3hRkd5HinU1CATo9QJXsq9qfrbxJ6vSNH7a2Dwt
+ng21z26Wal9G806myKOfAjAVyOXNIoahdX6N86RDaqx5XrTUFxGVdpmhyS930kIm
+mK0tEAYDRG4DCWok6JIJ/uY=
+-----END CERTIFICATE-----
+"
+const INTER: &str = "-----BEGIN CERTIFICATE-----
+MIICjTCCAhKgAwIBAgICA+owCgYIKoZIzj0EAwMwNzELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlUZXN0IFJvb3QwHhcNMjUwMTAx
+MDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA/MQswCQYDVQQGEwJCRDEUMBIGA1UECgwL
+Qm5sYW5nIFRlc3QxGjAYBgNVBAMMEVRlc3QgSW50ZXJtZWRpYXRlMIIBIjANBgkq
+hkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyoiQ3NU355Em9W5T+PpRPICAsu2u1Oq7
+HaOU0XtTgc2Ixvty1WcW6pjyT96cHHFh3IvjIIT0+M9QfAPAZZZX1KtPRbXnhtZi
+/ms2b4nGu8j/p4N1Tn7cbMfLQi4aqJAPGIOw/20pFs7jmqOdyuhVzQNmPJvYQp1H
+o+l3Yffu9ToHl75ouB76vH7avRqJ4AYOZjl8INLGmjPVtidyyLz+3U04b7jvwiF5
+DzhWpBrzjAfu6RFIuWB8nhIeLJAb2cT4M89E/F2ohB4UK+ZbRaOHNrOhYepkuRqg
+lzKajIaibGdVwxUHrmSsFHDb5vubE2Jm07ZXOC3v67GCM1m0ZqWoaQIDAQABozsw
+OTASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBhjATBgNVHSUEDDAK
+BggrBgEFBQcDATAKBggqhkjOPQQDAwNpADBmAjEAt0REptq2pAJlwupI+cedkNw9
+M5DXZT63EkQUdd/Wyoeu+T/heAZlE9xRdVkFZZwJAjEAjWClie0EKGyIFg41rTzF
++LMxEsoo7NhEKFT6M9tHqLoYNSa/Whj8mnGVNo5vZSg8
+-----END CERTIFICATE-----
+"
+const LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIICnTCCAYWgAwIBAgICA+swDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDoxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEVMBMGA1UEAwwMZXhhbXBsZS50ZXN0MFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPOA0m0cuykYyyZPNpe5UJ4ULg2dJf8rP
+gdJgYr8ciMyehZ34B7AXVbKEqDS+R7Qc9jf8iY7o9A94BGg5y4R0d6NzMHEwDAYD
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBsAwPAYDVR0RBDUwM4IMZXhhbXBsZS50
+ZXN0ggsqLndpbGQudGVzdIcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATATBgNVHSUE
+DDAKBggrBgEFBQcDATANBgkqhkiG9w0BAQsFAAOCAQEAChQclno8yEqU7zRO/67a
+KwnLGaXo1Qwpk9Eska41h/+Vzny570V72Eci98c2S4p/dTPoog9li6mjIFDfAaLt
+ZPrLQGRdeiDEKXftyfn53f4Ufno54ocM++rSLVRkiN5ugSIQwy+dL6ROGujwfTts
+fu+bczA4/0qvHy0BX9DegrJsMFo7Xqf+NlC/osFt0SWcz5mlb1Nf+eOUc3sbCIkt
+PbST/DMp7PpFnfHIqDTVOG+mz1RE44P1Btaxahv1nhJdrpwnWN0r/MFFJilPBHlv
+eu0wG7ahm57QE8MRUdqn4K5ij35QOKVi/4u6+w3rGbkf4VVhcf+hT3NQOoi5L9do
+QA==
+-----END CERTIFICATE-----
+"
+const EXPIRED: &str = "-----BEGIN CERTIFICATE-----
+MIICcDCCAVigAwIBAgICA+wwDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yMDAxMDEwMDAwMDBaFw0yMTAxMDEwMDAwMDBaMDYxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDERMA8GA1UEAwwIb2xkLnRlc3QwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAQ84DSbRy7KRjLJk82l7lQnhQuDZ0l/ys+B0mBi
+vxyIzJ6FnfgHsBdVsoSoNL5HtBz2N/yJjuj0D3gEaDnLhHR3o0owSDAMBgNVHRMB
+Af8EAjAAMA4GA1UdDwEB/wQEAwIGwDATBgNVHREEDDAKgghvbGQudGVzdDATBgNV
+HSUEDDAKBggrBgEFBQcDATANBgkqhkiG9w0BAQsFAAOCAQEAJVlQTCSQVCqVKlok
+zT1V7+vCE4KV2xkaVzaNVVYtL6AKcapwJ7/6YTvIsmb3x3HASulDjz5gOwdXdLFZ
+EYjJM76HhGcWOpESR67D2GifahpvjYINYxGYE/6Bw8sxVri+Z7eirgamtpklMBms
+D9wM/XPnWlNPP3EIWsW6qmwg2bPQttIAeYolHPswuYl87kUPGkXJAPhnLT81rCww
+GBnK9pM0uMUltGIdDtzg6sR5UFUgm6rrqkC2nfx1zQ2xlAXbHpJwkq1Heh824ZfZ
+RY7mmLt46a3m2DtSHbmHsAZ7eOSfbU4+txGuyzDQY+5EVpF+Jz0zoFHviPWdYdTv
+9oSFdg==
+-----END CERTIFICATE-----
+"
+const FUTURE: &str = "-----BEGIN CERTIFICATE-----
+MIICdjCCAV6gAwIBAgICA+0wDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0zNDAxMDEwMDAwMDBaFw0zNjAxMDEwMDAwMDBaMDkxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEUMBIGA1UEAwwLZnV0dXJlLnRlc3QwWTAT
+BgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ84DSbRy7KRjLJk82l7lQnhQuDZ0l/ys+B
+0mBivxyIzJ6FnfgHsBdVsoSoNL5HtBz2N/yJjuj0D3gEaDnLhHR3o00wSzAMBgNV
+HRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIGwDAWBgNVHREEDzANggtmdXR1cmUudGVz
+dDATBgNVHSUEDDAKBggrBgEFBQcDATANBgkqhkiG9w0BAQsFAAOCAQEAb/g1laVp
+0xqEv+pvDYI0u9Harocx+6Yf2UqYnP02cAFmjK69O9eMjtPsqTL0SghXuKy+jE15
+mhIwNLW84D3cKv0uTe4OG9GCs2kZCvWJn+kcmi0tagOQqAmmM9/nTQkiZZG/olLE
+8lggkMPGznnJOf4TKpt3PIvEza7yQAicYAzrcrYDgF+mQuXWejPhcq1QDyKn5K1y
+RPQzmp7HhNifk6D5wlp2HDviETHqRkjlM37TSbJxik0841KLu9CjOw8RmCCItasH
+mvlm6Kn6i6pgXN/5uuzOgOlsedaCVD1vZtcWwRHtGgsO77V4QF9h7XH1LvA9UoaK
+MOaFx6zqUAzAvg==
+-----END CERTIFICATE-----
+"
+const CLIENT: &str = "-----BEGIN CERTIFICATE-----
+MIICdjCCAV6gAwIBAgICA+4wDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDkxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEUMBIGA1UEAwwLY2xpZW50LnRlc3QwWTAT
+BgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ84DSbRy7KRjLJk82l7lQnhQuDZ0l/ys+B
+0mBivxyIzJ6FnfgHsBdVsoSoNL5HtBz2N/yJjuj0D3gEaDnLhHR3o00wSzAMBgNV
+HRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIGwDAWBgNVHREEDzANggtjbGllbnQudGVz
+dDATBgNVHSUEDDAKBggrBgEFBQcDAjANBgkqhkiG9w0BAQsFAAOCAQEARE2LBF3/
+4rfkUocL5QtFa/rXRu+RKp+yMVY9uPX8B3OcWibwbho0xXhTetHUaw/ebXL8fCzp
+F2gM5FunxGtJ8CtZS0GOhvD9cYMgrcLm55T49NcFIV7RRoZnlfYLaSUVHDXBX8km
+HmW5iykRm81lFKofgxCaSCAtfUnzXHnYKj3+bD/lq1jTbYQYvs4mL28Jkb5diQFR
+aKjChuSU8xpCDr57qHZ5w+ELIK20nJ23uVJRArjExARoVSlUuDIo/dIuhntwPjiO
+VETcbi2H0z1aMt9ADKlYsm9aZi6H+VdRIK/le2SBwQPiSIZ9/2BiLyk+uI0rQJEp
+f+KolsJXYPXq6w==
+-----END CERTIFICATE-----
+"
+const CRITICAL: &str = "-----BEGIN CERTIFICATE-----
+MIICjjCCAXagAwIBAgICA+8wDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDsxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEWMBQGA1UEAwwNY3JpdGljYWwudGVzdDBZ
+MBMGByqGSM49AgEGCCqGSM49AwEHA0IABDzgNJtHLspGMsmTzaXuVCeFC4NnSX/K
+z4HSYGK/HIjMnoWd+AewF1WyhKg0vke0HPY3/ImO6PQPeARoOcuEdHejYzBhMAwG
+A1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgbAMBgGA1UdEQQRMA+CDWNyaXRpY2Fs
+LnRlc3QwEwYDVR0lBAwwCgYIKwYBBQUHAwEwEgYJKwYBBAGGjR8BAQH/BAIFADAN
+BgkqhkiG9w0BAQsFAAOCAQEAHEqXWRGYtAdeQWUVT79LPYjUbxZFuAZlZ7q7jtQC
+fosBuQvPrLeCqaaUgbYQe/ZKowXmbeJGjwrFfUyyE730pB7E6YDDWW6G/+jCCgA/
+3bu0091hhGwKGPquoiIuKW4bFkDvIYJOZnJVUoFTTw++Olpfa/f6sSci8nGxPyAg
+/LmqdQUcqaL0bJ67o6pd2ZCItC9fltjNkcbuOW8HqfENTpJclhm2bAPIDf0c0RKv
++5t7JxN5oWYo1Y9HjzM55Y38VGs2sVkvRbfoAshv1SSzHXAEbGDljf+PAlj1v1e7
+iwY9F9P4td+5OFXAc1qWyYjhyZqyT5QMBcEhlwxrAyhERA==
+-----END CERTIFICATE-----
+"
+const PSS: &str = "-----BEGIN CERTIFICATE-----
+MIIC2DCCAYygAwIBAgICA/AwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEF
+AKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgMD8xCzAJBgNVBAYT
+AkJEMRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEaMBgGA1UEAwwRVGVzdCBJbnRlcm1l
+ZGlhdGUwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA2MQswCQYDVQQG
+EwJCRDEUMBIGA1UECgwLQm5sYW5nIFRlc3QxETAPBgNVBAMMCHBzcy50ZXN0MFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPOA0m0cuykYyyZPNpe5UJ4ULg2dJf8rP
+gdJgYr8ciMyehZ34B7AXVbKEqDS+R7Qc9jf8iY7o9A94BGg5y4R0d6NKMEgwDAYD
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBsAwEwYDVR0RBAwwCoIIcHNzLnRlc3Qw
+EwYDVR0lBAwwCgYIKwYBBQUHAwEwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQME
+AgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgA4IBAQBNonau
+58bf4EV/SAC9CL4Xe69MikxW6mu4jpswAK/RGrVKPun3nsrkp4jKut42gu61xMYZ
+HW8NCrpX/E0DX13AshhyPHpMP784KyoQLna3nrIYiiSXn32cvBQZcptD9Y7tP19u
+M6NP3wetzBTVXe8XIg2G8unao3StEzDST+htiDQygY4b8+QmX1KgZcVG3Sya0U2K
+7L5Y5RAaOuHNUjPrMXXkyzewanx4T1Vt6t7hFN9MbRzG/1N2/tzgGhlxFxO/IpEK
+ImX+7DEj8AtU0h6SxLQiD8xzD/RxcutRxYDft6ugsf6rBjM5xYoj9Go1Y38HeXOh
+4tQkxD6iTv0eaXEY
+-----END CERTIFICATE-----
+"
+const SHA1: &str = "-----BEGIN CERTIFICATE-----
+MIICcjCCAVqgAwIBAgICA/EwDQYJKoZIhvcNAQEFBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDcxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDESMBAGA1UEAwwJc2hhMS50ZXN0MFkwEwYH
+KoZIzj0CAQYIKoZIzj0DAQcDQgAEPOA0m0cuykYyyZPNpe5UJ4ULg2dJf8rPgdJg
+Yr8ciMyehZ34B7AXVbKEqDS+R7Qc9jf8iY7o9A94BGg5y4R0d6NLMEkwDAYDVR0T
+AQH/BAIwADAOBgNVHQ8BAf8EBAMCBsAwFAYDVR0RBA0wC4IJc2hhMS50ZXN0MBMG
+A1UdJQQMMAoGCCsGAQUFBwMBMA0GCSqGSIb3DQEBBQUAA4IBAQB04Y7tlyFmnumS
+RgcnOFhrYpbZrmXBxkdKnGN8CbG/yozoMk/lx7nukKlthvXrTieo2YC3kZtOQlUF
+pKvCz4OV1n7y72OWN2zNN1pv9hxa19xJfguPlpCGkDnw9lurBqcq+kCUspeL9xDX
+Bt5eSFcnh604CKM5qsInrprTiWlHUvV6flcqmo99dmR+wTNUyap4apxN7k/okZEi
+RxFdzvJyUGCvkUSyixTc66vVcjVIsq8BfgOUEr20t49tUCliuAXuid78dCiJ8oB8
+GTjpEgqJtcSzi7QlMyonAdsBSN8rktJvqkpDrIQ4QBrl/xL7acjeSajM3WnRVgnS
+38ET3oct
+-----END CERTIFICATE-----
+"
+const NONAME: &str = "-----BEGIN CERTIFICATE-----
+MIICXjCCAUagAwIBAgICA/IwDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDkxCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEUMBIGA1UEAwwLbm9uYW1lLnRlc3QwWTAT
+BgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ84DSbRy7KRjLJk82l7lQnhQuDZ0l/ys+B
+0mBivxyIzJ6FnfgHsBdVsoSoNL5HtBz2N/yJjuj0D3gEaDnLhHR3ozUwMzAMBgNV
+HRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIGwDATBgNVHSUEDDAKBggrBgEFBQcDATAN
+BgkqhkiG9w0BAQsFAAOCAQEAeP9UZVvQ34YTjLRzo3/Wt4UAgVq6ZYNPANi88qu7
+WSadXo+5xKeyB/FVgKM+0QuCvfexvsbrm45i2FNRND5hu9xT3nioww0sg5tLAIyM
+jnobCeMe9yCJWrP2k2l2MJq+C6GXDQrh0RwKuObiYxlLzndtei6gU+3ZypWJ+whN
+CCJ3pUkkxmMDqIaX0OpbZ6RzyfpXq4l/ktHtowb4Wwz3HIitMXMRcmaZ0k80ydSM
+eFDVb9/KEhj3XHd3NJ5/txuRvz3wbfiH0e98NEyQrF0p7w8imiO6rihFTzUwGENF
+4aCiqknVPTp4LsTb1x5z2gXJysjOllI8q2aAVFeELJeZGA==
+-----END CERTIFICATE-----
+"
+const NOT_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBnjCCASOgAwIBAgICA/MwCgYIKoZIzj0EAwMwNzELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlUZXN0IFJvb3QwHhcNMjUwMTAx
+MDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA2MQswCQYDVQQGEwJCRDEUMBIGA1UECgwL
+Qm5sYW5nIFRlc3QxETAPBgNVBAMMCE5vdCBBIENBMFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAEtOobHDFjwJ3RCdTd86VKvo1saYA7ztVmpELZ+E844Z3mgIXBcyYe
+XI7A9MMJ1j6wACtOzs/tMfgS2tjnSt8me6MgMB4wDAYDVR0TAQH/BAIwADAOBgNV
+HQ8BAf8EBAMCBsAwCgYIKoZIzj0EAwMDaQAwZgIxAI/ejVnTsycnoTCjVpOqOQFD
+AT8+uI/mVBM9Njb0KV6NL63ZaLDIIHvFc2nSGBhahgIxAK47qGIJ0ertc59vvmBL
+o/TTIWIlwPzwqjX8eLTWGNbyPWTgSlTnQdokKbVUSO0lxg==
+-----END CERTIFICATE-----
+"
+const UNDER_NOT_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBlTCCATugAwIBAgICA/QwCgYIKoZIzj0EAwIwNjELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MREwDwYDVQQDDAhOb3QgQSBDQTAeFw0yNTAxMDEw
+MDAwMDBaFw0zNTAxMDEwMDAwMDBaMDgxCzAJBgNVBAYTAkJEMRQwEgYDVQQKDAtC
+bmxhbmcgVGVzdDETMBEGA1UEAwwKdW5kZXIudGVzdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABDzgNJtHLspGMsmTzaXuVCeFC4NnSX/Kz4HSYGK/HIjMnoWd+Aew
+F1WyhKg0vke0HPY3/ImO6PQPeARoOcuEdHejNzA1MAwGA1UdEwEB/wQCMAAwDgYD
+VR0PAQH/BAQDAgbAMBUGA1UdEQQOMAyCCnVuZGVyLnRlc3QwCgYIKoZIzj0EAwID
+SAAwRQIgfLkQS5rQAPIe+8Ev0QObQMyS85H5zxFsh838CZTRKsICIQDBFHblsEP+
+FRnBxDVSF5qZAH6e/QaQ4UUL5htesp9UDQ==
+-----END CERTIFICATE-----
+"
+const INTER2: &str = "-----BEGIN CERTIFICATE-----
+MIICVDCCATygAwIBAgICA/UwDQYJKoZIhvcNAQELBQAwPzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRowGAYDVQQDDBFUZXN0IEludGVybWVkaWF0
+ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMEExCzAJBgNVBAYTAkJE
+MRQwEgYDVQQKDAtCbmxhbmcgVGVzdDEcMBoGA1UEAwwTU2Vjb25kIEludGVybWVk
+aWF0ZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFKNsy80Rv/9X6MLpTdn8bEz
+s/IuNh/w3Bk2fzhKJJBUOr34ianWa7XM5vEez1zfUhoSBFTd0uge8W4OabZVPeej
+IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMA0GCSqGSIb3DQEB
+CwUAA4IBAQB5DC3Q+XfGbttWCEB4vVu2sXNe/y2f9om7fU1NjRLKqJiTUarjQa06
+73869iQxjahMkffvjhCJjtvDOW6FrbQOo3+x581g17Plxy5Rfk3vB+kPsGCbxR4o
+MSzvwMYL3jc2tecjBVoo2nTE2fkcnNcTPjfBM4W5voDJMijSp5h/9hVhEt+yL9Ws
+TopJq5lY/MfqEvDekel8UF2wFjYL78hEdqd5oiG1Y0Xt73fQzleXtGqnXgvTBbm6
+2nWBs+BuJGGlCwOOvqK9OSCB+KrJJOIUEIQBNtpAFqxuF+4qmFmh4WaIo/QE7Q+I
+s/nX3W9xcFbAROGnSecSktNZkJPiG7Ic
+-----END CERTIFICATE-----
+"
+const DEEP: &str = "-----BEGIN CERTIFICATE-----
+MIIBnjCCAUSgAwIBAgICA/YwCgYIKoZIzj0EAwIwQTELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRwwGgYDVQQDDBNTZWNvbmQgSW50ZXJtZWRpYXRl
+MB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowNzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlkZWVwLnRlc3QwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAQ84DSbRy7KRjLJk82l7lQnhQuDZ0l/ys+B0mBi
+vxyIzJ6FnfgHsBdVsoSoNL5HtBz2N/yJjuj0D3gEaDnLhHR3ozYwNDAMBgNVHRMB
+Af8EAjAAMA4GA1UdDwEB/wQEAwIGwDAUBgNVHREEDTALgglkZWVwLnRlc3QwCgYI
+KoZIzj0EAwIDSAAwRQIgWsElNQC4f5VpSDUtHQamn8O3vXiVqKm1PB5E8P9KnTcC
+IQCfv9b1x0b3ajcuCyhz99l7WcN7ayxA3IJGEniNOMBmXA==
+-----END CERTIFICATE-----
+"
+const NC: &str = "-----BEGIN CERTIFICATE-----
+MIIB1jCCAVygAwIBAgICA/cwCgYIKoZIzj0EAwMwNzELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlUZXN0IFJvb3QwHhcNMjUwMTAx
+MDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA8MQswCQYDVQQGEwJCRDEUMBIGA1UECgwL
+Qm5sYW5nIFRlc3QxFzAVBgNVBAMMDkNvbnN0cmFpbmVkIENBMFkwEwYHKoZIzj0C
+AQYIKoZIzj0DAQcDQgAESf4VmIj744l98dnJAQdFSe5nELXi33o9I+TzjJd8aTbd
+zg6hWfUUdS6t2e35O4DfDObTqj2kFPlFC2Im4t0OsaNTMFEwDwYDVR0TAQH/BAUw
+AwEB/zAOBgNVHQ8BAf8EBAMCAYYwLgYDVR0eAQH/BCQwIqANMAuCCWdvb2QudGVz
+dKERMA+CDWJhZC5nb29kLnRlc3QwCgYIKoZIzj0EAwMDaAAwZQIwcfb3dz2c71Lh
+1FIqsC5tFVOTDrcfeNW+xeqQtiFdj7dQg5EHcdl179aCmoIf290CAjEAj5aKz8EV
+6mXufDF2d0gkUp4L8L1FlVaKZuM4II2AnVedXlRpt7X8dEnLLJnKFo9t
+-----END CERTIFICATE-----
+"
+const NC_GOOD: &str = "-----BEGIN CERTIFICATE-----
+MIIBqTCCAU6gAwIBAgICA/gwCgYIKoZIzj0EAwIwPDELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRcwFQYDVQQDDA5Db25zdHJhaW5lZCBDQTAeFw0y
+NTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDkxCzAJBgNVBAYTAkJEMRQwEgYD
+VQQKDAtCbmxhbmcgVGVzdDEUMBIGA1UEAwwLeC5nb29kLnRlc3QwWTATBgcqhkjO
+PQIBBggqhkjOPQMBBwNCAAQ84DSbRy7KRjLJk82l7lQnhQuDZ0l/ys+B0mBivxyI
+zJ6FnfgHsBdVsoSoNL5HtBz2N/yJjuj0D3gEaDnLhHR3o0MwQTAMBgNVHRMBAf8E
+AjAAMA4GA1UdDwEB/wQEAwIGwDAhBgNVHREEGjAYggt4Lmdvb2QudGVzdIIJZ29v
+ZC50ZXN0MAoGCCqGSM49BAMCA0kAMEYCIQCHf+Pj2ORPdTbPcigvK1pev5MElQJP
+PhaDDszZHaQHLAIhAJkWi9CbAy4ke074tt60o8CBG9+ZRnJHOyDNz48QH1+P
+-----END CERTIFICATE-----
+"
+const NC_EVIL: &str = "-----BEGIN CERTIFICATE-----
+MIIBmTCCAT+gAwIBAgICA/kwCgYIKoZIzj0EAwIwPDELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRcwFQYDVQQDDA5Db25zdHJhaW5lZCBDQTAeFw0y
+NTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDcxCzAJBgNVBAYTAkJEMRQwEgYD
+VQQKDAtCbmxhbmcgVGVzdDESMBAGA1UEAwwJZXZpbC50ZXN0MFkwEwYHKoZIzj0C
+AQYIKoZIzj0DAQcDQgAEPOA0m0cuykYyyZPNpe5UJ4ULg2dJf8rPgdJgYr8ciMye
+hZ34B7AXVbKEqDS+R7Qc9jf8iY7o9A94BGg5y4R0d6M2MDQwDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCBsAwFAYDVR0RBA0wC4IJZXZpbC50ZXN0MAoGCCqGSM49
+BAMCA0gAMEUCIQCF6lV4q7lZQlCq23wOLyDikNDkmU4kuq6tqXsu4uk+QQIgcpLI
+F3DBVJIpJ3eEqB7WFDDEo3lzzxUbg7Qik3JtUVY=
+-----END CERTIFICATE-----
+"
+const NC_EXCLUDED: &str = "-----BEGIN CERTIFICATE-----
+MIIBozCCAUmgAwIBAgICA/owCgYIKoZIzj0EAwIwPDELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRcwFQYDVQQDDA5Db25zdHJhaW5lZCBDQTAeFw0y
+NTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMDsxCzAJBgNVBAYTAkJEMRQwEgYD
+VQQKDAtCbmxhbmcgVGVzdDEWMBQGA1UEAwwNYmFkLmdvb2QudGVzdDBZMBMGByqG
+SM49AgEGCCqGSM49AwEHA0IABDzgNJtHLspGMsmTzaXuVCeFC4NnSX/Kz4HSYGK/
+HIjMnoWd+AewF1WyhKg0vke0HPY3/ImO6PQPeARoOcuEdHejPDA6MAwGA1UdEwEB
+/wQCMAAwDgYDVR0PAQH/BAQDAgbAMBoGA1UdEQQTMBGCD2EuYmFkLmdvb2QudGVz
+dDAKBggqhkjOPQQDAgNIADBFAiEA/LPAhSCEMOfwX0hMw89Ijxj3n+2QuoiKFPIC
+3vh0wiICIB08kApBmYCeMUbM+hTQva+Aft7Mf9gOhoYH6nvn5a7Z
+-----END CERTIFICATE-----
+"
+const IMPOSTOR: &str = "-----BEGIN CERTIFICATE-----
+MIIDFTCCAf2gAwIBAgICA/swDQYJKoZIhvcNAQELBQAwNzELMAkGA1UEBhMCQkQx
+FDASBgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlUZXN0IFJvb3QwHhcNMjUw
+MTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA/MQswCQYDVQQGEwJCRDEUMBIGA1UE
+CgwLQm5sYW5nIFRlc3QxGjAYBgNVBAMMEVRlc3QgSW50ZXJtZWRpYXRlMIIBIjAN
+BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsi+QlCV2q9PGxJjLiszDoN3ucCFi
+8Ht2beaOEmmuiiHKPuoz1w0DZIQaMpjFJlBMWMS3vlVY6tPwg6ywXUxuzyZlTeDn
+oJoUJXI5cRr9lPy3B6YM492TBTpl0fL4zsnPb34LSxYiEM30zDhFaaQorqNG9zRF
+RPUdTCuO1kahL0YdsfsmUPpxSTFrvvaNHBqhdXb3ImjQ0RD/c0WNeUtJ5Z9mGCpu
+xWvQnHwshpjODmB62E7RS2NDtE0uFWyGIRNbZvw5JNlE2N5KjYWJJGTlLwTgotxr
+VzChJTs2bLZlXTYbhZkjVDUlEhSQ4fqOFXYBawAxgmgQk+Ri9ccE9xcPJQIDAQAB
+oyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjANBgkqhkiG9w0B
+AQsFAAOCAQEAEpjYMxR2iUE97kpa7Ok7K1tknmEyp84nh0pfEMiH0bbsZQD7qJzr
+1Cog+EUzpqf7WHsLcGGtuJuetht9jQQcoJEeKR63kM0M2282lVIv17UYxKI1rOwj
+6aawsG0YytqCemLomxVTOSkzVjg7slt7gKF/8dtelghCBik35Y1iYg8G367RCVGg
+sT5/W1wwX/o5VNlG/hfISKmU3X3A6zvih7PVa2HTT6cp4KS+QuOdfSHHGWDaAG+z
+NvK/EMiW65IX9Sl6Xocml3cLcGodnXEkX5lSyX7EieRyGnJx4ItfnDFvfuE1Apuz
+IgGYU94hctMS6IKNvub9Vv7JL2dGx6qdPw==
+-----END CERTIFICATE-----
+"
+const BIG: &str = "-----BEGIN CERTIFICATE-----
+MIICCzCCAWygAwIBAgICA/wwCgYIKoZIzj0EAwQwODELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRMwEQYDVQQDDApQLTUyMSBSb290MB4XDTI1MDEw
+MTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowODELMAkGA1UEBhMCQkQxFDASBgNVBAoM
+C0JubGFuZyBUZXN0MRMwEQYDVQQDDApQLTUyMSBSb290MIGbMBAGByqGSM49AgEG
+BSuBBAAjA4GGAAQByFpmiNsaSlRUebnTtVGJH913vyvMIRKd8gqp5nWJhFFg86Da
+3Qe+Zp7BxPV5Pqm5ejg1nM+27BGjKBS/NxwAFs0BtYKzjrVARaMh206d4ZD+nZWn
+/lehRDlu06ZAQCKg7LrfsWSjEu8UHx/Mrk04Vx5HM2LiTluLwGpFCV0s42j6av6j
+IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAME
+A4GMADCBiAJCAbbszI/PZvABXA07uuyEH0BMnpO8tWm5Ob6pECn+0J/++Nhx1Fxd
+8THTlTjHXv8heRthZMKPYTLFnYWxYMl1vGbPAkIAnooPG0nR7qz4y4IDkbEHH95t
+89/zV1r5Odhdr1TGCT1L83zLstsiWgxZ5M0WqoodnZR4HX9LrcMVGLAWG2T+j30=
+-----END CERTIFICATE-----
+"
+const BIG_LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIB1zCCATmgAwIBAgICA/0wCgYIKoZIzj0EAwQwODELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRMwEQYDVQQDDApQLTUyMSBSb290MB4XDTI1MDEw
+MTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowNjELMAkGA1UEBhMCQkQxFDASBgNVBAoM
+C0JubGFuZyBUZXN0MREwDwYDVQQDDAhiaWcudGVzdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABDzgNJtHLspGMsmTzaXuVCeFC4NnSX/Kz4HSYGK/HIjMnoWd+Aew
+F1WyhKg0vke0HPY3/ImO6PQPeARoOcuEdHejNTAzMAwGA1UdEwEB/wQCMAAwDgYD
+VR0PAQH/BAQDAgbAMBMGA1UdEQQMMAqCCGJpZy50ZXN0MAoGCCqGSM49BAMEA4GL
+ADCBhwJCASlYVWVfXGSIa0Ifo7dcqXtim5DpwUP3Z3jNeYDnlBEDWUtwOGVXfCJP
+/goBg/S8pngVSvsix8SGrYxPKGXA9+dkAkFZOuiop0BQ8uICyzoOA9oDc2COjA/F
+nzIXzinxXPAnp1lFreEUt/5j3RBucMoXaznXmJLKa/9mcI23GOpm6vvm8A==
+-----END CERTIFICATE-----
+"
+const SELF: &str = "-----BEGIN CERTIFICATE-----
+MIIBlTCCATqgAwIBAgICA/4wCgYIKoZIzj0EAwIwNzELMAkGA1UEBhMCQkQxFDAS
+BgNVBAoMC0JubGFuZyBUZXN0MRIwEAYDVQQDDAlzZWxmLnRlc3QwHhcNMjUwMTAx
+MDAwMDAwWhcNMzUwMTAxMDAwMDAwWjA3MQswCQYDVQQGEwJCRDEUMBIGA1UECgwL
+Qm5sYW5nIFRlc3QxEjAQBgNVBAMMCXNlbGYudGVzdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABIdkKbbSyYoVFTS7sttf/lQ0XQCroZgvp8+QSn1TBwEsJlSNld9x
+IEsxvjNJuJYYS3La0jjKlnmAj3mpVsty1tajNjA0MAwGA1UdEwEB/wQCMAAwDgYD
+VR0PAQH/BAQDAgbAMBQGA1UdEQQNMAuCCXNlbGYudGVzdDAKBggqhkjOPQQDAgNJ
+ADBGAiEAlGsdViMPobhbKUmremwSSt0v2ajQFjo8d5DP82bYE4ICIQDCFDAueh8L
+QqoRvtem/EZfVFEawBQHzYSLFyCVBXY15Q==
+-----END CERTIFICATE-----
+"

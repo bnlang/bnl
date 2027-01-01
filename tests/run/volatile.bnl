@@ -1,0 +1,16 @@
+// exit: 0
+// volatileRead / volatileWrite (core.mem) on ordinary memory: each read and write happens.
+import core.mem { volatileRead, volatileWrite }
+
+function main() {
+    var x: u32 = 5
+    let p = &mut x as *mut u32
+    unsafe {
+        volatileWrite(p, 7)
+        volatileWrite(p, volatileRead(p as *const u32) * 6)
+    }
+    let big: u64 = 0
+    var y = big
+    unsafe { volatileWrite(&mut y as *mut u64, 1 << 40) }
+    println("{x} {y}")
+}

@@ -1,0 +1,457 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Time: measuring how long something takes, the date-independent clock of the computer,
+// and waiting.
+//
+//     import std.time
+//     let start = time.now()
+//     work()
+//     println("took {start.elapsedMillis()} ms")
+//     time.sleep(500)                       // half a second
+//     println("{time.unixSeconds()}")       // seconds since 1970-01-01 (UTC)
+//
+// Durations and dates:
+//
+//     let wait = Duration.millis(1500)
+//     time.sleepFor(wait)
+//     println("{start.elapsed()}")          // 1.502s
+//     let today = time.utcNow()             // a DateTime, in UTC
+//     println("{today}")                    // 2026-12-17T08:30:00Z
+//     println("{today.year} {today.month} {today.weekdayName()}")
+//     let d = time.parseIso("2026-12-17T14:30:00+06:00")?
+//     println(d.httpDate().text())          // Thu, 17 Dec 2026 08:30:00 GMT
+//
+// Formats, calendar steps, time zones:
+//
+//     println(today.formatAs("DD MMM YYYY, HH:mm").text())    // 17 Dec 2026, 08:30
+//     println(today.formatBn("D MMMM YYYY, dddd").text())     // ১৭ ডিসেম্বর ২০২৬, বৃহস্পতিবার
+//     let d = time.parseAs("17/12/2026 2:30 PM", "DD/MM/YYYY h:mm A")?
+//     let next = today.plusMonths(1).plusDays(3)
+//     let dhaka = time.zone("Asia/Dhaka")?
+//     println("{today.inZone(&dhaka)}")                      // 2026-12-17T14:30:00+06:00
+//     println("{time.localNow()}")                           // this computer's zone
+//     let d = time.parseDuration("1h30m")?                // Duration; d.readable(): "1h30m"
+//
+// Formatting and reading dates, time zones and the system clocks are in std/time/: format,
+// zones, clock.
+
+public import std.time.format { parseAs, parseDuration, parseHttpDate, parseIso }
+import std.time.format { fieldsOf, formatFields }
+public import std.time.zones { Zone, ZonedTime, fixedZone, localNow, localZone, nowIn, utcZone, zone, zoned }
+import std.time.zones { zonedFromUnix }
+import std.time.clock { systemMonotonicNanos, systemSleep, systemUnixNanos }
+
+// A moment on a clock that only goes forward (not changed when the date or time of the
+// computer is set): for measuring durations, not for telling the date.
+public struct Instant {
+    nanos: i64
+
+    // The nanoseconds from `earlier` to this moment.
+    public function nanosSince(self, earlier: Instant): i64 { return self.nanos - earlier.nanos }
+
+    // The time since this moment, in nanoseconds.
+    public function elapsedNanos(self): i64 { return systemMonotonicNanos() - self.nanos }
+
+    // The time since this moment, in microseconds.
+    public function elapsedMicros(self): i64 { return self.elapsedNanos() / 1000 }
+
+    // The time since this moment, in milliseconds.
+    public function elapsedMillis(self): i64 { return self.elapsedNanos() / 1000000 }
+
+    // The time since this moment, in seconds (with a fraction).
+    public function elapsedSeconds(self): f64 { return self.elapsedNanos() as f64 / 1000000000.0 }
+
+    // The time since this moment.
+    public function elapsed(self): Duration { return Duration.nanos(self.elapsedNanos()) }
+
+    // The time from `earlier` to this moment.
+    public function since(self, earlier: Instant): Duration { return Duration.nanos(self.nanos - earlier.nanos) }
+
+    // The moment `d` after this one (before it, if `d` is negative).
+    public function plus(self, d: Duration): Instant { return Instant { nanos: self.nanos + d.total } }
+
+    // Whether this moment has come (it is now or past).
+    public function hasPassed(self): bool { return systemMonotonicNanos() >= self.nanos }
+}
+
+// Now, for measuring: `let start = time.now()` ... `start.elapsedMillis()`.
+@alias("এখন")
+public function now(): Instant { return Instant { nanos: systemMonotonicNanos() } }
+
+// The seconds since 1970-01-01 00:00 UTC (Unix time).
+public function unixSeconds(): i64 { return systemUnixNanos() / 1000000000 }
+
+// The milliseconds since 1970-01-01 00:00 UTC.
+public function unixMillis(): i64 { return systemUnixNanos() / 1000000 }
+
+// Waits `millis` milliseconds.
+@alias("ঘুম")
+public function sleep(millis: u64) { systemSleep(millis) }
+
+// Waits for the duration `d` (to the millisecond; nothing if it is 0 or negative).
+public function sleepFor(d: Duration) {
+    if d.total > 0 { systemSleep(((d.total + 999999) / 1000000) as u64) }
+}
+
+// Now, as a date and time in UTC.
+public function utcNow(): DateTime { return DateTime.fromUnixNanos(systemUnixNanos()) }
+
+// ---- Duration ---------------------------------------------------------------------
+
+// A length of time, to the nanosecond (up to about 292 years either way; it may be negative).
+//
+//     let timeout = Duration.seconds(30)
+//     if start.elapsed().asMillis() > 500 { ... }
+public struct Duration {
+    total: i64 // nanoseconds
+
+    public function nanos(n: i64): Duration { return Duration { total: n } }
+    public function micros(n: i64): Duration { return Duration { total: n * 1000 } }
+    public function millis(n: i64): Duration { return Duration { total: n * 1000000 } }
+    public function seconds(n: i64): Duration { return Duration { total: n * 1000000000 } }
+    public function minutes(n: i64): Duration { return Duration { total: n * 60000000000 } }
+    public function hours(n: i64): Duration { return Duration { total: n * 3600000000000 } }
+
+    // The duration in whole nanoseconds, microseconds, milliseconds or seconds (cut toward 0).
+    public function asNanos(self): i64 { return self.total }
+    public function asMicros(self): i64 { return self.total / 1000 }
+    public function asMillis(self): i64 { return self.total / 1000000 }
+    public function asSeconds(self): i64 { return self.total / 1000000000 }
+
+    // The duration in seconds, with a fraction.
+    public function asSecondsF64(self): f64 { return self.total as f64 / 1000000000.0 }
+
+    public function plus(self, other: Duration): Duration { return Duration { total: self.total + other.total } }
+    public function minus(self, other: Duration): Duration { return Duration { total: self.total - other.total } }
+    public function times(self, n: i64): Duration { return Duration { total: self.total * n } }
+
+    public function isZero(self): bool { return self.total == 0 }
+    public function isNegative(self): bool { return self.total < 0 }
+
+    // Below 0 if this is shorter than `other`, 0 if as long, above 0 if longer.
+    public function compare(self, other: Duration): i32 {
+        return if self.total < other.total { -1 } else if self.total > other.total { 1 } else { 0 }
+    }
+
+    // In hours, minutes and seconds, as parseDuration reads: "1h30m", "2m5.5s", "250ms",
+    // "0s". (Display gives one unit: "5400s".)
+    public function readable(self): string {
+        var out = string.new()
+        var n = self.total
+        if n < 0 {
+            out.push("-")
+            n = if n == -9223372036854775807 - 1 { 9223372036854775807 } else { 0 - n }
+        }
+        if n == 0 { out.push("0s"); return out }
+        if n < 1000000000 {
+            let d = Duration { total: n }
+            out.add(d)
+            return out
+        }
+        let hours = n / 3600000000000
+        let minutes = (n / 60000000000) % 60
+        let rest = n % 60000000000
+        if hours > 0 { out.add(hours); out.push("h") }
+        if minutes > 0 { out.add(minutes); out.push("m") }
+        if rest > 0 {
+            decimal(&mut out, rest, 1000000000)
+            out.push("s")
+        }
+        return out
+    }
+}
+
+// "1.5s", "250ms", "12µs", "800ns", "-2s".
+implement Display for Duration {
+    function format(self, out: &mut string) {
+        var n = self.total
+        if n < 0 {
+            out.pushByte('-' as u8)
+            n = if n == -9223372036854775807 - 1 { 9223372036854775807 } else { 0 - n }
+        }
+        if n >= 1000000000 {
+            decimal(out, n, 1000000000)
+            out.push("s")
+        } else if n >= 1000000 {
+            decimal(out, n, 1000000)
+            out.push("ms")
+        } else if n >= 1000 {
+            decimal(out, n, 1000)
+            out.push("µs")
+        } else {
+            out.add(n)
+            out.push("ns")
+        }
+    }
+}
+
+// n / unit with the fraction's digits (no zeros at the end): 1500 / 1000 is "1.5".
+function decimal(out: &mut string, n: i64, unit: i64) {
+    out.add(n / unit)
+    var frac = n % unit
+    if frac == 0 { return }
+    out.pushByte('.' as u8)
+    var scale = unit / 10
+    while frac > 0 {
+        out.pushByte('0' as u8 + (frac / scale) as u8)
+        frac = frac % scale
+        scale = scale / 10
+    }
+}
+
+// ---- DateTime -----------------------------------------------------------------------
+
+// A date and time of day in UTC (the Gregorian calendar, for every year): what a clock in
+// London shows in winter. Convert from and to Unix time (seconds since 1970-01-01 UTC),
+// show it as ISO 8601 ("2026-12-17T08:30:00Z") or as in HTTP ("Thu, 17 Dec 2026 08:30:00 GMT").
+public struct DateTime {
+    public year: i32
+    public month: u32   // 1 to 12
+    public day: u32     // 1 to 31
+    public hour: u32    // 0 to 23
+    public minute: u32  // 0 to 59
+    public second: u32  // 0 to 59
+    public nanos: u32   // 0 to 999999999
+
+    // The date and time given, checked (a bad day of the month, ... fails with InvalidInput).
+    public function new(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32): DateTime! {
+        if month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 59 {
+            return error(Error.of(ErrorKind.InvalidInput, "no such date and time"))
+        }
+        return DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, nanos: 0 }
+    }
+
+    // The date and time `seconds` after 1970-01-01 00:00 UTC.
+    public function fromUnix(seconds: i64): DateTime {
+        var days = seconds / 86400
+        var rest = seconds % 86400
+        if rest < 0 {
+            rest += 86400
+            days -= 1
+        }
+        let date = civilFromDays(days)
+        return DateTime {
+            year: date.year, month: date.month, day: date.day,
+            hour: (rest / 3600) as u32, minute: ((rest / 60) % 60) as u32, second: (rest % 60) as u32, nanos: 0,
+        }
+    }
+
+    // The same with nanoseconds.
+    public function fromUnixNanos(nanos: i64): DateTime {
+        var seconds = nanos / 1000000000
+        var frac = nanos % 1000000000
+        if frac < 0 {
+            frac += 1000000000
+            seconds -= 1
+        }
+        var d = DateTime.fromUnix(seconds)
+        d.nanos = frac as u32
+        return d
+    }
+
+    // The seconds since 1970-01-01 00:00 UTC (the nanoseconds left out).
+    public function toUnix(self): i64 {
+        return daysFromCivil(self.year, self.month, self.day) * 86400 +
+               (self.hour * 3600 + self.minute * 60 + self.second) as i64
+    }
+
+    // The day of the week: 0 Sunday, 1 Monday, ... 6 Saturday.
+    public function weekday(self): u32 {
+        let days = daysFromCivil(self.year, self.month, self.day)
+        var w = (days + 4) % 7 // 1970-01-01 was a Thursday
+        if w < 0 { w += 7 }
+        return w as u32
+    }
+
+    // "Monday", ...
+    public function weekdayName(self): &str { return WEEKDAYS[self.weekday() as usize] }
+
+    // "January", ...
+    public function monthName(self): &str { return MONTHS[(self.month - 1) as usize] }
+
+    // The moment `d` later (earlier if `d` is negative).
+    public function plus(self, d: Duration): DateTime {
+        return DateTime.fromUnixNanos(self.toUnix() * 1000000000 + self.nanos as i64 + d.total)
+    }
+
+    // `n` days later (earlier if negative), the time of day kept.
+    public function plusDays(self, n: i64): DateTime {
+        let c = civilFromDays(daysFromCivil(self.year, self.month, self.day) + n)
+        return DateTime { year: c.year, month: c.month, day: c.day, hour: self.hour, minute: self.minute, second: self.second, nanos: self.nanos }
+    }
+
+    // `n` months later (earlier if negative): 31 January + 1 month is 28 (or 29) February.
+    public function plusMonths(self, n: i64): DateTime {
+        let index = self.year as i64 * 12 + (self.month - 1) as i64 + n
+        var year = index / 12
+        var month = index % 12
+        if month < 0 {
+            month += 12
+            year -= 1
+        }
+        let y = year as i32
+        let m = (month + 1) as u32
+        let last = daysInMonth(y, m)
+        return DateTime { year: y, month: m, day: if self.day > last { last } else { self.day }, hour: self.hour, minute: self.minute, second: self.second, nanos: self.nanos }
+    }
+
+    // `n` years later: 29 February + 1 year is 28 February.
+    public function plusYears(self, n: i64): DateTime { return self.plusMonths(n * 12) }
+
+    // The day of the year: 1 to 366.
+    public function dayOfYear(self): u32 {
+        return (daysFromCivil(self.year, self.month, self.day) - daysFromCivil(self.year, 1, 1) + 1) as u32
+    }
+
+    // Midnight at the start of the same day.
+    public function startOfDay(self): DateTime {
+        return DateTime { year: self.year, month: self.month, day: self.day, hour: 0, minute: 0, second: 0, nanos: 0 }
+    }
+
+    // The milliseconds (0 to 999).
+    public function millis(self): u32 { return self.nanos / 1000000 }
+
+    // Milliseconds since 1970-01-01 UTC.
+    public function toUnixMillis(self): i64 { return self.toUnix() * 1000 + (self.nanos / 1000000) as i64 }
+
+    // The moment `millis` milliseconds after 1970-01-01 UTC.
+    public function fromUnixMillis(millis: i64): DateTime { return DateTime.fromUnixNanos(millis * 1000000) }
+
+    // As the pattern says: "YYYY-MM-DD HH:mm:ss", "D MMMM YYYY", "h:mm A" (see parseAs for
+    // the letters). Z is +00:00: this is UTC; for a zone, inZone(...).formatAs(...).
+    public function formatAs(self, pattern: &str): string {
+        return formatFields(&fieldsOf(self, 0, "UTC"), pattern, false)
+    }
+
+    // The same in Bangla: month and weekday names, digits ০-৯.
+    public function formatBn(self, pattern: &str): string {
+        return formatFields(&fieldsOf(self, 0, "UTC"), pattern, true)
+    }
+
+    // This moment as a clock in `zone` shows it.
+    public function inZone(self, zone: &Zone): ZonedTime { return zonedFromUnix(zone, self.toUnix(), self.nanos) }
+
+    // The time from `earlier` to this one.
+    public function since(self, earlier: DateTime): Duration {
+        return Duration.nanos((self.toUnix() - earlier.toUnix()) * 1000000000 + self.nanos as i64 - earlier.nanos as i64)
+    }
+
+    // Below 0 if this comes first, 0 if the same moment, above 0 if `other` comes first.
+    public function compare(self, other: DateTime): i32 {
+        let a = self.toUnix()
+        let b = other.toUnix()
+        if a != b { return if a < b { -1 } else { 1 } }
+        if self.nanos != other.nanos { return if self.nanos < other.nanos { -1 } else { 1 } }
+        return 0
+    }
+
+    // As HTTP and e-mail headers give dates: "Thu, 17 Dec 2026 08:30:00 GMT".
+    public function httpDate(self): string {
+        var out = string.new()
+        pushStart(&mut out, WEEKDAYS[self.weekday() as usize], 3)
+        out.push(", ")
+        twoDigits(&mut out, self.day)
+        out.push(" ")
+        pushStart(&mut out, MONTHS[(self.month - 1) as usize], 3)
+        out.push(" ")
+        yearDigits(&mut out, self.year)
+        out.push(" ")
+        clock(&mut out, *self)
+        out.push(" GMT")
+        return out
+    }
+}
+
+// ISO 8601 / RFC 3339: "2026-12-17T08:30:00Z", with ".5" and so on when there is a fraction.
+implement Display for DateTime {
+    function format(self, out: &mut string) {
+        yearDigits(out, self.year)
+        out.push("-")
+        twoDigits(out, self.month)
+        out.push("-")
+        twoDigits(out, self.day)
+        out.push("T")
+        clock(out, *self)
+        if self.nanos != 0 {
+            out.pushByte('.' as u8)
+            var frac = self.nanos
+            var scale: u32 = 100000000
+            while frac > 0 {
+                out.pushByte('0' as u8 + (frac / scale) as u8)
+                frac = frac % scale
+                scale = scale / 10
+            }
+        }
+        out.push("Z")
+    }
+}
+
+const WEEKDAYS: [7]&str = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const MONTHS: [12]&str = ["January", "February", "March", "April", "May", "June", "July", "August",
+                          "September", "October", "November", "December"]
+
+// The first `n` bytes of `text` (ASCII).
+function pushStart(out: &mut string, text: &str, n: usize) {
+    for i in 0..n { out.pushByte(text.bytes()[i]) }
+}
+
+function twoDigits(out: &mut string, n: u32) {
+    out.pushByte('0' as u8 + (n / 10 % 10) as u8)
+    out.pushByte('0' as u8 + (n % 10) as u8)
+}
+
+function yearDigits(out: &mut string, year: i32) {
+    if year >= 0 && year <= 9999 {
+        twoDigits(out, (year / 100) as u32)
+        twoDigits(out, (year % 100) as u32)
+    } else {
+        out.add(year)
+    }
+}
+
+function clock(out: &mut string, d: DateTime) {
+    twoDigits(out, d.hour)
+    out.push(":")
+    twoDigits(out, d.minute)
+    out.push(":")
+    twoDigits(out, d.second)
+}
+
+// Whether `year` has a 29 February.
+public function isLeapYear(year: i32): bool {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+// How many days the month has (1 to 12).
+public function daysInMonth(year: i32, month: u32): u32 {
+    if month == 2 { return if isLeapYear(year) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+// Days since 1970-01-01 (H. Hinnant's days_from_civil).
+function daysFromCivil(year: i32, month: u32, day: u32): i64 {
+    let y = year as i64 - (if month <= 2 { 1 } else { 0 })
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let m = month as i64
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as i64 - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+struct CivilDate { year: i32, month: u32, day: u32 }
+
+function civilFromDays(days: i64): CivilDate {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    return CivilDate { year: year as i32, month: month as u32, day: day as u32 }
+}

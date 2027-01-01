@@ -1,0 +1,37 @@
+// A program using the library geo.bnl (built with --emit dll; geo.dll / libgeo.so / libgeo.dylib next to it).
+@repr("C")
+struct Point { x: f64, y: f64 }
+
+@repr("C")
+struct Box { min: Point, max: Point, tag: [4]u8, next: *const Box, onVisit: extern "C" function(*const Point, i32): bool }
+implement Copy for Box {}
+
+@link("geo") extern "C" function geo_area(b: Box): f64
+@link("geo") extern "C" function geo_center(b: *const Box): Point
+@link("geo") extern "C" function geo_visit(b: Box, visit: extern "C" function(*const Point, i32): bool): i32
+@link("geo") extern "C" function geo_describe(b: Box, out: *mut u8, size: usize): usize
+@link("geo") extern "C" function geo_calls(): i32
+
+extern "C" function rightHalf(p: *const Point, i: i32): bool {
+    unsafe {
+        println("  corner {i}: {(*p).x as i64}, {(*p).y as i64}")
+        return (*p).x > 2.0
+    }
+}
+
+function main() {
+    let b = Box { min: Point { x: 1.0, y: 2.0 }, max: Point { x: 5.0, y: 8.0 }, tag: [1, 2, 3, 4],
+                  next: 0 as *const Box, onVisit: rightHalf }
+    unsafe {
+        println("area {geo_area(b) as i64}")
+        let c = geo_center(&b as *const Box)
+        println("center {c.x as i64} {c.y as i64}")
+        println("visit {geo_visit(b, rightHalf)}")
+        var buffer: [32]u8 = [0; 32]
+        let n = geo_describe(b, buffer.ptr() as *mut u8, 32)
+        println("describe {n} {buffer[0] as char}{buffer[1] as char}{buffer[2] as char} {buffer[n - 1] as char}")
+        let short = geo_describe(b, buffer.ptr() as *mut u8, 4)
+        println("short {short} {buffer[3]}")
+        println("calls {geo_calls()}")
+    }
+}

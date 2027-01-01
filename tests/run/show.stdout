@@ -1,0 +1,32 @@
+5
+3.5
+true
+ক
+Mina
+owned
+Point { x: 1, y: 2 }
+p is Point { x: 1, y: 2 }!
+Empty
+Green
+Circle(radius: 2.0)
+Rect(w: 1.0, h: 2.5)
+None
+Leaf(4)
+[1, 2, 3]
+[7, 8]
+{a: 1}
+null
+9
+User { name: Raju, tags: [x, y], best: Point { x: 1, y: 2 }, next: Point { x: 3, y: 4 } }
+Pair { a: 1, b: two }
+Holder { p: Point { x: 1, y: 2 }, grid: [[1, 2], [3, 4]] }
+cannot open nope.txt: file not found
+Point { x: 5, y: 6 }
+Point { x: 1, y: 2 }
+generic text
+-12345
+[Point { x: 1, y: 2 }]
+42
+Point { x: 1, y: 2 }
+function
+Login { user: mina, password: *** }

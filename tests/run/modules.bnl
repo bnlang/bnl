@@ -1,0 +1,47 @@
+// exit: 0
+// Modules: one file = one module; `import` by package path or by file path;
+// `public` items; `{ names }` imports; `as` renames.
+
+import app.modules.geometry
+import app.modules.geometry { Point, Dir as Direction, largest }
+import "./modules/config.bnl" as cfg
+
+implement geometry.Describe for Point {
+    function describe(self) {
+        print("(")
+        printInt(self.x as i64)
+        print(", ")
+        printInt(self.y as i64)
+        println(")")
+    }
+}
+
+function helper(): i32 { return 100 }
+
+function show[T: geometry.Describe](value: &T) { value.describe() }
+
+function main() {
+    let p = geometry.Point.new(3, -4)
+    p.describe()
+    printInt(p.dist() as i64)
+    println("")
+
+    var q = Point { x: 1, y: 1 }
+    q = geometry.moved(q, Direction.North)
+    q = geometry.moved(q, .East)
+    show(&q)
+
+    var c = geometry.Counter.new()
+    c.bump()
+    c.bump()
+    printInt(c.get() as i64)
+    println("")
+
+    let start: geometry.Point = cfg.start()
+    show(&start)
+    let size: u8 = cfg.SIZE
+    printInt(size as i64 + geometry.STEP as i64 + helper() as i64)
+    println("")
+    printInt(largest(7, 3) as i64)
+    println("")
+}

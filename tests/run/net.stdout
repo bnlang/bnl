@@ -1,0 +1,66 @@
+192.168.1.10 -> 192.168.1.10 (v6 false, loopback false, unspecified false)
+0.0.0.0 -> 0.0.0.0 (v6 false, loopback false, unspecified true)
+:: -> :: (v6 true, loopback false, unspecified true)
+::1 -> ::1 (v6 true, loopback true, unspecified false)
+2001:db8::1 -> 2001:db8::1 (v6 true, loopback false, unspecified false)
+2001:0DB8:0000:0000:0000:0000:0000:0001 -> 2001:db8::1 (v6 true, loopback false, unspecified false)
+fe80::1%3 -> fe80::1%3 (v6 true, loopback false, unspecified false)
+::ffff:1.2.3.4 -> ::ffff:1.2.3.4 (v6 true, loopback false, unspecified false)
+1:2:3:4:5:6:7:8 -> 1:2:3:4:5:6:7:8 (v6 true, loopback false, unspecified false)
+1:: -> 1:: (v6 true, loopback false, unspecified false)
+1:0:0:2:0:0:0:3 -> 1:0:0:2::3 (v6 true, loopback false, unspecified false)
+2001:db8:0:1:1:1:1:1 -> 2001:db8:0:1:1:1:1:1 (v6 true, loopback false, unspecified false)
+::1.2.3.4 -> ::102:304 (v6 true, loopback false, unspecified false)
+bad [256.1.1.1]: invalid input
+bad [1.2.3]: invalid input
+bad [01.2.3.4]: invalid input
+bad [1.2.3.4.5]: invalid input
+bad [1:2:3:4:5:6:7:8:9]: invalid input
+bad [1::2::3]: invalid input
+bad [:1]: invalid input
+bad [1:]: invalid input
+bad [abc]: invalid input
+bad [12345::]: invalid input
+bad []: invalid input
+bad [fe80::1%]: invalid input
+1.2.3.4:80 -> 1.2.3.4:80 port 80
+[::1]:8080 -> [::1]:8080 port 8080
+[fe80::1%2]:443 -> [fe80::1%2]:443 port 443
+bad [1.2.3.4]: no port in `1.2.3.4` (write host:port)
+bad [::1:80]: an IPv6 address with a port is written in brackets: [::1]:80
+bad [1.2.3.4:99999]: the port must be 0 to 65535: 1.2.3.4:99999
+bad [[::1]80]: not a host and port: `[::1]80` (write host:port)
+bad [example.com:80]: not an IP address and port: example.com:80
+10.0.0.1 ::1 :: true
+query abcd01000001000000000000076578616d706c6503636f6d0000010001
+query: not a host name (each part is 1 to 63 characters)
+reply id 43981 code 0 truncated false answers 2
+  example.com type 1 ttl 300 data 5db8d822
+  example.com type 28 ttl 60 data 26062800022000010248189325c81946
+cut: invalid data
+loop: not a valid DNS response
+srv 10 5 db.example.com:27017
+txt ab=cd&ef=g; not SRV: true
+listening on 127.0.0.1: 127.0.0.1 port chosen true
+connected to the same port: true
+answer: got 31 bytes: hello over tcp, বাংলা
+server read 31 bytes
+1000000 bytes sent, 1000000 received
+line [one]
+line [two]
+line [three]
+read: reading timed out (timed out)
+connect: connection refused
+connectTimeout: connection refused
+connect: no port in `127.0.0.1` (write host:port)
+bind again: address in use
+b got 4 bytes from a: true [70696e67]
+a got 4 bytes back
+b got 5 bytes
+receive: timed out
+localhost: 127.0.0.1 and 1 more
+10.1.2.3: 1 10.1.2.3
+resolve: 127.0.0.1:8080
+resolve: 127.0.0.1:9000
+resolve: no port in `localhost` (write host:port)
+lookup: invalid input

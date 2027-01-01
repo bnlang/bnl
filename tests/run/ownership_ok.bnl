@@ -1,0 +1,70 @@
+// exit: 0
+// Code the ownership rules accept.
+import alloc.list { List }
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+struct User {
+    name: string
+    age: i32
+}
+
+function show(s: string) { println(s.text()) }
+function first(items: &[]i32): &i32 { return &items[0] }
+function max[T: Ord](a: T, b: T): T { return if a > b { a } else { b } }
+
+// Taking a value out through a raw pointer (unsafe).
+function replace[T](place: &mut T, with: T): T {
+    unsafe {
+        let p = place as *mut T
+        let old = *p
+        *p = with
+        return old
+    }
+}
+
+function main() {
+    let p = Point { x: 1, y: 2 }
+    let q = p                       // Point is Copy
+    println("{p.x} {q.y}")
+
+    let u = User { name: string.from("Rahim"), age: 30 }
+    let n = u.name                  // moves only the field
+    println("{u.age}")              // the other fields can still be used
+    show(n)
+
+    var t = string.from("one")
+    show(t)
+    t = string.from("two")          // a new value: t can be used again
+    show(t)
+
+    var y = 1
+    let r = &y
+    println("{*r}")
+    y = 2                           // the borrow ended at its last use
+    println("{y}")
+
+    var list: List[i32] = List.new()
+    list.push(list.len() as i32)    // two-phase borrow
+    list.push(5)
+    println("{*first(list.items())}")
+
+    var words: List[&str] = List.new()
+    words.push("a")
+    let w = words.at(0)             // the element, not a borrow of `words`
+    words.push("b")
+    println("{w} {max(3, 7)}")
+
+    let s = string.from("x")
+    println("{s} {s}")              // interpolation borrows
+    var name = string.from("old")
+    var before = replace(&mut name, string.from("new"))
+    println("{before} {name}")
+    before.free()
+    name.free()
+    list.free()
+    words.free()
+}

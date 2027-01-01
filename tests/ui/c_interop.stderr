@@ -1,0 +1,108 @@
+error: a field of a `@repr("C")` struct cannot be `string`
+ --> tests/ui/c_interop.bnl:9:18
+  |
+9 | struct HasText { name: string }
+  |                  ^^^^
+  = help: C has no Bnlang `string`: pass its address (`s.text().ptr()`) and length (`s.len()`) apart
+
+error: only a struct can be `@repr("C")` (C enums are integers: use a `u32` and constants)
+  --> tests/ui/c_interop.bnl:12:6
+   |
+12 | enum Color { Red, Green }
+   |      ^^^^^
+
+error: a `@repr("C")` struct needs at least one field (C has no empty structs)
+  --> tests/ui/c_interop.bnl:15:8
+   |
+15 | struct Empty {}
+   |        ^^^^^
+
+error: `@repr` takes `"C"`: `@repr("C")`
+  --> tests/ui/c_interop.bnl:17:1
+   |
+17 | @repr("Fast")
+   | ^^^^^^^^^^^^^
+
+error: `Plain` cannot be passed to a C function
+  --> tests/ui/c_interop.bnl:20:35
+   |
+20 | extern "C" function takesPlain(p: Plain)
+   |                                   ^^^^^
+   = help: mark the struct `@repr("C")` (its fields must be types C has), or pass a pointer to it
+
+error: `&str` cannot be passed to a C function
+  --> tests/ui/c_interop.bnl:21:34
+   |
+21 | extern "C" function takesText(s: &str)
+   |                                  ^^^^
+   = help: C has no slices or text: pass the address (`x.ptr()`) and the length (`x.len()`) apart
+
+error: `&i32` cannot be passed to a C function
+  --> tests/ui/c_interop.bnl:22:33
+   |
+22 | extern "C" function takesRef(r: &i32)
+   |                                 ^^^^
+   = help: pass a raw pointer: `&x as *const T`
+
+error: a C function cannot return `List[i32]`
+  --> tests/ui/c_interop.bnl:23:34
+   |
+23 | extern "C" function givesList(): List[i32]
+   |                                  ^^^^^^^^^
+   = help: mark the struct `@repr("C")` (its fields must be types C has), or pass a pointer to it
+
+error: `function(i32): i32` cannot be passed to a C function
+  --> tests/ui/c_interop.bnl:24:37
+   |
+24 | extern "C" function takesClosure(f: function(i32): i32)
+   |                                     ^^^^^^^^^^^^^^^^^^
+   = help: C calls functions by their address: `extern "C" function(...)`, made from an `extern "C"` function with a body
+
+error: `@export("2bad")`: the name must be a C name (letters, digits, `_`)
+  --> tests/ui/c_interop.bnl:29:1
+   |
+29 | @export("2bad")
+   | ^^^^^^^^^^^^^^^
+
+error: an `@export` function cannot have type parameters
+  --> tests/ui/c_interop.bnl:33:10
+   |
+33 | function generic[T](x: T) {}
+   |          ^^^^^^^
+   = help: C has one function per name: export a function for each type
+
+error: a method cannot be `@export`: export a plain function
+  --> tests/ui/c_interop.bnl:38:14
+   |
+38 |     function method(self): i32 { return self.a }
+   |              ^^^^^^
+
+error: calling a C function through its address is unsafe
+  --> tests/ui/c_interop.bnl:45:13
+   |
+45 |     let n = f(1)
+   |             ^^^^
+   = help: wrap the call in `unsafe { ... }`: Bnlang cannot check what the address points to
+
+error: mismatched types: expected `extern "C" function(i32): i32`, found `function(i32): i32`
+  --> tests/ui/c_interop.bnl:46:44
+   |
+46 |     let g: extern "C" function(i32): i32 = double
+   |                                            ^^^^^^ this is `function(i32): i32`
+   = note: C calls only functions made for it: a closure or a plain Bnlang function has no C address
+   = help: write the function as `extern "C" function name(...) { ... }`: C can call it, and Bnlang too
+
+error: a C function's address is always Send: leave out `+ Send`
+  --> tests/ui/c_interop.bnl:47:12
+   |
+47 |     let h: extern "C" function(i32): i32 + Send = callback
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a C function's parameters and result must be types C has
+  --> tests/ui/c_interop.bnl:48:12
+   |
+48 |     let k: extern "C" function(&str): i32 = callback
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: C types are integers, floats, `bool`, pointers, C function types and `@repr("C")` structs
+
+bnl0: 16 errors

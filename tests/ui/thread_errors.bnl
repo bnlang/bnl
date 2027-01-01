@@ -1,0 +1,18 @@
+// What may go to another thread (Send).
+import alloc.shared { shared }
+import std.thread
+import std.sync { Mutex, Receiver }
+
+function main() {
+    var count = 0
+    let a = thread.spawn(() => { count += 1 })
+    let name = string.from("x")
+    let r = &name
+    let b = thread.spawn(move () => r.len())
+    let s = shared.new(5)
+    let c = thread.spawn(move () => *s.get())
+    let m = Mutex.new(&count)
+    let inbox: Receiver[&str] = Receiver.new()
+    let g = Mutex.new(1).lock()
+    let d = thread.spawn(move () => { let x = g })
+}

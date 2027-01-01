@@ -1,0 +1,7 @@
+// A short name gets "did you mean" only for a name one letter away: `pots` is not `pop`.
+function main() {
+    var l: List[i32] = List.new()
+    l.pots()
+    let count = 1
+    println("{cont}")
+}

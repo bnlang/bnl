@@ -1,0 +1,325 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Windows: sockets through ws2_32. A part of std.net (net.bnl and net/: one module).
+
+import alloc.list { List }
+import core.bytes
+import core.mem { sizeOf }
+import std.net { IpAddress }
+import std.net.addrinfo { addressInfo }
+
+// ---- Windows ------------------------------------------------------------------------------
+
+@os("windows")
+const AF_INET6: i32 = 23
+@os("windows")
+const SOL_SOCKET: i32 = 0xFFFF
+@os("windows")
+const SO_REUSEADDR: i32 = 0 // not used: on Windows it lets another program take the port
+@os("windows")
+const SO_BROADCAST: i32 = 0x20
+@os("windows")
+const SO_ERROR: i32 = 0x1007
+@os("windows")
+const IN_PROGRESS: isize = 10035 // WSAEWOULDBLOCK
+
+@os("windows")
+@link("ws2_32")
+extern "C" function WSAStartup(version: u16, data: *mut u8): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function WSAGetLastError(): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function WSASocketW(family: i32, kind: i32, protocol: i32, info: *mut u8, group: u32, flags: u32): usize
+@os("windows")
+@link("ws2_32")
+extern "C" function closesocket(s: usize): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function connect(s: usize, address: *const u8, length: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function bind(s: usize, address: *const u8, length: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function listen(s: usize, backlog: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function accept(s: usize, address: *mut u8, length: *mut i32): usize
+@os("windows")
+@link("ws2_32")
+extern "C" function recv(s: usize, buffer: *mut u8, length: i32, flags: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function send(s: usize, data: *const u8, length: i32, flags: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function sendto(s: usize, data: *const u8, length: i32, flags: i32, to: *const u8, toLength: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function recvfrom(s: usize, buffer: *mut u8, length: i32, flags: i32, from: *mut u8, fromLength: *mut i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function shutdown(s: usize, how: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function setsockopt(s: usize, level: i32, name: i32, value: *const u8, length: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function getsockopt(s: usize, level: i32, name: i32, value: *mut u8, length: *mut i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function getsockname(s: usize, address: *mut u8, length: *mut i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function getpeername(s: usize, address: *mut u8, length: *mut i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function ioctlsocket(s: usize, command: i32, argument: *mut u32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function WSAIoctl(s: usize, code: u32, input: *const u8, inputSize: u32, output: *mut u8,
+                             outputSize: u32, returned: *mut u32, overlapped: *mut u8, routine: *mut u8): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function WSAPoll(fds: *mut u8, count: u32, timeout: i32): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function getaddrinfo(node: *const u8, service: *const u8, hints: *const u8, result: *mut *mut u8): i32
+@os("windows")
+@link("ws2_32")
+extern "C" function freeaddrinfo(info: *mut u8)
+
+@os("windows")
+static WINSOCK_READY: bool = false
+
+// Winsock is started once (WSAStartup counts the calls, so two threads starting it is fine).
+@os("windows")
+function winsock() {
+    unsafe {
+        if WINSOCK_READY { return }
+        var data: [512]u8 = [0; 512]
+        WSAStartup(0x0202, data.ptr() as *mut u8)
+        WINSOCK_READY = true
+    }
+}
+
+@os("windows")
+function lastError(): isize {
+    unsafe { return 0 - WSAGetLastError() as isize }
+}
+
+@os("windows")
+function systemSocket(family: i32, kind: i32): isize {
+    winsock()
+    var s: usize = 0
+    // WSA_FLAG_OVERLAPPED: reading and writing from two threads at once (a socket made without
+    // it does one at a time: a thread waiting to read would hold up a write), and
+    // WSA_FLAG_NO_HANDLE_INHERIT
+    unsafe { s = WSASocketW(family, kind, 0, 0 as *mut u8, 0, 0x81) }
+    if s == !(0 as usize) { return lastError() } // INVALID_SOCKET (~0)
+    return s as isize
+}
+
+@os("windows")
+function systemClose(h: isize) {
+    unsafe { closesocket(h as usize) }
+}
+
+@os("windows")
+function systemConnect(h: isize, address: &[]u8): isize {
+    unsafe {
+        if connect(h as usize, address.ptr(), address.len() as i32) != 0 { return lastError() }
+    }
+    return 0
+}
+
+@os("windows")
+function systemBind(h: isize, address: &[]u8): isize {
+    unsafe {
+        if bind(h as usize, address.ptr(), address.len() as i32) != 0 { return lastError() }
+    }
+    return 0
+}
+
+@os("windows")
+function systemListen(h: isize, backlog: i32): isize {
+    unsafe {
+        if listen(h as usize, backlog) != 0 { return lastError() }
+    }
+    return 0
+}
+
+@os("windows")
+function systemAccept(h: isize): isize {
+    var s: usize = 0
+    unsafe { s = accept(h as usize, 0 as *mut u8, 0 as *mut i32) }
+    if s == !(0 as usize) { return lastError() }
+    return s as isize
+}
+
+@os("windows")
+function systemReceive(h: isize, buffer: &mut []u8): isize {
+    let size: i32 = if buffer.len() > 1073741824 { 1073741824 } else { buffer.len() as i32 }
+    var n: i32 = 0
+    unsafe { n = recv(h as usize, buffer.ptr() as *mut u8, size, 0) }
+    if n < 0 { return lastError() }
+    return n as isize
+}
+
+@os("windows")
+function systemSend(h: isize, data: &[]u8): isize {
+    let size: i32 = if data.len() > 1073741824 { 1073741824 } else { data.len() as i32 }
+    var n: i32 = 0
+    unsafe { n = send(h as usize, data.ptr(), size, 0) }
+    if n < 0 { return lastError() }
+    return n as isize
+}
+
+@os("windows")
+function systemSendTo(h: isize, data: &[]u8, address: &[]u8): isize {
+    var n: i32 = 0
+    unsafe { n = sendto(h as usize, data.ptr(), data.len() as i32, 0, address.ptr(), address.len() as i32) }
+    if n < 0 { return lastError() }
+    return n as isize
+}
+
+@os("windows")
+function systemReceiveFrom(h: isize, buffer: &mut []u8, from: &mut [128]u8): isize {
+    var length: i32 = 128
+    var n: i32 = 0
+    unsafe { n = recvfrom(h as usize, buffer.ptr() as *mut u8, buffer.len() as i32, 0, from.ptr() as *mut u8, &mut length as *mut i32) }
+    if n < 0 {
+        let e = lastError()
+        if e == -10040 { return buffer.len() as isize } // WSAEMSGSIZE: the datagram was longer; the start is there
+        return e
+    }
+    return n as isize
+}
+
+@os("windows")
+function systemShutdown(h: isize, how: i32): isize {
+    unsafe {
+        if shutdown(h as usize, how) != 0 { return lastError() }
+    }
+    return 0
+}
+
+@os("windows")
+function systemSetOption(h: isize, level: i32, name: i32, value: i32): isize {
+    var v = value
+    unsafe {
+        if setsockopt(h as usize, level, name, &v as *const i32 as *const u8, 4) != 0 { return lastError() }
+    }
+    return 0
+}
+
+@os("windows")
+function systemGetOption(h: isize, level: i32, name: i32): isize {
+    var v: i32 = 0
+    var length: i32 = 4
+    unsafe {
+        if getsockopt(h as usize, level, name, &mut v as *mut i32 as *mut u8, &mut length as *mut i32) != 0 { return lastError() }
+    }
+    return v as isize
+}
+
+@os("windows")
+function systemAddress(h: isize, peer: bool, out: &mut [128]u8): isize {
+    var length: i32 = 128
+    var r: i32 = 0
+    unsafe {
+        if peer { r = getpeername(h as usize, out.ptr() as *mut u8, &mut length as *mut i32) } else { r = getsockname(h as usize, out.ptr() as *mut u8, &mut length as *mut i32) }
+    }
+    if r != 0 { return lastError() }
+    return 0
+}
+
+// WSAPOLLFD: the socket (pointer-sized), events, revents (16-bit).
+@os("windows")
+function systemPoll(h: isize, forWrite: bool, millis: i32): isize {
+    var fd: [16]u8 = [0; 16]
+    let p = sizeOf[usize]()
+    unsafe {
+        *(fd.ptr() as *mut usize) = h as usize
+        *((fd.ptr() as usize + p) as *mut i16) = if forWrite { 0x10 } else { 0x100 } // POLLWRNORM / POLLRDNORM
+    }
+    var r: i32 = 0
+    unsafe { r = WSAPoll(fd.ptr() as *mut u8, 1, millis) }
+    if r < 0 { return lastError() }
+    return r as isize
+}
+
+// How a connect that poll said is over ended: 0, or the error (as SO_ERROR gives it). Asking
+// SO_ERROR on Windows takes about 10 ms after a connect, so it is asked only when poll's
+// answer says the connect failed (POLLERR, POLLHUP).
+@os("windows")
+function connectOutcome(h: isize): isize {
+    var fd: [16]u8 = [0; 16]
+    let p = sizeOf[usize]()
+    var flags: i16 = 0
+    unsafe {
+        *(fd.ptr() as *mut usize) = h as usize
+        *((fd.ptr() as usize + p) as *mut i16) = 0x10 // POLLWRNORM
+        if WSAPoll(fd.ptr() as *mut u8, 1, 0) < 0 { return lastError() }
+        flags = *((fd.ptr() as usize + p + 2) as *const i16)
+    }
+    if flags & 0x3 == 0 { return 0 } // neither POLLERR nor POLLHUP: connected
+    let e = systemGetOption(h, SOL_SOCKET, SO_ERROR)
+    return if e == 0 { -10061 } else { e } // WSAECONNREFUSED if it says no more
+}
+
+@os("windows")
+function systemSetBlocking(h: isize, blocking: bool): isize {
+    var on: u32 = if blocking { 0 } else { 1 }
+    unsafe {
+        if ioctlsocket(h as usize, 0x8004667Eu32 as i32, &mut on as *mut u32) != 0 { return lastError() } // FIONBIO
+    }
+    return 0
+}
+
+// A UDP socket otherwise fails its next receive when a datagram it sent found no one.
+@os("windows")
+function udpQuirks(h: isize) {
+    var off: u32 = 0
+    var returned: u32 = 0
+    unsafe {
+        WSAIoctl(h as usize, 0x9800000C, &off as *const u32 as *const u8, 4, 0 as *mut u8, 0,
+                 &mut returned as *mut u32, 0 as *mut u8, 0 as *mut u8) // SIO_UDP_CONNRESET
+    }
+}
+
+@os("windows")
+function putFamily(out: &mut [128]u8, family: i32, length: usize) { bytes.putU16Le(out, 0, family as u16) }
+
+@os("windows")
+function familyOf(raw: &[128]u8): i32 { return bytes.u16Le(raw, 0) as i32 }
+
+@os("windows")
+function errorKind(code: isize): ErrorKind {
+    return match 0 - code {
+        10061 => ErrorKind.ConnectionRefused,
+        10054 => ErrorKind.ConnectionReset,
+        10053 => ErrorKind.ConnectionAborted,
+        10060 => ErrorKind.TimedOut,
+        10048 => ErrorKind.AddressInUse,
+        10049 => ErrorKind.AddressNotAvailable,
+        10051 | 10065 => ErrorKind.NetworkUnreachable,
+        10057 | 10058 => ErrorKind.NotConnected,
+        10013 => ErrorKind.PermissionDenied,
+        10035 => ErrorKind.WouldBlock,
+        10004 => ErrorKind.Interrupted,
+        10022 => ErrorKind.InvalidInput,
+        11001 | 11004 => ErrorKind.HostNotFound,
+        10047 | 10045 => ErrorKind.Unsupported, // (local sockets before Windows 10 1803)
+        _ => ErrorKind.Other,
+    }
+}
+
+@os("windows")
+function systemLookup(host: &str, out: &mut List[IpAddress]): ! {
+    winsock()
+    addressInfo(host, out)?
+}

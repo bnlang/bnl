@@ -1,0 +1,9 @@
+// `i++` and `for (start; condition; step)` are not part of the language: each gets one error
+// that says what to write.
+function main() {
+    var n = 0
+    n++
+    n--
+    for (var i = 0; i < 3; i++) { n += i }
+    println("{n}")
+}

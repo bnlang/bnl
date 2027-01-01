@@ -1,0 +1,199 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// DNS messages (RFC 1035): making a query and reading the answer. Only the bytes: sending
+// them is std.net's work (`net.lookup` uses this on Linux, which has no system resolver to
+// ask), so they can be tested, and used over any transport.
+//
+//     import std.dns
+//     let query = dns.encodeQuery(0x1234, "example.com", dns.TYPE_A)?
+//     // ... send it to a DNS server (UDP port 53), receive `reply` ...
+//     let answer = dns.decodeResponse(reply.items())?
+//     for r in answer.answers {
+//         if r.kind == dns.TYPE_A { ... r.data has the 4 bytes of the address ... }
+//     }
+//
+// To ask the system's DNS servers: net.lookupSrv, net.lookupTxt, net.lookupMx.
+
+import alloc.list { List }
+import core.bytes
+
+// Record types.
+public const TYPE_A: u16 = 1      // an IPv4 address (4 bytes)
+public const TYPE_NS: u16 = 2
+public const TYPE_CNAME: u16 = 5  // another name for the same host
+public const TYPE_SOA: u16 = 6
+public const TYPE_PTR: u16 = 12
+public const TYPE_MX: u16 = 15
+public const TYPE_TXT: u16 = 16
+public const TYPE_AAAA: u16 = 28  // an IPv6 address (16 bytes)
+public const TYPE_SRV: u16 = 33   // a service: its host and port (RFC 2782)
+
+// Response codes.
+public const OK: u8 = 0
+public const FORMAT_ERROR: u8 = 1
+public const SERVER_FAILURE: u8 = 2
+public const NAME_ERROR: u8 = 3   // the name does not exist (NXDOMAIN)
+public const NOT_IMPLEMENTED: u8 = 4
+public const REFUSED: u8 = 5
+
+// A record of the answer.
+public struct Record {
+    public name: string     // "example.com" (no dot at the end)
+    public kind: u16        // TYPE_A, ...
+    public ttl: u32         // seconds it may be kept
+    public data: List[u8]   // as sent: 4 bytes for A, 16 for AAAA, ...
+    public target: string   // the name in a CNAME, NS, PTR, MX or SRV record (else "")
+}
+
+// A service (an SRV record): where to connect, which first.
+public struct Srv {
+    public priority: u16    // lower first
+    public weight: u16      // among the same priority, more often for more weight
+    public port: u16
+    public target: string   // the host
+}
+
+// An SRV record's service (null for other records).
+public function srvOf(r: &Record): Srv? {
+    if r.kind != TYPE_SRV || r.data.len() < 7 { return null }
+    let d = r.data.items()
+    return Srv { priority: bytes.u16Be(d, 0), weight: bytes.u16Be(d, 2), port: bytes.u16Be(d, 4), target: r.target.copy() }
+}
+
+// The text of a TXT record: its strings one after the other ("" for other records).
+public function textOf(r: &Record): string {
+    var out = string.new()
+    if r.kind != TYPE_TXT { return out }
+    let d = r.data.items()
+    var at: usize = 0
+    while at < d.len() {
+        let n = d[at] as usize
+        at += 1
+        if at + n > d.len() { break }
+        for k in 0..n { out.pushByte(d[at + k]) }
+        at += n
+    }
+    return out
+}
+
+// A DNS server's reply.
+public struct Response {
+    public id: u16
+    public code: u8          // OK, NAME_ERROR, ...
+    public truncated: bool   // too big for UDP: ask again over TCP
+    public answers: List[Record]
+}
+
+// A query for the records of type `kind` of `name` ("example.com" or "example.com."), with
+// recursion wanted (the server finds the answer itself). `id` is chosen by the asker
+// (randomly) and comes back in the reply.
+public function encodeQuery(id: u16, name: &str, kind: u16): List[u8]! {
+    var out: List[u8] = List.new()
+    bytes.pushU16Be(&mut out, id)
+    bytes.pushU16Be(&mut out, 0x0100) // a standard query, recursion desired
+    bytes.pushU16Be(&mut out, 1)      // one question
+    bytes.pushU16Be(&mut out, 0)
+    bytes.pushU16Be(&mut out, 0)
+    bytes.pushU16Be(&mut out, 0)
+    encodeName(&mut out, name)?
+    bytes.pushU16Be(&mut out, kind)
+    bytes.pushU16Be(&mut out, 1) // class IN
+    return out
+}
+
+function encodeName(out: &mut List[u8], name: &str): ! {
+    let b = name.bytes()
+    var end = b.len()
+    if end > 0 && b[end - 1] == '.' as u8 { end -= 1 }
+    if end == 0 || end > 253 { return error(Error.of(ErrorKind.InvalidInput, "not a host name")) }
+    var start: usize = 0
+    for i in 0..=end {
+        if i < end && b[i] != '.' as u8 { continue }
+        let n = i - start
+        if n == 0 || n > 63 { return error(Error.of(ErrorKind.InvalidInput, "not a host name (each part is 1 to 63 characters)")) }
+        out.push(n as u8)
+        out.pushAll(&b[start..i])
+        start = i + 1
+    }
+    out.push(0)
+}
+
+// Reads a reply. Fails (InvalidData) if it is not a well-formed DNS response.
+public function decodeResponse(message: &[]u8): Response! {
+    if message.len() < 12 { return error(bad()) }
+    let flags = bytes.u16Be(message, 2)
+    if (flags & 0x8000) == 0 { return error(bad()) } // a query, not a response
+    let questions = bytes.u16Be(message, 4)
+    let answerCount = bytes.u16Be(message, 6)
+    var at: usize = 12
+    for i in 0..questions {
+        var skipped = string.new()
+        at = decodeName(message, at, &mut skipped)?
+        at += 4
+        if at > message.len() { return error(bad()) }
+    }
+    var answers: List[Record] = List.new()
+    for i in 0..answerCount {
+        var name = string.new()
+        at = decodeName(message, at, &mut name)?
+        if at + 10 > message.len() { return error(bad()) }
+        let kind = bytes.u16Be(message, at)
+        let ttl = bytes.u32Be(message, at + 4)
+        let length = bytes.u16Be(message, at + 8) as usize
+        at += 10
+        if at + length > message.len() { return error(bad()) }
+        var data: List[u8] = List.withCapacity(length)
+        data.pushAll(&message[at..at + length])
+        // names inside the data may point into the rest of the message: read them now
+        var target = string.new()
+        if kind == TYPE_CNAME || kind == TYPE_NS || kind == TYPE_PTR {
+            let _ = decodeName(message, at, &mut target)?
+        } else if kind == TYPE_MX && length > 2 {
+            let _ = decodeName(message, at + 2, &mut target)?
+        } else if kind == TYPE_SRV && length > 6 {
+            let _ = decodeName(message, at + 6, &mut target)?
+        }
+        at += length
+        answers.push(Record { name: name, kind: kind, ttl: ttl, data: data, target: target })
+    }
+    return Response {
+        id: bytes.u16Be(message, 0), code: (flags & 15) as u8, truncated: (flags & 0x0200) != 0, answers: answers,
+    }
+}
+
+// The name at `at` into `out` ("www.example.com"), following compression pointers; gives
+// where the name ends in the message.
+function decodeName(message: &[]u8, at: usize, out: &mut string): usize! {
+    var p = at
+    var end: usize = 0       // after the name where it was first met (before any pointer)
+    var jumped = false
+    var jumps = 0
+    for {
+        if p >= message.len() { return error(bad()) }
+        let n = message[p] as usize
+        if n == 0 {
+            if !jumped { end = p + 1 }
+            return end
+        }
+        if (n & 0xC0) == 0xC0 { // a pointer to an earlier name
+            if p + 1 >= message.len() { return error(bad()) }
+            if !jumped { end = p + 2 }
+            jumped = true
+            jumps += 1
+            if jumps > 64 { return error(bad()) } // a loop
+            p = ((n & 0x3F) << 8) | message[p + 1] as usize
+            continue
+        }
+        if (n & 0xC0) != 0 || p + 1 + n > message.len() { return error(bad()) }
+        if out.len() > 0 { out.pushByte('.' as u8) }
+        for k in 0..n {
+            let c = message[p + 1 + k]
+            out.pushByte(if c < 0x80 { c } else { '?' as u8 }) // names are ASCII (Punycode for others)
+        }
+        if out.len() > 255 { return error(bad()) }
+        p += 1 + n
+    }
+}
+
+function bad(): Error { return Error.of(ErrorKind.InvalidData, "not a valid DNS response") }

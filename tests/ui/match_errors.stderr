@@ -1,0 +1,147 @@
+error: variant `Red` is defined more than once
+ --> tests/ui/match_errors.bnl:9:26
+  |
+9 | enum Color { Red, Green, Red }
+  |                          ^^^
+
+error: enum `List` contains itself, so it would have no end
+  --> tests/ui/match_errors.bnl:16:6
+   |
+16 | enum List {
+   |      ^^^^
+   = help: store a reference instead, e.g. `&List`
+
+error: this `match` does not handle every possible value
+  --> tests/ui/match_errors.bnl:22:18
+   |
+22 |     return match s {
+   |                  ^
+   = note: not handled: `.Rect(...)`, `.Empty`
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: this `match` does not handle every possible value
+  --> tests/ui/match_errors.bnl:28:18
+   |
+28 |     return match m {
+   |                  ^
+   = note: not handled: some `.Some(...)` values
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: this `match` does not handle every possible value
+  --> tests/ui/match_errors.bnl:35:19
+   |
+35 |     let x = match n {
+   |                   ^
+   = note: not handled: `101..=199`
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: this `match` does not handle every possible value
+  --> tests/ui/match_errors.bnl:39:19
+   |
+39 |     let y = match b {
+   |                   ^
+   = note: not handled: `false`
+   = help: add arms for them, or `_ => ...` for everything else
+
+error: enum `Shape` has no variant `Triangle`
+  --> tests/ui/match_errors.bnl:46:19
+   |
+46 |     let a = Shape.Triangle(1.0)
+   |                   ^^^^^^^^
+   = help: its variants are: `.Circle(...)`, `.Rect(...)`, `.Empty`
+
+error: `Shape.Circle` needs its data
+  --> tests/ui/match_errors.bnl:47:13
+   |
+47 |     let b = Shape.Circle
+   |             ^^^^^^^^^^^^
+   = help: give 1 value: `Shape.Circle(...)`
+
+error: `Shape.Empty` has no data
+  --> tests/ui/match_errors.bnl:48:13
+   |
+48 |     let d = Shape.Empty()
+   |             ^^^^^^^^^^^^^
+   = help: write it without `()`: `Shape.Empty`
+
+error: `Shape.Rect` takes 2 values, but 1 was given
+  --> tests/ui/match_errors.bnl:49:13
+   |
+49 |     let e = Shape.Rect(1.0)
+   |             ^^^^^^^^^^^^^^^
+
+error: cannot tell which enum `.Circle` belongs to
+  --> tests/ui/match_errors.bnl:50:13
+   |
+50 |     let f = .Circle(1.0)
+   |             ^^^^^^^
+   = help: write the enum's name in front, e.g. `MyEnum.Circle`
+
+error: `Empty` here would match every value and name it `Empty`
+  --> tests/ui/match_errors.bnl:52:9
+   |
+52 |         Empty => 1
+   |         ^^^^^
+   = help: to match the variant, write `.Empty`
+
+error: `.Circle` has 1 value, but the pattern has 2
+  --> tests/ui/match_errors.bnl:55:9
+   |
+55 |         .Circle(r, extra) => 1
+   |         ^^^^^^^^^^^^^^^^^
+
+error: `.Rect` has data: match it with `.Rect(_, _)`
+  --> tests/ui/match_errors.bnl:56:9
+   |
+56 |         .Rect => 2
+   |         ^^^^^
+
+error: `.Empty` has no data
+  --> tests/ui/match_errors.bnl:57:9
+   |
+57 |         .Empty(x) => 3
+   |         ^^^^^^^^^
+   = help: write it without `()`: `.Empty`
+
+error: enum `Shape` has no variant `Hexagon`
+  --> tests/ui/match_errors.bnl:58:10
+   |
+58 |         .Hexagon => 4
+   |          ^^^^^^^
+   = help: its variants are: `.Circle(...)`, `.Rect(...)`, `.Empty`
+
+error: `match` cannot be used on a float number
+  --> tests/ui/match_errors.bnl:60:19
+   |
+60 |     let i = match 1.5 {
+   |                   ^^^
+   = help: compare floats with `if` and `<` / `>` instead
+
+warning: this arm is never used
+  --> tests/ui/match_errors.bnl:65:9
+   |
+65 |         .Green => 2
+   |         ^^^^^^ the arms above already match every value it matches
+
+error: the arms of this `match` have different types: an integer and `&str`
+  --> tests/ui/match_errors.bnl:69:24
+   |
+69 |         .Rect(_, _) => "two"
+   |                        ^^^^^
+   = help: every arm must produce a value of the same type
+
+error: enum values have no fields; `radius` cannot be read
+  --> tests/ui/match_errors.bnl:73:15
+   |
+73 |     let m = s.radius
+   |               ^^^^^^
+   = help: use `match` to look at the data inside a variant
+
+error: this range matches nothing
+  --> tests/ui/match_errors.bnl:75:9
+   |
+75 |         10..1 => 0
+   |         ^^^^^
+   = help: the start must be smaller than the end (`..` leaves out the end)
+
+bnl0: 20 errors

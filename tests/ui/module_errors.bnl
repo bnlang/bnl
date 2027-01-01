@@ -1,0 +1,22 @@
+// Errors for modules, `import` and `public`.
+
+import app.modules.shapes
+import app.modules.shapes { Square, helper, Missing }
+import app.modules.shapes { twice }
+
+function twice(x: i32): i32 { return x }
+
+function main() {
+    let a = shapes.helper()
+    let b = shapes.LIMIT
+    let c: shapes.Internal = shapes.Internal { v: 1 }
+    let s = Square { side: 1, secret: 2 }
+    let d = Square.new(2).secret
+    let e = Square.new(2).hidden()
+    let f = shapes.unknown(1)
+    let g = shapes
+    let h: u8 = shapes.MAX
+    let i = shapes.Square.new(1).side + shapes.twice(2)
+    let j: shapes.Area = Square.new(1)
+    let k = nomodule.thing()
+}

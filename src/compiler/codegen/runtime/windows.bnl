@@ -1,0 +1,270 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The start code and runtime pieces of a Windows program (x64 and x86): assembly that
+// codegen.bnl adds to each program.
+
+// Windows x64 runtime pieces normally provided by a C runtime.
+public const WINDOWS_RUNTIME = "
+    .text
+    .globl __chkstk
+__chkstk:
+    pushq %rcx
+    pushq %rax
+    cmpq $0x1000, %rax
+    leaq 24(%rsp), %rcx
+    jb 1f
+2:
+    subq $0x1000, %rcx
+    testq %rcx, (%rcx)
+    subq $0x1000, %rax
+    cmpq $0x1000, %rax
+    ja 2b
+1:
+    subq %rax, %rcx
+    testq %rcx, (%rcx)
+    popq %rax
+    popq %rcx
+    retq
+
+    .globl memmove
+    .globl memcpy
+memmove:
+memcpy:
+    jmp bnl_copy
+
+    .globl memset
+memset:
+    jmp bnl_fill
+
+    .data
+    .globl _fltused
+_fltused:
+    .long 0
+"
+
+// Windows x86 (32-bit) runtime pieces normally provided by a C runtime: the stack probe,
+// memory copies, and 64-bit division (the processor divides 64 bits by 32 only). Names
+// have the `_` of 32-bit Windows C functions; the division helpers pop their arguments.
+public const WINDOWS_X86_RUNTIME = "
+    .text
+    .globl __chkstk
+__chkstk:
+    pushl %ecx
+    leal 8(%esp), %ecx
+1:
+    cmpl $0x1000, %eax
+    jb 2f
+    subl $0x1000, %ecx
+    testl %ecx, (%ecx)
+    subl $0x1000, %eax
+    jmp 1b
+2:
+    subl %eax, %ecx
+    testl %ecx, (%ecx)
+    movl %esp, %eax
+    movl %ecx, %esp
+    movl (%eax), %ecx
+    movl 4(%eax), %eax
+    pushl %eax
+    retl
+
+    .globl _memmove
+    .globl _memcpy
+_memmove:
+_memcpy:
+    pushl %esi
+    pushl %edi
+    movl 12(%esp), %edi
+    movl 16(%esp), %esi
+    movl 20(%esp), %ecx
+    movl %edi, %eax
+    movl %edi, %edx
+    subl %esi, %edx
+    cmpl %ecx, %edx
+    jae 3f
+    leal -1(%esi,%ecx), %esi
+    leal -1(%edi,%ecx), %edi
+    std
+    rep movsb
+    cld
+    jmp 4f
+3:
+    rep movsb
+4:
+    popl %edi
+    popl %esi
+    retl
+
+    .globl _memset
+_memset:
+    pushl %edi
+    movl 8(%esp), %edi
+    movl 12(%esp), %eax
+    movl 16(%esp), %ecx
+    movl %edi, %edx
+    rep stosb
+    movl %edx, %eax
+    popl %edi
+    retl
+
+# bnl_udivmod64: the 4 words at (%ecx) (a low, a high, b low, b high) become
+# (quotient low, quotient high, remainder low, remainder high).
+bnl_udivmod64:
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    pushl %ebp
+    movl %ecx, %ebp
+    movl (%ebp), %eax
+    movl 4(%ebp), %edx
+    movl 8(%ebp), %ebx
+    movl 12(%ebp), %esi
+    testl %esi, %esi
+    jnz 5f
+    movl %eax, %ecx
+    movl %edx, %eax
+    xorl %edx, %edx
+    divl %ebx
+    movl %eax, %edi
+    movl %ecx, %eax
+    divl %ebx
+    movl %eax, (%ebp)
+    movl %edi, 4(%ebp)
+    movl %edx, 8(%ebp)
+    movl $0, 12(%ebp)
+    jmp 8f
+5:
+    xorl %ecx, %ecx
+    xorl %edi, %edi
+    pushl $64
+6:
+    shll $1, %eax
+    rcll $1, %edx
+    rcll $1, %ecx
+    rcll $1, %edi
+    jc 7f
+    cmpl %esi, %edi
+    jb 9f
+    ja 7f
+    cmpl %ebx, %ecx
+    jb 9f
+7:
+    subl %ebx, %ecx
+    sbbl %esi, %edi
+    orl $1, %eax
+9:
+    decl (%esp)
+    jnz 6b
+    addl $4, %esp
+    movl %eax, (%ebp)
+    movl %edx, 4(%ebp)
+    movl %ecx, 8(%ebp)
+    movl %edi, 12(%ebp)
+8:
+    popl %ebp
+    popl %edi
+    popl %esi
+    popl %ebx
+    retl
+
+    .globl __aulldiv
+__aulldiv:
+    leal 4(%esp), %ecx
+    calll bnl_udivmod64
+    movl 4(%esp), %eax
+    movl 8(%esp), %edx
+    retl $16
+
+    .globl __aullrem
+__aullrem:
+    leal 4(%esp), %ecx
+    calll bnl_udivmod64
+    movl 12(%esp), %eax
+    movl 16(%esp), %edx
+    retl $16
+
+# Signed: divide the sizes, then set the sign (the quotient: negative if the signs differ;
+# the remainder: the sign of a).
+    .globl __alldiv
+__alldiv:
+    pushl %ebx
+    xorl %ebx, %ebx
+    movl 12(%esp), %edx
+    testl %edx, %edx
+    jns 1f
+    movl 8(%esp), %eax
+    negl %eax
+    adcl $0, %edx
+    negl %edx
+    movl %eax, 8(%esp)
+    movl %edx, 12(%esp)
+    xorl $1, %ebx
+1:
+    movl 20(%esp), %edx
+    testl %edx, %edx
+    jns 2f
+    movl 16(%esp), %eax
+    negl %eax
+    adcl $0, %edx
+    negl %edx
+    movl %eax, 16(%esp)
+    movl %edx, 20(%esp)
+    xorl $1, %ebx
+2:
+    leal 8(%esp), %ecx
+    calll bnl_udivmod64
+    movl 8(%esp), %eax
+    movl 12(%esp), %edx
+    testl %ebx, %ebx
+    jz 3f
+    negl %eax
+    adcl $0, %edx
+    negl %edx
+3:
+    popl %ebx
+    retl $16
+
+    .globl __allrem
+__allrem:
+    pushl %ebx
+    xorl %ebx, %ebx
+    movl 12(%esp), %edx
+    testl %edx, %edx
+    jns 1f
+    movl 8(%esp), %eax
+    negl %eax
+    adcl $0, %edx
+    negl %edx
+    movl %eax, 8(%esp)
+    movl %edx, 12(%esp)
+    movl $1, %ebx
+1:
+    movl 20(%esp), %edx
+    testl %edx, %edx
+    jns 2f
+    movl 16(%esp), %eax
+    negl %eax
+    adcl $0, %edx
+    negl %edx
+    movl %eax, 16(%esp)
+    movl %edx, 20(%esp)
+2:
+    leal 8(%esp), %ecx
+    calll bnl_udivmod64
+    movl 16(%esp), %eax
+    movl 20(%esp), %edx
+    testl %ebx, %ebx
+    jz 3f
+    negl %eax
+    adcl $0, %edx
+    negl %edx
+3:
+    popl %ebx
+    retl $16
+
+    .data
+    .globl __fltused
+__fltused:
+    .long 0
+"

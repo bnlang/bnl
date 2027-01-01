@@ -1,0 +1,584 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// JSON (RFC 8259): reading text into a Value, building Values, writing them back.
+//
+//     import core.json
+//     import core.json { Value }
+//
+//     let v = json.parse("{\"user\": {\"name\": \"Rahim\", \"age\": 30}, \"tags\": [\"a\", \"b\"]}")?
+//     println(v.get("user").get("name").text())        // Rahim ("" if missing or not text)
+//     if let age = v.get("user").get("age").asInt() { ... }
+//     for tag in v.get("tags").items() { ... }
+//
+//     var out = json.object()
+//     out.set("ok", json.boolean(true))
+//     out.set("count", json.integer(3))
+//     var list = json.array()
+//     list.push(json.text("x"))
+//     out.set("items", list)
+//     println(out.toJson())                             // {"ok":true,"count":3,"items":["x"]}
+//     println(out.toJsonPretty())
+//
+// get / at on something missing give a Null (never a crash), so paths can be chained.
+// Parsing is strict: errors say where ("line 3, column 14: expected ',' or '}'"). Integers
+// that fit i64 stay exact; other numbers are f64 (read and written exactly, core.float).
+// Objects keep their order; with a repeated key, `get` gives the last.
+
+import alloc.list { List }
+import core.float
+import core.bytes
+import alloc.box { Box }
+import core.atomic { atomicLoad, atomicCompareSwap }
+
+public struct Member {
+    public key: string
+    public value: Value
+}
+
+public enum Value {
+    Null
+    Bool(value: bool)
+    Integer(value: i64)
+    Number(value: f64)
+    String(value: string)
+    Array(items: List[Value])
+    Object(members: List[Member])
+
+    public function isNull(self): bool {
+        return match self { .Null => true, _ => false }
+    }
+    public function isBool(self): bool { return match self { .Bool(_) => true, _ => false } }
+    public function isNumber(self): bool { return match self { .Integer(_) => true, .Number(_) => true, _ => false } }
+    public function isString(self): bool { return match self { .String(_) => true, _ => false } }
+    public function isArray(self): bool { return match self { .Array(_) => true, _ => false } }
+    public function isObject(self): bool { return match self { .Object(_) => true, _ => false } }
+
+    // "null", "boolean", "number", "string", "array", "object".
+    public function kind(self): &str {
+        return match self {
+            .Null => "null"
+            .Bool(_) => "boolean"
+            .Integer(_) => "number"
+            .Number(_) => "number"
+            .String(_) => "string"
+            .Array(_) => "array"
+            .Object(_) => "object"
+        }
+    }
+
+    public function asBool(self): bool? {
+        return match self { .Bool(b) => b, _ => null }
+    }
+
+    // A number that is a whole number fitting i64.
+    public function asInt(self): i64? {
+        match self {
+            .Integer(n) => { return n }
+            .Number(x) => {
+                if x == x && x >= -9223372036854775808.0 && x < 9223372036854775808.0 && (x as i64) as f64 == x { return x as i64 }
+                return null
+            }
+            _ => { return null }
+        }
+    }
+
+    public function asFloat(self): f64? {
+        return match self { .Integer(n) => n as f64, .Number(x) => x, _ => null }
+    }
+
+    // The text of a string ("" for anything else).
+    public function text(self): &str {
+        match self {
+            .String(s) => { return s.text() }
+            _ => { return "" }
+        }
+    }
+
+    // The text of a string, or null for anything else.
+    public function asText(self): string? {
+        match self {
+            .String(s) => { return string.from(s.text()) }
+            _ => { return null }
+        }
+    }
+
+    // The member `key` of an object (Null if missing or not an object).
+    public function get(self, key: &str): &Value {
+        match self {
+            .Object(members) => {
+                var i = members.len()
+                while i > 0 {
+                    i -= 1
+                    if members.items()[i].key.text() == key { return &members.items()[i].value }
+                }
+            }
+            _ => {}
+        }
+        return missing()
+    }
+
+    // Whether an object has `key`.
+    public function has(self, key: &str): bool {
+        match self {
+            .Object(members) => {
+                for m in members.iter() {
+                    if m.key.text() == key { return true }
+                }
+            }
+            _ => {}
+        }
+        return false
+    }
+
+    // Item `index` of an array (Null if out of range or not an array).
+    public function at(self, index: usize): &Value {
+        match self {
+            .Array(items) => { if index < items.len() { return &items.items()[index] } }
+            _ => {}
+        }
+        return missing()
+    }
+
+    // The items of an array (none for anything else).
+    public function items(self): &[]Value {
+        match self {
+            .Array(items) => { return items.items() }
+            _ => { return &[] }
+        }
+    }
+
+    // The members of an object, in order (none for anything else).
+    public function members(self): &[]Member {
+        match self {
+            .Object(members) => { return members.items() }
+            _ => { return &[] }
+        }
+    }
+
+    // Items of an array, members of an object, bytes of a string; 0 for the rest.
+    public function len(self): usize {
+        return match self {
+            .Array(items) => items.len()
+            .Object(members) => members.len()
+            .String(s) => s.len()
+            _ => 0
+        }
+    }
+
+    // Sets `key` of an object (replacing it if there); fails on anything else.
+    public function set(mut self, key: &str, value: Value) {
+        match self {
+            .Object(members) => {
+                for i in 0..members.len() {
+                    if members.items()[i].key.text() == key {
+                        members.itemsMut()[i].value = value
+                        return
+                    }
+                }
+                members.push(Member { key: string.from(key), value: value })
+            }
+            _ => { panic("json: set on a {self.kind()}, not an object") }
+        }
+    }
+
+    // Removes `key` from an object; whether it was there.
+    public function remove(mut self, key: &str): bool {
+        match self {
+            .Object(members) => {
+                for i in 0..members.len() {
+                    if members.items()[i].key.text() == key {
+                        let _ = members.remove(i)
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+        return false
+    }
+
+    // Adds to the end of an array; fails on anything else.
+    public function push(mut self, value: Value) {
+        match self {
+            .Array(items) => { items.push(value) }
+            _ => { panic("json: push on a {self.kind()}, not an array") }
+        }
+    }
+
+    // The value as compact JSON text.
+    public function toJson(self): string {
+        var out = string.new()
+        write(&mut out, self, false, 0)
+        return out
+    }
+
+    // The value as JSON text with line breaks and two-space indents.
+    public function toJsonPretty(self): string {
+        var out = string.new()
+        write(&mut out, self, true, 0)
+        return out
+    }
+
+    // Another Value with the same contents.
+    public function copy(self): Value {
+        return match self {
+            .Null => .Null
+            .Bool(b) => .Bool(b)
+            .Integer(n) => .Integer(n)
+            .Number(x) => .Number(x)
+            .String(s) => .String(string.from(s.text()))
+            .Array(items) => Value.Array(copyItems(items.items()))
+            .Object(members) => Value.Object(copyMembers(members.items()))
+        }
+    }
+}
+
+function copyItems(items: &[]Value): List[Value] {
+    var c: List[Value] = List.new()
+    for v in items { c.push(v.copy()) }
+    return c
+}
+
+function copyMembers(members: &[]Member): List[Member] {
+    var c: List[Member] = List.new()
+    for m in members { c.push(Member { key: string.from(m.key.text()), value: m.value.copy() }) }
+    return c
+}
+
+implement Display for Value {
+    function format(self, out: &mut string) { write(out, self, false, 0) }
+}
+
+// What get / at give for something missing: one Null, made at the first use, never freed.
+static MISSING: usize = 0
+
+function missing(): &Value {
+    unsafe {
+        var p = atomicLoad(&MISSING as *const usize)
+        if p == 0 {
+            let made = Box.new(Value.Null).intoRaw() as usize
+            p = atomicCompareSwap(&mut MISSING as *mut usize, 0, made)
+            if p == 0 { p = made } // else another thread was first (its one stays; this one is a few bytes)
+        }
+        return &*(p as *const Value)
+    }
+}
+
+// ---- making values ----
+
+public function nullValue(): Value { return Value.Null }
+public function boolean(b: bool): Value { return Value.Bool(b) }
+public function integer(n: i64): Value { return Value.Integer(n) }
+public function number(x: f64): Value { return Value.Number(x) }
+public function text(s: &str): Value { return Value.String(string.from(s)) }
+public function array(): Value { return Value.Array(List.new()) }
+public function object(): Value { return Value.Object(List.new()) }
+
+// An array of texts.
+public function texts(texts: &[]&str): Value {
+    var items: List[Value] = List.new()
+    for t in texts { items.push(Value.String(string.from(t))) }
+    return Value.Array(items)
+}
+
+// ---- writing ----
+
+// `text` as a JSON string, quotes included.
+public function quote(text: &str): string {
+    var out = string.new()
+    writeString(&mut out, text)
+    return out
+}
+
+function write(out: &mut string, v: &Value, pretty: bool, depth: usize) {
+    match v {
+        .Null => { out.push("null") }
+        .Bool(b) => { out.push(if b { "true" } else { "false" }) }
+        .Integer(n) => { out.push("{n}") }
+        .Number(x) => {
+            if x != x || x - x != 0.0 { out.push("null") } else { float.formatTo(out, x) } // no NaN or infinity in JSON
+        }
+        .String(s) => { writeString(out, s.text()) }
+        .Array(items) => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if pretty { newline(out, depth + 1) }
+                write(out, &items.items()[i], pretty, depth + 1)
+            }
+            if pretty { newline(out, depth) }
+            out.push("]")
+        }
+        .Object(members) => {
+            if members.len() == 0 { out.push("{{}}"); return }
+            out.push("{{")
+            for i in 0..members.len() {
+                if i > 0 { out.push(",") }
+                if pretty { newline(out, depth + 1) }
+                writeString(out, members.items()[i].key.text())
+                out.push(if pretty { ": " } else { ":" })
+                write(out, &members.items()[i].value, pretty, depth + 1)
+            }
+            if pretty { newline(out, depth) }
+            out.push("}}")
+        }
+    }
+}
+
+function newline(out: &mut string, depth: usize) {
+    out.push("\n")
+    for i in 0..depth { out.push("  ") }
+}
+
+const HEX: &str = "0123456789abcdef"
+
+function writeString(out: &mut string, text: &str) {
+    out.pushByte('"' as u8)
+    for c in text.bytes() {
+        if c == '"' as u8 { out.push("\\\"") }
+        else if c == '\\' as u8 { out.push("\\\\") }
+        else if c == '\n' as u8 { out.push("\\n") }
+        else if c == '\r' as u8 { out.push("\\r") }
+        else if c == '\t' as u8 { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 0x20 || c == 0x7F {
+            out.push("\\u00")
+            out.pushByte(HEX.bytes()[(c >> 4) as usize])
+            out.pushByte(HEX.bytes()[(c & 15) as usize])
+        } else {
+            out.pushByte(c)
+        }
+    }
+    out.pushByte('"' as u8)
+}
+
+// ---- reading ----
+
+// How deep arrays and objects may nest (deeper input is refused, not a stack overflow).
+public const MAX_DEPTH: usize = 512
+
+// The JSON value in `text` (white space around it is allowed, nothing else).
+public function parse(text: &str): Value! {
+    var p = Parser { b: text.bytes(), at: 0 }
+    p.space()
+    let v = p.value(0)?
+    p.space()
+    if p.at < p.b.len() { return error(p.error("text after the JSON value")) }
+    return v
+}
+
+struct Parser {
+    b: &[]u8
+    at: usize
+
+    function error(self, message: &str): Error {
+        var line: usize = 1
+        var column: usize = 1
+        var i: usize = 0
+        while i < self.at && i < self.b.len() {
+            if self.b[i] == '\n' as u8 {
+                line += 1
+                column = 1
+            } else if (self.b[i] & 0xC0) != 0x80 {
+                column += 1
+            }
+            i += 1
+        }
+        return Error.of(ErrorKind.InvalidData, "JSON: line {line}, column {column}: {message}")
+    }
+
+    function space(mut self) {
+        while self.at < self.b.len() {
+            let c = self.b[self.at]
+            if c != ' ' as u8 && c != '\n' as u8 && c != '\r' as u8 && c != '\t' as u8 { return }
+            self.at += 1
+        }
+    }
+
+    function value(mut self, depth: usize): Value! {
+        if self.at >= self.b.len() { return error(self.error("the text ends where a value should be")) }
+        let c = self.b[self.at]
+        if c == '{' as u8 {
+            if depth >= MAX_DEPTH { return error(self.error("nested deeper than {MAX_DEPTH}")) }
+            self.at += 1
+            var members: List[Member] = List.new()
+            self.space()
+            if self.at < self.b.len() && self.b[self.at] == '}' as u8 {
+                self.at += 1
+                return Value.Object(members)
+            }
+            for {
+                self.space()
+                if self.at >= self.b.len() || self.b[self.at] != '"' as u8 { return error(self.error("expected a key (a string in double quotes)")) }
+                let key = self.text()?
+                self.space()
+                if self.at >= self.b.len() || self.b[self.at] != ':' as u8 { return error(self.error("expected ':' after the key")) }
+                self.at += 1
+                self.space()
+                let v = self.value(depth + 1)?
+                members.push(Member { key: key, value: v })
+                self.space()
+                if self.at < self.b.len() && self.b[self.at] == ',' as u8 { self.at += 1; continue }
+                if self.at < self.b.len() && self.b[self.at] == '}' as u8 { self.at += 1; return Value.Object(members) }
+                return error(self.error("expected ',' or '}}'"))
+            }
+        }
+        if c == '[' as u8 {
+            if depth >= MAX_DEPTH { return error(self.error("nested deeper than {MAX_DEPTH}")) }
+            self.at += 1
+            var items: List[Value] = List.new()
+            self.space()
+            if self.at < self.b.len() && self.b[self.at] == ']' as u8 {
+                self.at += 1
+                return Value.Array(items)
+            }
+            for {
+                self.space()
+                items.push(self.value(depth + 1)?)
+                self.space()
+                if self.at < self.b.len() && self.b[self.at] == ',' as u8 { self.at += 1; continue }
+                if self.at < self.b.len() && self.b[self.at] == ']' as u8 { self.at += 1; return Value.Array(items) }
+                return error(self.error("expected ',' or ']'"))
+            }
+        }
+        if c == '"' as u8 { return Value.String(self.text()?) }
+        if c == 't' as u8 { self.word("true")?; return Value.Bool(true) }
+        if c == 'f' as u8 { self.word("false")?; return Value.Bool(false) }
+        if c == 'n' as u8 { self.word("null")?; return Value.Null }
+        if c == '-' as u8 || (c >= '0' as u8 && c <= '9' as u8) { return self.number()? }
+        return error(self.error("unexpected character"))
+    }
+
+    function word(mut self, w: &str): ! {
+        let n = w.len()
+        if self.at + n > self.b.len() || !bytes.equal(&self.b[self.at..self.at + n], w.bytes()) { return error(self.error("unexpected word (true, false or null?)")) }
+        self.at += n
+    }
+
+    function number(mut self): Value! {
+        let start = self.at
+        var whole = true
+        while self.at < self.b.len() {
+            let c = self.b[self.at]
+            if (c >= '0' as u8 && c <= '9' as u8) || c == '-' as u8 || c == '+' as u8 {
+                self.at += 1
+            } else if c == '.' as u8 || c == 'e' as u8 || c == 'E' as u8 {
+                whole = false
+                self.at += 1
+            } else {
+                break
+            }
+        }
+        let t = &self.b[start..self.at]
+        var copy: List[u8] = List.new()
+        copy.pushAll(t)
+        var s = string.new()
+        if let t2 = string.fromBytes(copy) { s = t2 }
+        if let x = float.parseJson(s.text()) {
+            if whole && t.len() <= 19 {
+                // exact as an integer when it fits
+                var n: i64 = 0
+                var negative = t[0] == '-' as u8
+                var ok = true
+                for i in (if negative { 1 } else { 0 })..t.len() {
+                    let d = (t[i] - '0' as u8) as i64
+                    if n > (9223372036854775807 - d) / 10 { ok = false; break }
+                    n = n * 10 + d
+                }
+                if ok { return Value.Integer(if negative { -n } else { n }) }
+            }
+            return Value.Number(x)
+        }
+        self.at = start
+        return error(self.error("not a JSON number"))
+    }
+
+    // A string at `at` (its opening quote), unescaped.
+    function text(mut self): string! {
+        self.at += 1
+        var out: List[u8] = List.new()
+        for {
+            if self.at >= self.b.len() { return error(self.error("the text ends inside a string")) }
+            let c = self.b[self.at]
+            if c == '"' as u8 {
+                self.at += 1
+                if let s = string.fromBytes(out) { return s }
+                return error(self.error("a string that is not UTF-8"))
+            }
+            if c < 0x20 { return error(self.error("a control character in a string (write it as \\n, \\t, \\u00XX)")) }
+            if c != '\\' as u8 {
+                out.push(c)
+                self.at += 1
+                continue
+            }
+            if self.at + 1 >= self.b.len() { return error(self.error("the text ends inside a string")) }
+            let e = self.b[self.at + 1]
+            self.at += 2
+            if e == '"' as u8 { out.push('"' as u8) }
+            else if e == '\\' as u8 { out.push('\\' as u8) }
+            else if e == '/' as u8 { out.push('/' as u8) }
+            else if e == 'b' as u8 { out.push(8) }
+            else if e == 'f' as u8 { out.push(12) }
+            else if e == 'n' as u8 { out.push('\n' as u8) }
+            else if e == 'r' as u8 { out.push('\r' as u8) }
+            else if e == 't' as u8 { out.push('\t' as u8) }
+            else if e == 'u' as u8 {
+                var code = self.hex4()?
+                if code >= 0xD800 && code <= 0xDBFF {
+                    // a surrogate pair: \uD83D\uDE00
+                    if self.at + 1 < self.b.len() && self.b[self.at] == '\\' as u8 && self.b[self.at + 1] == 'u' as u8 {
+                        self.at += 2
+                        let low = self.hex4()?
+                        if low < 0xDC00 || low > 0xDFFF { return error(self.error("a \\u surrogate without its pair")) }
+                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    } else {
+                        return error(self.error("a \\u surrogate without its pair"))
+                    }
+                } else if code >= 0xDC00 && code <= 0xDFFF {
+                    return error(self.error("a \\u surrogate without its pair"))
+                }
+                pushUtf8(&mut out, code)
+            } else {
+                self.at -= 2
+                return error(self.error("an unknown escape in a string"))
+            }
+        }
+    }
+
+    function hex4(mut self): u32! {
+        if self.at + 4 > self.b.len() { return error(self.error("\\u needs four hex digits")) }
+        var v: u32 = 0
+        for i in 0..4 {
+            let c = self.b[self.at + i]
+            var d: u32 = 0
+            if c >= '0' as u8 && c <= '9' as u8 { d = (c - '0' as u8) as u32 }
+            else if c >= 'a' as u8 && c <= 'f' as u8 { d = (c - 'a' as u8) as u32 + 10 }
+            else if c >= 'A' as u8 && c <= 'F' as u8 { d = (c - 'A' as u8) as u32 + 10 }
+            else { return error(self.error("\\u needs four hex digits")) }
+            v = v * 16 + d
+        }
+        self.at += 4
+        return v
+    }
+}
+
+function pushUtf8(out: &mut List[u8], c: u32) {
+    if c < 0x80 {
+        out.push(c as u8)
+    } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)) as u8)
+        out.push((0x80 | (c & 0x3F)) as u8)
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)) as u8)
+        out.push((0x80 | ((c >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (c & 0x3F)) as u8)
+    } else {
+        out.push((0xF0 | (c >> 18)) as u8)
+        out.push((0x80 | ((c >> 12) & 0x3F)) as u8)
+        out.push((0x80 | ((c >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (c & 0x3F)) as u8)
+    }
+}

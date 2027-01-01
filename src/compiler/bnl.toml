@@ -1,0 +1,12 @@
+# bnl, the Bnlang compiler. These details are built into bnl.exe (Windows: Properties → Details).
+# The version is also in main.bnl (VERSION) and is checked by the bnl-bootstrap build.
+
+[package]
+name = "bnl"
+version = "4.0.0"
+description = "Bnlang compiler"
+product = "Bnlang"
+copyright = "Copyright (c) 2026 Mamun and the Bnlang contributors"
+license = "MIT OR Apache-2.0"
+company = "Bnlang"
+icon = "bnlang.ico"

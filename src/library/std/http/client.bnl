@@ -1,0 +1,399 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The HTTP client, and its async form (for async functions, with std.task). A part of
+// std.http (std/http.bnl names what it shares): `import std.http` to use it.
+
+import alloc.list { List }
+import core.io { BufferedReader, writeAll }
+import core.bytes
+import core.text
+import std.net { TcpStream, SocketAddress, IpAddress, AsyncTcpStream }
+import core.bytes { Buffer }
+import std.tls
+import core.x509 { Pool }
+import std.url
+import std.time { Duration }
+import core.json { Value }
+import core.compress
+import std.http.message { Limits, Request, Response, bodyState, encodeRequest, followRedirect, readResponse, readResponseHead, sameName }
+import std.http.stream { AsyncStreamedResponse, StreamedResponse }
+import std.http.server { AsyncConnection, Connection }
+
+// Makes requests. Its settings can be changed: `var c = Client.new(); c.maxRedirects = 0`.
+public struct Client {
+    public timeout: Duration      // for connecting, and for each read and write
+    public maxRedirects: u32      // redirects followed (301, 302, 303, 307, 308); 0: none
+    public maxBodySize: usize     // a bigger response fails (InvalidData)
+    public userAgent: string
+    public tls: tls.Config        // for https://: the roots trusted; empty roots: the system's,
+                                  // read when an https:// request is sent
+
+    public function new(): Client {
+        var config = tls.Config.withRoots(Pool.new())
+        config.alpn.push(string.from("http/1.1"))
+        return Client {
+            timeout: Duration.seconds(30), maxRedirects: 10, maxBodySize: 64 * 1024 * 1024,
+            userAgent: string.from("bnl-http/1"), tls: config,
+        }
+    }
+
+    // GET `url`.
+    public function get(self, url: &str): Response! {
+        return self.send(Request.new("GET", url)?)?
+    }
+
+    // POST `body` (of this Content-Type) to `url`.
+    public function post(self, url: &str, contentType: &str, body: &[]u8): Response! {
+        var req = Request.new("POST", url)?
+        req.setBody(contentType, body)
+        return self.send(req)?
+    }
+
+    // POST a JSON value to `url`.
+    public function postJson(self, url: &str, value: &Value): Response! {
+        var req = Request.new("POST", url)?
+        req.setJson(value)
+        return self.send(req)?
+    }
+
+    // GET `url` and read the answer as JSON (a status other than 2xx fails).
+    public function getJson(self, url: &str): Value! {
+        let res = self.get(url)?
+        if !res.isSuccess() { return error(Error.of(ErrorKind.Other, "GET {url}: {res.status} {res.reason}")) }
+        return res.parseJson()?
+    }
+
+    // Sends the request and reads the response (following redirects). A response with any
+    // status is a result, not an error: look at `status`.
+    public function send(self, request: Request): Response! {
+        var req = request
+        if !req.headers.has("User-Agent") { req.headers.set("User-Agent", self.userAgent.text()) }
+        let decode = !req.headers.has("Accept-Encoding")
+        if decode { req.headers.set("Accept-Encoding", "gzip, deflate") }
+        var redirects: u32 = 0
+        var system = tls.Config.withRoots(Pool.new()) // the system's roots, if needed
+        for {
+            if req.url.scheme != "http" && req.url.scheme != "https" { return error(Error.of(ErrorKind.InvalidInput, "not an http:// or https:// URL: {req.url}")) }
+            if req.url.scheme == "https" && self.tls.roots.isEmpty() && system.roots.isEmpty() {
+                system = tls.Config.new()
+                system.alpn.push(string.from("http/1.1"))
+                system.verify = self.tls.verify
+            }
+            let res = self.once(&req, if self.tls.roots.isEmpty() { &system } else { &self.tls })?
+            let s = res.status
+            if (s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && redirects < self.maxRedirects {
+                if let location = res.headers.get("Location") {
+                    let next = req.url.join(location)?
+                    if s == 303 || ((s == 301 || s == 302) && req.method == "POST") {
+                        if req.method != "HEAD" { req.method = string.from("GET") }
+                        req.body.clear()
+                        req.headers.remove("Content-Type")
+                    }
+                    if next.host != req.url.host || next.port != req.url.port || next.scheme != req.url.scheme {
+                        req.headers.remove("Authorization") // credentials stay with their host
+                        req.headers.remove("Cookie")
+                    }
+                    req.headers.remove("Host")
+                    req.url = next
+                    redirects += 1
+                    continue
+                }
+            }
+            if decode { return self.decoded(res)? }
+            return res
+        }
+    }
+
+    // Sends the request and gives the response as soon as its head has come; its body is
+    // read as it comes (see StreamedResponse). Redirects are followed. The body is asked for
+    // uncompressed (Accept-Encoding: identity) unless the request says otherwise.
+    public function open(self, request: Request): StreamedResponse! {
+        var req = request
+        if !req.headers.has("User-Agent") { req.headers.set("User-Agent", self.userAgent.text()) }
+        if !req.headers.has("Accept-Encoding") { req.headers.set("Accept-Encoding", "identity") }
+        var redirects: u32 = 0
+        var system = tls.Config.withRoots(Pool.new())
+        for {
+            if req.url.scheme != "http" && req.url.scheme != "https" { return error(Error.of(ErrorKind.InvalidInput, "not an http:// or https:// URL: {req.url}")) }
+            if req.url.scheme == "https" && self.tls.roots.isEmpty() && system.roots.isEmpty() {
+                system = tls.Config.new()
+                system.alpn.push(string.from("http/1.1"))
+                system.verify = self.tls.verify
+            }
+            let res = self.openOnce(&req, if self.tls.roots.isEmpty() { &system } else { &self.tls })?
+            if redirects < self.maxRedirects && followRedirect(&mut req, res.status, &res.headers)? {
+                redirects += 1
+                continue
+            }
+            return res
+        }
+    }
+
+    // GETs `url` into the file at `path`, as it comes; how many bytes. A status other than
+    // 2xx fails (and leaves no file).
+    public function download(self, url: &str, path: &str): u64! {
+        var res = self.open(Request.new("GET", url)?)?
+        if !res.isSuccess() { return error(Error.of(ErrorKind.Other, "GET {url}: {res.status} {res.reason}")) }
+        return res.saveTo(path)?
+    }
+
+    function openOnce(self, req: &Request, config: &tls.Config): StreamedResponse! {
+        let target = req.url.hostPort()
+        var tcp = TcpStream.connectTimeout(target.text(), self.timeout)?
+        tcp.setReadTimeout(self.timeout)
+        tcp.setWriteTimeout(self.timeout)
+        let remote = tcp.peerAddress() or err { SocketAddress.new(IpAddress.any(), 0) }
+        let message = encodeRequest(req, true)?
+        var conn = Connection { plain: null, secure: null, pending: List.new(), taken: 0, remote: remote }
+        if req.url.scheme == "https" {
+            conn.secure = tls.wrap(tcp, req.url.host.text(), config)?
+        } else {
+            conn.plain = tcp
+        }
+        writeAll(&mut conn, message.items())?
+        var input = BufferedReader.withSize(conn, 65536)
+        var head = Response.new(200)
+        let framing = readResponseHead(&mut input, req.method.text(), Limits { head: 65536, body: 0 }, &mut head)?
+        return StreamedResponse { status: head.status, reason: head.reason, headers: head.headers, input: input, state: bodyState(framing) }
+    }
+
+    // `open`, for async functions.
+    public async function openAsync(self, request: Request): AsyncStreamedResponse! {
+        var req = request
+        if !req.headers.has("User-Agent") { req.headers.set("User-Agent", self.userAgent.text()) }
+        if !req.headers.has("Accept-Encoding") { req.headers.set("Accept-Encoding", "identity") }
+        var redirects: u32 = 0
+        var system = tls.Config.withRoots(Pool.new())
+        for {
+            if req.url.scheme != "http" && req.url.scheme != "https" { return error(Error.of(ErrorKind.InvalidInput, "not an http:// or https:// URL: {req.url}")) }
+            if req.url.scheme == "https" && self.tls.roots.isEmpty() && system.roots.isEmpty() {
+                system = tls.Config.new()
+                system.alpn.push(string.from("http/1.1"))
+                system.verify = self.tls.verify
+            }
+            let res = await self.openOnceAsync(&req, if self.tls.roots.isEmpty() { &system } else { &self.tls })?
+            if redirects < self.maxRedirects && followRedirect(&mut req, res.status, &res.headers)? {
+                redirects += 1
+                continue
+            }
+            return res
+        }
+    }
+
+    // `download`, for async functions.
+    public async function downloadAsync(self, url: &str, path: &str): u64! {
+        var res = await self.openAsync(Request.new("GET", url)?)?
+        if !res.isSuccess() { return error(Error.of(ErrorKind.Other, "GET {url}: {res.status} {res.reason}")) }
+        return await res.saveTo(path)?
+    }
+
+    async function openOnceAsync(self, req: &Request, config: &tls.Config): AsyncStreamedResponse! {
+        let target = req.url.hostPort()
+        let tcp = await AsyncTcpStream.connect(target.text())?
+        let remote = tcp.peerAddress() or err { SocketAddress.new(IpAddress.any(), 0) }
+        let message = encodeRequest(req, true)?
+        var conn = AsyncConnection { plain: null, secure: null, pending: List.new(), taken: 0, remote: remote }
+        if req.url.scheme == "https" {
+            conn.secure = await tls.wrapAsync(tcp, req.url.host.text(), config)?
+        } else {
+            conn.plain = tcp
+        }
+        await conn.writeAll(message.items())?
+        // the head: until an empty line
+        var got: List[u8] = List.new()
+        var buffer: [16384]u8 = [0; 16384]
+        var end: usize = 0
+        for {
+            if let at = bytes.find(got.items(), "\r\n\r\n".bytes()) {
+                end = at + 4
+                break
+            }
+            if got.len() > 65536 { return error(Error.of(ErrorKind.InvalidData, "the head of the message is too big")) }
+            let n = await conn.read(&mut buffer)?
+            if n == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the server closed the connection without an answer")) }
+            got.pushAll(&buffer[0..n])
+        }
+        var b = Buffer.new()
+        b.push(&got.items()[0..end])
+        var input = BufferedReader.new(b)
+        var head = Response.new(200)
+        let framing = readResponseHead(&mut input, req.method.text(), Limits { head: 65536, body: 0 }, &mut head)?
+        var rest: List[u8] = List.new()
+        rest.pushAll(&got.items()[end..])
+        return AsyncStreamedResponse {
+            status: head.status, reason: head.reason, headers: head.headers, conn: conn,
+            buffer: rest, at: 0, state: bodyState(framing),
+        }
+    }
+
+    // The body uncompressed (Content-Encoding gzip or deflate), the header removed.
+    function decoded(self, response: Response): Response! {
+        var res = response
+        var how = string.new()
+        if let e = res.headers.get("Content-Encoding") { how = string.from(text.trim(e)) }
+        if how.len() == 0 || res.body.len() == 0 { return res }
+        if sameName(how.text(), "gzip") || sameName(how.text(), "x-gzip") {
+            res.body = compress.gunzipLimit(res.body.items(), self.maxBodySize)?
+        } else if sameName(how.text(), "deflate") {
+            // zlib, as the standard says; some servers send raw deflate
+            res.body = compress.zlibDecompressLimit(res.body.items(), self.maxBodySize) or err {
+                compress.inflateLimit(res.body.items(), self.maxBodySize)?
+            }
+        } else {
+            return res
+        }
+        res.headers.remove("Content-Encoding")
+        res.headers.remove("Content-Length")
+        return res
+    }
+
+    // ---- for async functions (other tasks run while it waits; no time limit of its own:
+    // `task.timeout(...)`) ----
+
+    public async function getAsync(self, url: &str): Response! {
+        return await self.fetch(Request.new("GET", url)?)?
+    }
+
+    public async function postJsonAsync(self, url: &str, value: &Value): Response! {
+        var req = Request.new("POST", url)?
+        req.setJson(value)
+        return await self.fetch(req)?
+    }
+
+    public async function getJsonAsync(self, url: &str): Value! {
+        let res = await self.getAsync(url)?
+        if !res.isSuccess() { return error(Error.of(ErrorKind.Other, "GET {url}: {res.status} {res.reason}")) }
+        return res.parseJson()?
+    }
+
+    // `send`, for async functions.
+    public async function fetch(self, request: Request): Response! {
+        var req = request
+        if !req.headers.has("User-Agent") { req.headers.set("User-Agent", self.userAgent.text()) }
+        let decode = !req.headers.has("Accept-Encoding")
+        if decode { req.headers.set("Accept-Encoding", "gzip, deflate") }
+        var redirects: u32 = 0
+        var system = tls.Config.withRoots(Pool.new())
+        for {
+            if req.url.scheme != "http" && req.url.scheme != "https" { return error(Error.of(ErrorKind.InvalidInput, "not an http:// or https:// URL: {req.url}")) }
+            if req.url.scheme == "https" && self.tls.roots.isEmpty() && system.roots.isEmpty() {
+                system = tls.Config.new()
+                system.alpn.push(string.from("http/1.1"))
+                system.verify = self.tls.verify
+            }
+            let res = await self.onceAsync(&req, if self.tls.roots.isEmpty() { &system } else { &self.tls })?
+            let s = res.status
+            if (s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && redirects < self.maxRedirects {
+                if let location = res.headers.get("Location") {
+                    let next = req.url.join(location)?
+                    if s == 303 || ((s == 301 || s == 302) && req.method == "POST") {
+                        if req.method != "HEAD" { req.method = string.from("GET") }
+                        req.body.clear()
+                        req.headers.remove("Content-Type")
+                    }
+                    if next.host != req.url.host || next.port != req.url.port || next.scheme != req.url.scheme {
+                        req.headers.remove("Authorization")
+                        req.headers.remove("Cookie")
+                    }
+                    req.headers.remove("Host")
+                    req.url = next
+                    redirects += 1
+                    continue
+                }
+            }
+            if decode { return self.decoded(res)? }
+            return res
+        }
+    }
+
+    // One exchange; the server closes the connection after answering (Connection: close),
+    // and the answer is read whole, then parsed.
+    async function onceAsync(self, req: &Request, config: &tls.Config): Response! {
+        let target = req.url.hostPort()
+        var conn = await AsyncTcpStream.connect(target.text())?
+        let message = encodeRequest(req, true)?
+        let limits = Limits { head: 65536, body: self.maxBodySize }
+        var raw: List[u8] = List.new()
+        if req.url.scheme == "https" {
+            var secure = await tls.wrapAsync(conn, req.url.host.text(), config)?
+            await secure.writeAll(message.items())?
+            raw = await secure.readToEnd(self.maxBodySize + 65536)?
+        } else {
+            await conn.writeAll(message.items())?
+            raw = await conn.readToEnd(self.maxBodySize + 65536)?
+        }
+        var b = Buffer.new()
+        b.push(raw.items())
+        var input = BufferedReader.new(b)
+        return readResponse(&mut input, req.method.text(), limits)?
+    }
+
+    function once(self, req: &Request, config: &tls.Config): Response! {
+        let target = req.url.hostPort()
+        var conn = TcpStream.connectTimeout(target.text(), self.timeout)?
+        conn.setReadTimeout(self.timeout)
+        conn.setWriteTimeout(self.timeout)
+        let message = encodeRequest(req, true)?
+        let limits = Limits { head: 65536, body: self.maxBodySize }
+        if req.url.scheme == "https" {
+            var secure = tls.wrap(conn, req.url.host.text(), config)?
+            writeAll(&mut secure, message.items())?
+            var input = BufferedReader.new(secure)
+            return readResponse(&mut input, req.method.text(), limits)?
+        }
+        writeAll(&mut conn, message.items())?
+        var input = BufferedReader.new(conn)
+        return readResponse(&mut input, req.method.text(), limits)?
+    }
+}
+
+// GET `url` with the usual settings (Client.new()).
+public function get(url: &str): Response! { return Client.new().get(url)? }
+
+// POST `body` to `url` with the usual settings.
+public function post(url: &str, contentType: &str, body: &[]u8): Response! {
+    return Client.new().post(url, contentType, body)?
+}
+
+// GET `url` and read the answer as JSON.
+public function getJson(url: &str): Value! { return Client.new().getJson(url)? }
+
+// GET `url`, its body read as it comes (see StreamedResponse).
+public function open(url: &str): StreamedResponse! { return Client.new().open(Request.new("GET", url)?)? }
+
+// GET `url` into the file at `path`, as it comes; how many bytes.
+public function download(url: &str, path: &str): u64! { return Client.new().download(url, path)? }
+
+// `download`, for async functions.
+public async function downloadAsync(url: &str, path: &str): u64! {
+    let c = Client.new()
+    return await c.downloadAsync(url, path)?
+}
+
+// POST a JSON value to `url`.
+public function postJson(url: &str, value: &Value): Response! { return Client.new().postJson(url, value)? }
+
+// GET `url`, for async functions (other tasks run while it waits).
+public async function getAsync(url: &str): Response! {
+    let c = Client.new()
+    return await c.getAsync(url)?
+}
+
+// GET `url` and read the answer as JSON, for async functions.
+public async function getJsonAsync(url: &str): Value! {
+    let c = Client.new()
+    return await c.getJsonAsync(url)?
+}
+
+// POST a JSON value to `url`, for async functions.
+public async function postJsonAsync(url: &str, value: &Value): Response! {
+    let c = Client.new()
+    return await c.postJsonAsync(url, value)?
+}
+
+// Sends `request`, for async functions.
+public async function fetch(request: Request): Response! {
+    let c = Client.new()
+    return await c.fetch(request)?
+}

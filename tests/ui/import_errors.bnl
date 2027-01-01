@@ -1,0 +1,10 @@
+// Errors for `import` lines that name no file of the program.
+
+import app.modules.nothing
+import "./modules/also_missing.bnl"
+import std.nothing
+import std
+import json
+import app
+
+function main() {}

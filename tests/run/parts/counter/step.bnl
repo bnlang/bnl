@@ -1,0 +1,15 @@
+// A part of app.parts.counter.
+
+import app.parts.counter { start }
+
+public struct Counter {
+    count: i32 // private: the files of app.parts.counter can use it
+
+    public function new(): Counter {
+        return Counter { count: start() }
+    }
+
+    public function step(mut self) {
+        self.count = self.count + 1
+    }
+}

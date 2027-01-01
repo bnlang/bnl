@@ -1,0 +1,657 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Move checking, on MIR: a value whose type is not Copy cannot be used after it was moved,
+// on any path through `if`, `match` and loops. Also reported: moving out of a reference, a
+// pointer or an element. Tracked per move path (a local and its fields).
+
+import alloc.list { List }
+import core.mem
+import core.text
+import app.ast.ast { Ast, NONE, Range, Span, SelfKind }
+import app.basic.utf8 { view }
+import app.hir.hir { Hir }
+import app.resolve.load { Program, LIBRARY_PREFIX }
+import app.types.types { Kind, U8 }
+import app.types.check { Checker }
+import app.mir.mir { Body, Place, Proj, Operand, Rvalue, StatementKind, Terminator }
+import app.mir.build { Builder }
+import app.mir.borrows { BorrowChecker }
+
+struct MovePath {
+    local: u32
+    parent: u32 // the path it is a part of, or NONE (a whole local)
+    proj: Proj  // the step from the parent: Field, VariantField, Value or Error
+}
+
+struct Move {
+    path: u32
+    place: u32 // the place moved: where it happened (Body.spans)
+}
+
+// Checks the functions of the program and of the library. With `report` false, nothing
+// is printed: the problems are only counted.
+public function checkOwnership(ck: &mut Checker, ast: &Ast, hir: &Hir, program: &Program, report: bool): u32 {
+    var mc = MoveChecker {
+        ck, ast, report, problems: 0, builder: Builder.new(ck, ast, hir), borrowProblems: 0, refCache: List.new(),
+        paths: List.new(), moves: List.new(), words: 0, entry: List.new(), state: List.new(),
+        reported: List.new(), curFn: NONE,
+    }
+    for ix in 0..program.modules.len() {
+        let m = &program.modules.items()[ix] // the library's files too
+        for s in ast.idsOf(m.items.structs) {
+            for f in ast.idsOf(ast.structs.at(s as usize).methods) { mc.checkFunction(f) }
+        }
+        for im in ast.idsOf(m.items.impls) {
+            if !hir.implOk.at(im as usize) { continue }
+            for f in ast.idsOf(ast.impls.at(im as usize).methods) { mc.checkFunction(f) }
+        }
+        for f in ast.idsOf(m.items.functions) { mc.checkFunction(f) }
+    }
+    let n = mc.problems + mc.borrowProblems
+    return n
+}
+
+struct MoveChecker {
+    ck: &mut Checker
+    ast: &Ast
+    report: bool
+    problems: u32
+    builder: Builder
+    borrowProblems: u32
+    refCache: List[u8]  // the borrow checker's, kept from one function to the next
+    // For the function being checked:
+    paths: List[MovePath]
+    moves: List[Move]
+    words: usize        // u64 words per set of paths
+    entry: List[u64]    // per block: the paths that may be moved when it starts
+    state: List[u64]    // the paths that may be moved at the current point
+    reported: List[u32] // locals already reported (one message per variable)
+    curFn: u32          // the function of the body being checked
+
+    function checkFunction(mut self, f: u32) {
+        if self.ast.functions.at(f as usize).body == NONE { return }
+        var body = self.builder.build(f)
+        self.curFn = f
+        self.check(&body)
+        var bc = BorrowChecker.new(self.ck, self.ast, self.report, mem.replace(&mut self.refCache, List.new()))
+        bc.check(&body)
+        self.borrowProblems += bc.problems
+        self.refCache = bc.done()
+        for c in body.closures { self.checkFunction(c) } // closures written in it
+    }
+
+    function check(mut self, b: &Body) {
+        self.paths.clear()
+        self.moves.clear()
+        self.reported.clear()
+        // First: the moves (their paths), and moves out of references and elements.
+        for bi in 0..b.blocks.len() { self.walk(b, bi as u32, 0) }
+        if self.moves.len() == 0 { return }
+
+        // Then: which paths may be moved where each block starts.
+        self.words = (self.paths.len() + 63) / 64
+        self.entry.clear()
+        for i in 0..b.blocks.len() * self.words { self.entry.push(0) }
+        var changed = true
+        while changed {
+            changed = false
+            for bi in 0..b.blocks.len() {
+                self.walk(b, bi as u32, 1)
+                match b.blocks.at(bi).term {
+                    .Goto(target) => { if self.join(target) { changed = true } }
+                    .Branch(cond, yes, no) => {
+                        if self.join(yes) { changed = true }
+                        if self.join(no) { changed = true }
+                    }
+                    .Call(callee, args, dest, next) => {
+                        if next != NONE && self.join(next) { changed = true }
+                    }
+                    .Suspend(next, cancel) => {
+                        if self.join(next) { changed = true }
+                        if self.join(cancel) { changed = true }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Last: report the uses of moved values.
+        for bi in 0..b.blocks.len() { self.walk(b, bi as u32, 2) }
+    }
+
+    // Adds the current state to the start of block `to`; true if that changed it.
+    function join(mut self, to: u32): bool {
+        var changed = false
+        let base = to as usize * self.words
+        for w in 0..self.words {
+            let old = self.entry.at(base + w)
+            let now = old | self.state.at(w)
+            if now != old {
+                self.entry.set(base + w, now)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    // Goes through block `bi`. pass 0: collect the moves; 1: compute the state at its end;
+    // 2: report.
+    function walk(mut self, b: &Body, bi: u32, pass: u32) {
+        if pass > 0 {
+            self.state.clear()
+            for w in 0..self.words { self.state.push(self.entry.at(bi as usize * self.words + w)) }
+        }
+        let blk = b.blocks.at(bi as usize)
+        var s = blk.first
+        while s != NONE {
+            let st = b.stmts.at(s as usize)
+            match st.kind {
+                .Assign(place, rv) => {
+                    self.rvalue(b, b.rvalues.at(rv as usize), pass)
+                    self.write(b, place, pass)
+                }
+                .CopyBytes(to, from, count) => {
+                    self.operand(b, to, pass)
+                    self.operand(b, from, pass)
+                    self.operand(b, count, pass)
+                }
+                .FillBytes(to, value, count) => {
+                    self.operand(b, to, pass)
+                    self.operand(b, value, pass)
+                    self.operand(b, count, pass)
+                }
+                .Drop(_) => {} // runs only if the value is still there (drop flags)
+            }
+            s = st.next
+        }
+        match blk.term {
+            .Branch(cond, yes, no) => self.operand(b, cond, pass),
+            .Return(value) => { if value != NONE { self.operand(b, value, pass) } }
+            .Call(callee, args, dest, next) => {
+                if pass == 0 { self.directDrop(b, callee) }
+                let fv = b.callees.at(callee as usize).value
+                if fv != NONE { self.use(b, fv, pass) } // a function value is borrowed by the call
+                for a in b.idsOf(args) { self.operand(b, a, pass) }
+                if dest != NONE { self.write(b, dest, pass) }
+            }
+            _ => {}
+        }
+    }
+
+    // `x.drop()` written in the program: cleanup runs by itself, once.
+    function directDrop(mut self, b: &Body, callee: u32) {
+        let c = b.callees.at(callee as usize)
+        if c.fn == NONE { return }
+        let fd = self.ast.functions.at(c.fn as usize)
+        if self.ast.str(fd.name) != "drop" || fd.selfKind != SelfKind.MutRef || fd.params.count != 1 { return }
+        self.problems += 1
+        if !self.report { return }
+        self.ck.diag.error(c.span.lo, c.span.hi, "`drop` cannot be called directly")
+        self.ck.diag.note("it runs by itself when the value goes away (the end of its block), exactly once")
+    }
+
+    function rvalue(mut self, b: &Body, rv: Rvalue, pass: u32) {
+        match rv {
+            .Use(op) => self.operand(b, op, pass),
+            .Ref(p) => self.use(b, p, pass),
+            .Binary(op, x, y) => { // an operator reads its values (`a == b` on `string`): no move
+                self.read(b, x, pass)
+                self.read(b, y, pass)
+            }
+            .Neg(x) => self.operand(b, x, pass),
+            .Not(x) => self.operand(b, x, pass),
+            .Cast(x, to) => self.operand(b, x, pass),
+            .Aggregate(ty, args) => { for a in b.idsOf(args) { self.operand(b, a, pass) } }
+            .Repeat(ty, x) => self.operand(b, x, pass),
+            .Variant(ty, v, args) => { for a in b.idsOf(args) { self.operand(b, a, pass) } }
+            .Tagged(ty, tag, x) => self.operand(b, x, pass),
+            .Fat(ty, x, y) => {
+                self.operand(b, x, pass)
+                self.operand(b, y, pass)
+            }
+            .Len(p) => self.use(b, p, pass),
+            .Addr(p) => self.use(b, p, pass),
+            .Tag(p) => self.use(b, p, pass),
+            .PtrAdd(x, y) => {
+                self.operand(b, x, pass)
+                self.operand(b, y, pass)
+            }
+            .Atomic(op, x, y, z) => {
+                self.operand(b, x, pass)
+                if y != NONE { self.operand(b, y, pass) }
+                if z != NONE { self.operand(b, z, pass) }
+            }
+            .Wrapping(op, x, y) => {
+                self.operand(b, x, pass)
+                self.operand(b, y, pass)
+            }
+            .Closure(f, inst, args) => { for a in b.idsOf(args) { self.operand(b, a, pass) } }
+            _ => {}
+        }
+    }
+
+    // A value only looked at, never kept: not a move.
+    function read(mut self, b: &Body, op: u32, pass: u32) {
+        if op == NONE { return }
+        match b.operands.at(op as usize) {
+            .Copy(p) => {
+                if b.places.at(p as usize).local != NONE { self.use(b, p, pass) }
+            }
+            .Const(_) => {}
+        }
+    }
+
+    // A value read: a copy, or a move if its type is not Copy.
+    function operand(mut self, b: &Body, op: u32, pass: u32) {
+        if op == NONE { return }
+        match b.operands.at(op as usize) {
+            .Copy(p) => {
+                if b.places.at(p as usize).local == NONE { return } // a constant
+                if self.ck.isCopy(self.placeType(b, p)) {
+                    self.use(b, p, pass)
+                } else {
+                    self.moveOut(b, p, pass)
+                }
+            }
+            .Const(_) => {}
+        }
+    }
+
+    // ---- move paths ------------------------------------------------------------------------------
+
+    // How many projections of place p lead to a move path (they stop at `*` and `[i]`).
+    function movable(self, b: &Body, p: u32): usize {
+        let projs = b.projsOf(p)
+        for i, pr in projs {
+            match pr {
+                .Deref | .Index(_) | .Slice(_, _, _) | .Capture(_) => return i,
+                _ => {}
+            }
+        }
+        return projs.len()
+    }
+
+    function find(self, local: u32, parent: u32, pr: Proj): u32 {
+        for i, x in self.paths {
+            if x.local == local && x.parent == parent && sameProj(x.proj, pr) { return i as u32 }
+        }
+        return NONE
+    }
+
+    // The path of the first n projections of place p (made if `make`; else NONE if there is none).
+    function pathOf(mut self, b: &Body, p: u32, n: usize, make: bool): u32 {
+        let local = b.places.at(p as usize).local
+        var cur = self.find(local, NONE, Proj.Value)
+        if cur == NONE {
+            if !make { return NONE }
+            self.paths.push(MovePath { local, parent: NONE, proj: Proj.Value })
+            cur = self.paths.len() as u32 - 1
+        }
+        let projs = b.projsOf(p)
+        for i in 0..n {
+            var next = self.find(local, cur, projs[i])
+            if next == NONE {
+                if !make { return NONE }
+                self.paths.push(MovePath { local, parent: cur, proj: projs[i] })
+                next = self.paths.len() as u32 - 1
+            }
+            cur = next
+        }
+        return cur
+    }
+
+    function isSet(self, path: u32): bool {
+        return ((self.state.at(path as usize / 64) >> (path as u64 % 64)) & 1) == 1
+    }
+    function setBit(mut self, path: u32, on: bool) {
+        let w = path as usize / 64
+        let bit = (1 as u64) << (path as u64 % 64)
+        self.state.set(w, if on { self.state.at(w) | bit } else { self.state.at(w) & !bit })
+    }
+
+    // True if path x is `of` or a part of it.
+    function within(self, x0: u32, of: u32): bool {
+        var x = x0
+        while x != NONE {
+            if x == of { return true }
+            x = self.paths.at(x as usize).parent
+        }
+        return false
+    }
+
+    // A moved path that place p's value depends on: p's path, a path it is a part of, or (with
+    // `parts`) a part of it. NONE if there is none.
+    function movedFor(mut self, b: &Body, p: u32, parts: bool): u32 {
+        let n = self.movable(b, p)
+        let local = b.places.at(p as usize).local
+        var cur = self.find(local, NONE, Proj.Value)
+        if cur == NONE { return NONE }
+        if self.isSet(cur) { return cur }
+        let projs = b.projsOf(p)
+        for i in 0..n {
+            cur = self.find(local, cur, projs[i])
+            if cur == NONE { return NONE }
+            if self.isSet(cur) { return cur }
+        }
+        if parts {
+            for i in 0..self.paths.len() {
+                if self.isSet(i as u32) && self.within(i as u32, cur) { return i as u32 }
+            }
+        }
+        return NONE
+    }
+
+    // ---- reads, moves and writes ---------------------------------------------------------------
+
+    // Place p is read or borrowed: it must not be moved (nor any part of it).
+    function use(mut self, b: &Body, p: u32, pass: u32) {
+        if pass != 2 || b.places.at(p as usize).local == NONE { return }
+        let m = self.movedFor(b, p, true)
+        if m != NONE { self.usedAfterMove(b, p, m) }
+    }
+
+    function moveOut(mut self, b: &Body, p: u32, pass: u32) {
+        let n = self.movable(b, p)
+        if n < b.projsOf(p).len() { // through a reference, pointer or element
+            if pass == 0 && !self.throughPointer(b, p, n) { self.cannotMove(b, p, n) }
+            self.use(b, p, pass)
+            return
+        }
+        if pass == 0 {
+            let path = self.pathOf(b, p, n, true)
+            self.moves.push(Move { path, place: p })
+            if n > 0 { self.partOfDrop(b, p, n) }
+            return
+        }
+        self.use(b, p, pass)
+        let path = self.pathOf(b, p, n, false)
+        if path != NONE { self.setBit(path, true) }
+    }
+
+    // A part moved out of a value whose type has a cleanup: its `drop` needs it whole.
+    function partOfDrop(mut self, b: &Body, p: u32, n: usize) {
+        let projs = b.projsOf(p)
+        var t = self.ck.resolve(b.locals.at(b.places.at(p as usize).local as usize).ty)
+        for i in 0..n {
+            if self.ck.dropFunction(t) != NONE {
+                self.problems += 1
+                if !self.report { return }
+                let sp = b.spans.at(p as usize)
+                var q = self.quoted(b, p)
+                var tq = self.ck.quote(t)
+                self.ck.diag.error(sp.lo, sp.hi, "cannot move {q.text()} out of a value of type {tq.text()}, which has a cleanup")
+                self.ck.diag.label("moved here")
+                self.ck.diag.note("its `drop` runs when the value goes away, and needs all of it")
+                return
+            }
+            t = self.projType(t, projs[i])
+        }
+    }
+
+    // `*p` with p a raw pointer: reading it takes the value out (that needs `unsafe`; the
+    // code is responsible).
+    function throughPointer(mut self, b: &Body, p: u32, n: usize) : bool {
+        let projs = b.projsOf(p)
+        match projs[n] {
+            .Deref => {}
+            _ => return false,
+        }
+        var t = self.ck.resolve(b.locals.at(b.places.at(p as usize).local as usize).ty)
+        for i in 0..n { t = self.projType(t, projs[i]) }
+        return self.ck.types.kind(t) == Kind.Ptr
+    }
+
+    // Place p gets a new value: it can be used again.
+    function write(mut self, b: &Body, p: u32, pass: u32) {
+        if pass == 0 || b.places.at(p as usize).local == NONE { return }
+        let n = self.movable(b, p)
+        if n < b.projsOf(p).len() { // `*r = v`, `a[i] = v`: r and a are used
+            self.use(b, p, pass)
+            return
+        }
+        if n > 0 && pass == 2 { // a part of a moved value cannot get a value
+            let m = self.movedFor(b, p, false)
+            if m != NONE && m != self.pathOf(b, p, n, false) { self.usedAfterMove(b, p, m) }
+        }
+        let path = self.pathOf(b, p, n, false)
+        if path == NONE { return }
+        for i in 0..self.paths.len() {
+            if self.within(i as u32, path) { self.setBit(i as u32, false) }
+        }
+    }
+
+    // ---- types -----------------------------------------------------------------------------------
+
+    function placeType(mut self, b: &Body, p: u32): u32 {
+        let pl = b.places.at(p as usize)
+        var t = self.ck.resolve(b.locals.at(pl.local as usize).ty)
+        for pr in b.projsOf(p) { t = self.projType(t, pr) }
+        return t
+    }
+
+    function projType(mut self, t: u32, pr: Proj): u32 {
+        let k = self.ck.types.kind(t)
+        match pr {
+            .Deref => return self.ck.resolve(self.ck.types.pointee(t)),
+            .Field(i) => return self.ck.fieldTypeIn(t, self.ast.structs.at(self.ck.types.get(t).decl as usize).fields.start + i),
+            .Index(_) => return if k == Kind.Str { U8 } else { self.ck.resolve(self.ck.types.pointee(t)) },
+            .Slice(_, _, _) => {
+                if k == Kind.Str { return t }
+                let item = self.ck.resolve(self.ck.types.pointee(t))
+                return self.ck.types.slice(item)
+            }
+            .VariantField(v, i) => {
+                let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                return self.ck.fieldTypeIn(t, self.ast.variants.at((d.variants.start + v) as usize).fields.start + i)
+            }
+            .Value => return self.ck.resolve(self.ck.types.pointee(t)),
+            .Error => return self.ck.resolve(self.ck.types.get(t).errorType),
+            .Capture(i) => return self.ck.captureType(self.curFn, i),
+        }
+    }
+
+    // ---- messages --------------------------------------------------------------------------------
+
+    // The source text of place p (as written), or "" if it is long or spans lines.
+    function textOf(self, b: &Body, p: u32): &str {
+        let sp = b.spans.at(p as usize)
+        if sp.hi <= sp.lo || sp.hi - sp.lo > 60 { return "" }
+        if let fi = self.ck.diag.sources.fileFor(sp.lo) {
+            let f = &self.ck.diag.sources.files.items()[fi]
+            let bytes = &f.bytes()[(sp.lo - f.base) as usize..(sp.hi - f.base) as usize]
+            for c in bytes {
+                if c == '\n' as u8 { return "" }
+            }
+            return view(bytes)
+        }
+        return ""
+    }
+
+    function quoted(self, b: &Body, p: u32): string {
+        let t = self.textOf(b, p)
+        return if t.len() > 0 { "`{t}`" } else { string.from("this value") }
+    }
+
+    // Moving out of a reference, a raw pointer or an element (n: the projections before it).
+    function cannotMove(mut self, b: &Body, p: u32, n: usize) {
+        self.problems += 1
+        if !self.report { return }
+        let sp = b.spans.at(p as usize)
+        var q = self.quoted(b, p)
+        let projs = b.projsOf(p)
+        var inLoop = false
+        for x in b.loopItems {
+            if x == p { inLoop = true }
+        }
+        if inLoop {
+            self.ck.diag.error(sp.lo, sp.hi, "the elements of {q.text()} cannot be moved out by a `for` loop")
+            self.ck.diag.label("each element would be moved out of it")
+            self.notCopy(self.placeType(b, p))
+            let t = self.textOf(b, p)
+            if t.len() > 0 {
+                self.ck.diag.help("loop over the positions and borrow each element: `for i in 0..{t}.len() {{ let x = &{t}[i] }}`")
+            }
+            return
+        }
+        // the type where the move leaves the path: a reference, a pointer, or an array / list
+        var t = self.ck.resolve(b.locals.at(b.places.at(p as usize).local as usize).ty)
+        for i in 0..n { t = self.projType(t, projs[i]) }
+        var what = "an array or list"
+        var element = false
+        for i in n..projs.len() {
+            match projs[i] {
+                .Index(_) | .Slice(_, _, _) => { element = true }
+                .Capture(_) => {
+                    self.ck.diag.error(sp.lo, sp.hi, "cannot move {q.text()} out of the closure")
+                    self.ck.diag.label("moved here")
+                    self.notCopy(self.placeType(b, p))
+                    self.ck.diag.note("a closure may be called many times, so it cannot give away what it uses")
+                    return
+                }
+                _ => {}
+            }
+        }
+        if !element {
+            what = if self.ck.types.kind(t) == Kind.Ptr { "a raw pointer" } else { "a reference" }
+        }
+        self.ck.diag.error(sp.lo, sp.hi, "cannot move {q.text()} out of {what}")
+        self.ck.diag.label("moved here")
+        self.notCopy(self.placeType(b, p))
+        let last = projs[projs.len() - 1]
+        var inPattern = false
+        match last {
+            .VariantField(_, _) | .Value => { inPattern = true }
+            _ => {}
+        }
+        if inPattern {
+            self.ck.diag.help("a pattern can take only Copy parts out of a value behind a reference")
+        } else if self.textOf(b, p).len() > 0 {
+            self.ck.diag.help("borrow it instead: `&{self.textOf(b, p)}`")
+        }
+    }
+
+    // Place p is used, but path m (p, a part of p, or what p is in) was moved.
+    function usedAfterMove(mut self, b: &Body, p: u32, m: u32) {
+        let local = self.paths.at(m as usize).local
+        if b.locals.at(local as usize).name == NONE { return } // a temporary of the compiler
+        for x in self.reported {
+            if x == local { return }
+        }
+        self.reported.push(local)
+        self.setBit(m, false) // one message per variable
+        self.problems += 1
+        if !self.report { return }
+        // The move: the last one before the use, or (in a loop) one after it.
+        let sp = b.spans.at(p as usize)
+        var mv = NONE
+        var later = NONE
+        for x in self.moves {
+            if x.path != m { continue }
+            let ms = b.spans.at(x.place as usize)
+            if ms.lo < sp.lo {
+                if mv == NONE || ms.lo > b.spans.at(mv as usize).lo { mv = x.place }
+            } else if later == NONE {
+                later = x.place
+            }
+        }
+        let inLoop = mv == NONE
+        if inLoop { mv = later }
+        if mv == NONE { return }
+        let ms = b.spans.at(mv as usize)
+        var used = self.quoted(b, p)
+        var moved = self.quoted(b, mv)
+        if used.text() == moved.text() {
+            self.ck.diag.error(sp.lo, sp.hi, "{used.text()} is used after it was moved")
+        } else {
+            self.ck.diag.error(sp.lo, sp.hi, "{used.text()} is used after {moved.text()} was moved")
+        }
+        if ms.lo == sp.lo && ms.hi == sp.hi {
+            self.ck.diag.label("moved here in the previous pass of the loop")
+        } else {
+            self.ck.diag.label("used here after the move")
+            self.ck.diag.mark(ms.lo, ms.hi, if inLoop { "moved here in the previous pass of the loop" } else { "moved here" })
+        }
+        let t = self.placeType(b, mv)
+        self.notCopy(t)
+        let mt = self.textOf(b, mv)
+        if mt.len() > 0 && self.hasCopyMethod(t) {
+            self.ck.diag.help("to keep using {moved.text()}, move a copy of it: `{mt}.copy()`")
+        }
+    }
+
+    // A note on why values of type t are moved.
+    function notCopy(mut self, t: u32) {
+        var q = self.ck.quote(t)
+        let k = self.ck.types.kind(t)
+        if k == Kind.Param {
+            self.ck.diag.note("{q.text()} is not Copy (it may be any type); `{self.ck.types.name(t)}: Copy` would make it Copy")
+        } else if (k == Kind.Struct || k == Kind.Enum) && !self.inLibrary(t) {
+            let fd = self.ck.notCopyField(t)
+            if fd != NONE {
+                var ft = self.ck.quote(self.ck.fieldTypeIn(t, fd))
+                let f = self.ast.fieldDecls.at(fd as usize)
+                let fieldType = self.ck.fieldTypeIn(t, fd)
+                let pk = self.ck.types.kind(fieldType)
+                if pk == Kind.Ptr {
+                    self.ck.diag.note("{q.text()} is not Copy: its field `{self.ast.str(f.name)}` is a raw pointer (add `implement Copy for {self.ck.types.name(t)} {{}}` if it does not own what it points to)")
+                } else {
+                    self.ck.diag.note("{q.text()} is not Copy: its field `{self.ast.str(f.name)}` has type {ft.text()}, which is not Copy")
+                }
+            } else {
+                self.ck.diag.note("{q.text()} is not Copy, so using it moves it")
+            }
+        } else {
+            self.ck.diag.note("{q.text()} is not Copy, so using it moves it")
+        }
+    }
+
+    function inLibrary(self, t: u32): bool {
+        let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+        if let fi = self.ck.diag.sources.fileFor(d.span.lo) {
+            return text.startsWith(self.ck.diag.sources.files.items()[fi].name.text(), LIBRARY_PREFIX)
+        }
+        return false
+    }
+
+    function hasCopyMethod(self, t: u32): bool {
+        let k = self.ck.types.kind(t)
+        if k != Kind.Struct && k != Kind.Enum { return false }
+        let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+        for f in self.ast.idsOf(d.methods) {
+            let fd = self.ast.functions.at(f as usize)
+            if self.ast.str(fd.name) == "copy" && fd.params.count == 1 { return true }
+        }
+        return false
+    }
+}
+
+function sameProj(a: Proj, b: Proj): bool {
+    match a {
+        .Field(i) => {
+            match b {
+                .Field(j) => return i == j,
+                _ => return false,
+            }
+        }
+        .VariantField(v, i) => {
+            match b {
+                .VariantField(w, j) => return v == w && i == j,
+                _ => return false,
+            }
+        }
+        .Value => {
+            match b {
+                .Value => return true,
+                _ => return false,
+            }
+        }
+        .Error => {
+            match b {
+                .Error => return true,
+                _ => return false,
+            }
+        }
+        _ => return false,
+    }
+}

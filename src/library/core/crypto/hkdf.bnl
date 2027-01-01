@@ -1,0 +1,47 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// HKDF (RFC 5869): turns a secret (from a key exchange, ...) into keys. TLS 1.3 makes all
+// its keys this way.
+//
+//     import core.crypto.hkdf
+//     let prk = hkdf.extract(Algorithm.Sha256, salt, secret)
+//     let key = hkdf.expand(Algorithm.Sha256, prk.items(), "my app key".bytes(), 32)?
+
+import alloc.list { List }
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.hmac { Hmac }
+
+// A pseudorandom key from the input secret (`salt` may be empty: zeros are used).
+public function extract(algorithm: Algorithm, salt: &[]u8, secret: &[]u8): List[u8] {
+    var zeros: List[u8] = List.new()
+    if salt.len() == 0 {
+        for i in 0..hash.size(algorithm) { zeros.push(0) }
+    }
+    var h = Hmac.new(algorithm, if salt.len() == 0 { zeros.items() } else { salt })
+    h.update(secret)
+    return h.finish()
+}
+
+// `length` bytes of key from `prk`, for the purpose `info`; at most 255 digests long.
+public function expand(algorithm: Algorithm, prk: &[]u8, info: &[]u8, length: usize): List[u8]! {
+    let size = hash.size(algorithm)
+    if length > 255 * size { return error(Error.of(ErrorKind.InvalidInput, "hkdf.expand: too long")) }
+    var out: List[u8] = List.withCapacity(length)
+    var previous: List[u8] = List.new()
+    var counter: u8 = 1
+    while out.len() < length {
+        var h = Hmac.new(algorithm, prk)
+        h.update(previous.items())
+        h.update(info)
+        let c: [1]u8 = [counter]
+        h.update(&c)
+        previous = h.finish()
+        for b in previous {
+            if out.len() < length { out.push(b) }
+        }
+        counter = counter.wrappingAdd(1)
+    }
+    return out
+}

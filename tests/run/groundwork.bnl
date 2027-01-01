@@ -1,0 +1,186 @@
+// exit: 0
+// The groundwork for networking: error kinds, core.io (Reader, Writer, buffered), core.bytes,
+// core.encoding, core.bits, std.random, Duration and DateTime, fs.File, the console as
+// streams. Run from the repository root (a file goes in build/).
+
+import alloc.list { List }
+import core.io { Reader, Writer, BufferedReader, BufferedWriter, readExact, readAll, writeAll, writeText, copy }
+import core.bytes { Buffer }
+import core.bytes
+import core.encoding
+import core.bits
+import std.random
+import std.time { Duration, DateTime }
+import std.time
+import std.fs { File }
+import std.fs
+import std.io
+
+function errors() {
+    let e = Error.of(ErrorKind.TimedOut, "no answer")
+    println("{e.message} / {e.kind} / {e.is(ErrorKind.TimedOut)} {e.is(ErrorKind.NotFound)}")
+    let plain = Error.new("plain")
+    println("{plain.kind}")
+}
+
+function byteNumbers() {
+    var out: List[u8] = List.new()
+    bytes.pushU16Be(&mut out, 443)
+    bytes.pushU32Be(&mut out, 0x01020304)
+    bytes.pushU64Le(&mut out, 0x1122334455667788)
+    println("{encoding.toHex(out.items())}")
+    let d = out.items()
+    println("{bytes.u16Be(d, 0)} {bytes.u32Be(d, 2)} {bytes.u64Le(d, 6) == 0x1122334455667788} {bytes.u32Le(d, 2)}")
+    var fixed: [8]u8 = [0; 8]
+    bytes.putU64Be(&mut fixed, 0, 0x0102030405060708)
+    println("{encoding.toHex(&fixed)} {bytes.u64Be(&fixed, 0) == 0x0102030405060708}")
+    println("{bytes.equal("ab".bytes(), "ab".bytes())} {bytes.equalSecret("ab".bytes(), "ac".bytes())} {bytes.startsWith("hello".bytes(), "he".bytes())} {bytes.endsWith("hello".bytes(), "lo".bytes())}")
+    if let at = bytes.find("GET / HTTP/1.1\r\n\r\nbody".bytes(), "\r\n\r\n".bytes()) { println("headers end at {at}") }
+    println("{bytes.find("abc".bytes(), "x".bytes()) == null}")
+    var secret: [4]u8 = [1, 2, 3, 4]
+    bytes.wipe(&mut secret)
+    println("{encoding.toHex(&secret)}")
+}
+
+function streams(): ! {
+    // lines through a small buffer, so that lines cross its edges
+    var input = BufferedReader.withSize(Buffer.from("first line\r\nসেকেন্ড\nno end".bytes()), 5)
+    var line = string.new()
+    while input.readLine(&mut line)? { println("line: [{line}]") }
+
+    // readExact and its error at the end
+    var b = Buffer.from("abcdef".bytes())
+    var four: [4]u8 = [0; 4]
+    readExact(&mut b, &mut four)?
+    println("{encoding.toHex(&four)} left {b.len()}")
+    readExact(&mut b, &mut four) or err { println("readExact: {err.message} ({err.kind})") }
+
+    // a line over the limit
+    var long = BufferedReader.new(Buffer.from("aaaaaaaaaa\n".bytes()))
+    var got: List[u8] = List.new()
+    long.readUntil('\n' as u8, &mut got, 4) or err { println("limit: {err.kind}") }
+
+    // copy through a buffered writer
+    var source = Buffer.from("copied through".bytes())
+    var sink = BufferedWriter.withSize(Buffer.new(), 4)
+    let n = copy(&mut source, &mut sink)?
+    writeText(&mut sink, "!")?
+    sink.flush()?
+    var all: List[u8] = List.new()
+    readAll(sink.inner(), &mut all)?
+    if let text = string.fromBytes(all) { println("{n} bytes: {text}") }
+
+    // the console as a Writer
+    var out = io.stdout()
+    io.writeText(&mut out, "to stdout as a stream\n")?
+}
+
+function encodings(): ! {
+    let words = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+    for w in words {
+        let e = encoding.toBase64(w.bytes())
+        let back = encoding.fromBase64(e.text())?
+        print("[{e}]")
+        if !bytes.equal(back.items(), w.bytes()) { print("(wrong)") }
+    }
+    println("")
+    let raw: [5]u8 = [0xFB, 0xFF, 0xBF, 0x00, 0x3E]
+    println("{encoding.toBase64(&raw)} {encoding.toBase64Url(&raw)}")
+    let u = encoding.fromBase64Url(encoding.toBase64Url(&raw).text())?
+    println("{encoding.toHex(u.items())}")
+    let pem = encoding.fromBase64("SGVs\r\nbG8g\n V29y bGQ=")?
+    if let text = string.fromBytes(pem) { println(text.text()) }
+    let h = encoding.fromHex("DEADbeef")?
+    println("{encoding.toHex(h.items())}")
+    encoding.fromHex("abc") or err { println("hex: {err.message}") }
+    encoding.fromHex("zz") or err { println("hex: {err.kind}") }
+    encoding.fromBase64("ab!d") or err { println("base64: {err.message}") }
+    encoding.fromBase64("ab=c") or err { println("base64: {err.message}") }
+}
+
+function bitHelpers() {
+    println("{bits.rotateLeft32(0x80000001, 1)} {bits.rotateRight32(1, 1) == 0x80000000} {bits.rotateLeft64(1, 63) == 0x8000000000000000} {bits.rotateLeft32(5, 0)} {bits.rotateRight64(6, 65)}")
+    println("{bits.countOnes32(0xFF00FF)} {bits.countOnes64(0xFFFFFFFFFFFFFFFF)} {bits.leadingZeros32(1)} {bits.leadingZeros64(0)} {bits.trailingZeros32(8)} {bits.trailingZeros64(0x100000000)}")
+    println("{bits.swapBytes32(0x11223344) == 0x44332211} {bits.select32(1, 7, 9)} {bits.select32(0, 7, 9)} {bits.equal32(5, 5)} {bits.equal32(5, 6)} {bits.select64(1, 1, 2)}")
+}
+
+function randomness() {
+    let a = random.bytes(16)
+    let b = random.bytes(16)
+    println("random: {a.len()} {!bytes.equal(a.items(), b.items())}")
+    var inRange = true
+    for i in 0..1000 {
+        if random.below(6) >= 6 { inRange = false }
+        let x = random.between(-3, 3)
+        if x < -3 || x > 3 { inRange = false }
+        let f = random.nextF64()
+        if f < 0.0 || f >= 1.0 { inRange = false }
+    }
+    println("in range: {inRange}")
+    var items: [10]i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    random.shuffle(&mut items)
+    var sum = 0
+    for x in items { sum += x }
+    println("shuffled sum {sum}")
+}
+
+function times(): ! {
+    println("{Duration.millis(1500)} {Duration.millis(250)} {Duration.micros(12)} {Duration.nanos(800)} {Duration.seconds(-2)} {Duration.minutes(2).plus(Duration.seconds(3))}")
+    println("{Duration.seconds(3).asMillis()} {Duration.hours(1).asSeconds()} {Duration.millis(1).compare(Duration.micros(999))}")
+    let start = time.now()
+    time.sleepFor(Duration.millis(20))
+    println("slept: {start.elapsed().asMillis() >= 19}")
+
+    let stamps: [6]i64 = [0, -1, 1766000000, 951782400, 4102444800, -62135596800]
+    for t in stamps {
+        let d = DateTime.fromUnix(t)
+        println("{t}: {d} {d.weekdayName()} | {d.httpDate()} | back {d.toUnix() == t}")
+    }
+    let d = time.parseIso("2026-12-17T14:30:00.25+06:00")?
+    println("{d} {d.toUnix()} {d.monthName()}")
+    let z = time.parseIso("2026-12-17")?
+    println("{z} {d.since(z)}")
+    let h = time.parseHttpDate("Thu, 17 Dec 2026 08:30:00 GMT")?
+    println("{h} {h.compare(d)} {d.compare(h)}")
+    println("{DateTime.fromUnix(951782400).plus(Duration.hours(24))}")
+    time.parseIso("2026-02-30") or err { println("parse: {err.message} ({err.kind})") }
+    time.parseIso("2026-12-17T25:00:00Z") or err { println("parse: {err.kind}") }
+    time.parseHttpDate("Fri, 17 Dec 2026 08:30:00 GMT") or err { println("parse: {err.message}") }
+    DateTime.new(2025, 2, 29, 0, 0, 0) or err { println("new: {err.kind}") }
+    println("{time.isLeapYear(2000)} {time.isLeapYear(1900)} {time.daysInMonth(2024, 2)} now ok: {time.utcNow().year >= 2025}")
+}
+
+function files(): ! {
+    let path = "build/groundwork_test.txt"
+    var file = File.create(path)?
+    var w = BufferedWriter.new(file)
+    for i in 1..=3 { writeText(&mut w, "line {i}\n")? }
+    w.flush()?
+    w.inner().close()
+
+    var r = BufferedReader.new(File.open(path)?)
+    var line = string.new()
+    var count = 0
+    while r.readLine(&mut line)? { count += 1 }
+    println("lines read: {count}")
+    r.inner().close() // Windows does not delete a file that is open
+
+    var more = File.append(path)?
+    writeAll(&mut more, "line 4\n".bytes())?
+    more.close()
+    println("{fs.fileSize(path) or err { 0 }}")
+    fs.remove(path)?
+    File.open(path) or err { println("open: {err.message} ({err.kind}) {err.is(ErrorKind.NotFound)}") }
+    fs.readFile("build/no_such_file.txt") or err { println("readFile: {err.kind}") }
+}
+
+function main(): ! {
+    errors()
+    byteNumbers()
+    streams()?
+    encodings()?
+    bitHelpers()
+    randomness()
+    times()?
+    files()?
+}

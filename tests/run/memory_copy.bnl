@@ -1,0 +1,59 @@
+// exit: 0
+// copyBytes (memmove) and fillBytes (memset) of every size up to 300 and around the larger
+// steps, at several offsets, overlapping both ways: checked byte by byte against a loop.
+import core.mem { copyBytes, fillBytes }
+
+function check(buf: &mut List[u8], want: &mut List[u8], what: &str, n: usize, from: usize, to: usize): bool {
+    for i in 0..buf.len() {
+        if buf.at(i) != want.at(i) {
+            println("{what} wrong: {n} bytes from {from} to {to}, at byte {i}")
+            return false
+        }
+    }
+    return true
+}
+
+function reset(buf: &mut List[u8], want: &mut List[u8]) {
+    for i in 0..buf.len() {
+        buf.set(i, (i * 7 + 3) as u8)
+        want.set(i, (i * 7 + 3) as u8)
+    }
+}
+
+function main() {
+    let total: usize = 9000
+    var buf: List[u8] = List.new()
+    var want: List[u8] = List.new()
+    for i in 0..total {
+        buf.push(0)
+        want.push(0)
+    }
+    var sizes: List[usize] = List.new()
+    for n in 0..301 { sizes.push(n) }
+    for n in [511 as usize, 512, 513, 2016, 2047, 2048, 2049, 2080, 4000] { sizes.push(n) }
+    let p = buf.itemsMut().ptr() as *mut u8
+    var cases = 0
+    for n in sizes {
+        // [from, to]: apart both ways, overlapping both ways by a little and a lot, the same
+        for pair in [[0 as usize, 4500], [4500, 0], [100, 101], [101, 100], [100, 117], [117, 100], [100, 100 + n / 2], [100 + n / 2, 100], [33, 33]] {
+            let from = pair[0]
+            let to = pair[1]
+            if from + n > total || to + n > total { continue }
+            reset(&mut buf, &mut want)
+            unsafe { copyBytes(p.add(to), p.add(from) as *const u8, n) }
+            var tmp: List[u8] = List.new()
+            for i in 0..n { tmp.push(want.at(from + i)) }
+            for i in 0..n { want.set(to + i, tmp.at(i)) }
+            if !check(&mut buf, &mut want, "copy", n, from, to) { return }
+            cases += 1
+        }
+        for at in [0 as usize, 1, 7, 33] {
+            reset(&mut buf, &mut want)
+            unsafe { fillBytes(p.add(at), 0xA5, n) }
+            for i in 0..n { want.set(at + i, 0xA5) }
+            if !check(&mut buf, &mut want, "fill", n, at, at) { return }
+            cases += 1
+        }
+    }
+    println("{cases} cases right")
+}

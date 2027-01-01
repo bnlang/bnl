@@ -1,0 +1,66 @@
+// Uses the C library of shapes.c through `bnl bind shapes.h` (shapes.bnl, made next to this file).
+import app.shapes { shape_point, shape_rect, shape_info, shape_info_pair, shape_value, shape_poly,
+                    shape_version, shape_name, shape_poly_new, shape_poly_add, shape_poly_bounds,
+                    shape_poly_visit, shape_poly_free, shape_area, shape_value_of, shape_matrix, shape_count,
+                    SHAPES_VERSION, SHAPES_NAME, SHAPES_MASK, SHAPE_RECT, SHAPE_LAST, SHAPE_HIDDEN, SHAPES_SCALE }
+import core.mem
+
+extern "C" function shape_layout(which: i32): usize
+
+extern "C" function countRight(p: *const shape_point, user: *mut u8): i32 {
+    unsafe {
+        *(user as *mut i32) += 1
+        return if (*p).x > 1.0 { 1 } else { 0 }
+    }
+}
+
+extern "C" function compare(a: *const u8, b: *const u8): i32 { return 7 }
+
+extern "C" function freed(p: *mut u8) {
+    unsafe { println("freed {*p as char}") }
+}
+
+function main() {
+    println("constants {SHAPES_VERSION} {SHAPES_NAME.len()} {SHAPES_MASK} {SHAPE_RECT} {SHAPE_LAST} {SHAPE_HIDDEN} {SHAPES_SCALE}")
+    unsafe {
+        println("version {shape_version()} {mem.textOf(shape_name(SHAPE_RECT), 4)}")
+        let poly = shape_poly_new(4)
+        shape_poly_add(poly, shape_point { x: 1.0, y: 5.0 })
+        shape_poly_add(poly, shape_point { x: -2.0, y: 3.0 })
+        let n = shape_poly_add(poly, shape_point { x: 4.0, y: -1.0 })
+        let r = shape_poly_bounds(poly)
+        println("poly {n} bounds {r.min.x} {r.min.y} {r.max.x} {r.max.y}")
+        var calls: i32 = 0
+        let right = shape_poly_visit(poly, countRight, &mut calls as *mut i32 as *mut u8)
+        println("visit {right} of {calls}")
+        shape_poly_free(poly)
+
+        var info = shape_info {
+            kind: SHAPE_RECT, flags: 2, name: [0; 16], label: "Label".ptr(), count: 3, tag: -4,
+            value: shape_value_of(1), pair: shape_info_pair { a: 1, b: 2 },
+            visit: countRight, on_free: freed, next: 0 as *mut shape_info,
+        }
+        info.name[1] = 9
+        println("area {shape_area(&info as *const shape_info, compare)}")
+
+        var m: [4][4]f64 = [[0.0; 4]; 4]
+        shape_matrix(&mut m as *mut [4][4]f64 as *mut [4]f64, 3)
+        println("matrix {m[0][0]} {m[1][1]} {m[0][1]} {m[3][3]}")
+        println("count {shape_count()}")
+    }
+    // the layout bind wrote is the one C has
+    var probe = shape_info {
+        kind: 0, flags: 0, name: [0; 16], label: 0 as *const u8, count: 0, tag: 0,
+        value: unsafe { shape_value_of(0) }, pair: shape_info_pair { a: 0, b: 0 },
+        visit: countRight, on_free: freed, next: 0 as *mut shape_info,
+    }
+    let base = &probe as *const shape_info as usize
+    unsafe {
+        let same = shape_layout(0) == mem.sizeOf[shape_info]() && shape_layout(4) == mem.sizeOf[shape_value]() &&
+                   shape_layout(5) == mem.sizeOf[shape_rect]() &&
+                   shape_layout(1) == &probe.value as *const shape_value as usize - base &&
+                   shape_layout(2) == &probe.pair as *const shape_info_pair as usize - base &&
+                   shape_layout(3) == &probe.next as *const *mut shape_info as usize - base
+        println("layout {if same { "same" } else { "different" }}")
+    }
+}

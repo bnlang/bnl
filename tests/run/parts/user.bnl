@@ -1,0 +1,10 @@
+// Imports a name that app.parts.counter passes on from a file loaded after this one.
+
+import app.parts.counter { Counter, value }
+
+public function twoSteps(): i32 {
+    var c = Counter.new()
+    c.step()
+    c.step()
+    return value(&c)
+}

@@ -1,0 +1,11 @@
+// A part of app.modules.box.
+
+import app.modules.box { secret }
+
+public struct Box {
+    hidden: i32
+
+    public function new(): Box {
+        return Box { hidden: secret() }
+    }
+}

@@ -1,0 +1,88 @@
+// exit: 0
+// Every type has `Display`: print / println take any value; a type without `implement
+// Display` is shown by the one the compiler makes (fields, variants, items, null); `@hidden`.
+import alloc.list { List }
+import alloc.map { Map }
+import alloc.box { Box }
+import alloc.shared { shared }
+import std.fs
+
+struct Point { x: i32, y: i32 }
+struct Empty {}
+enum Color { Red, Green }
+enum Shape {
+    Circle(radius: f64)
+    Rect(w: f64, h: f64)
+    None
+}
+enum Tree[T] { Leaf(T), Nothing }
+struct User {
+    name: string
+    tags: List[&str]
+    best: Point?
+    next: Box[Point]?
+}
+struct Pair[A, B] { a: A, b: B }
+struct Holder { p: &Point, grid: [2][2]u8 }
+struct Login {
+    user: &str
+    @hidden
+    password: &str
+}
+
+function show[T](x: T) { println(x) }
+
+function main() {
+    let n = 5
+    println(n)
+    println(3.5)
+    println(true)
+    println('ক')
+    let name = "Mina"
+    println(name)
+    let s = string.from("owned")
+    println(s)
+    let p = Point { x: 1, y: 2 }
+    println(p)
+    println("p is {p}!")
+    println(Empty {})
+    println(Color.Green)
+    println(Shape.Circle(2.0))
+    println(Shape.Rect(1.0, 2.5))
+    println(Shape.None)
+    let t: Tree[i32] = .Leaf(4)
+    println(t)
+    println([1, 2, 3])
+    var l: List[i32] = List.new()
+    l.push(7); l.push(8)
+    println(l)
+    var m: Map[string, i32] = Map.new()
+    m.set(string.from("a"), 1)
+    println(m)
+    let o: i32? = null
+    let o2: i32? = 9
+    println(o)
+    println(o2)
+    var tags: List[&str] = List.new()
+    tags.push("x"); tags.push("y")
+    let u = User { name: string.from("Raju"), tags, best: p, next: Box.new(Point { x: 3, y: 4 }) }
+    println(u)
+    println(Pair { a: 1, b: "two" })
+    let h = Holder { p: &p, grid: [[1, 2], [3, 4]] }
+    println(h)
+    let err = fs.readFile("nope.txt") or e { println(e); string.new() }
+    let sh = shared.new(Point { x: 5, y: 6 })
+    println(sh)
+    show(p)
+    show("generic text")
+    let big: i128 = -12345
+    println(big)
+    let arr = [p, Point { x: 0, y: 0 }]
+    println(&arr[0..1])
+    print(42)
+    print("\n")
+    লাইনলিখুন(p)
+    let f = (x: i32) => x + 1
+    println(f)
+    println(Login { user: "mina", password: "secret" })
+}

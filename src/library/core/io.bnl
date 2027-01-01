@@ -1,0 +1,255 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Streams of bytes: a Reader gives bytes, a Writer takes them. Files (std.fs.File), the
+// console (std.io.stdin / stdout), network connections and buffers in memory
+// (core.bytes.Buffer) are Readers and Writers, so code written once works with all of them:
+//
+//     import core.io { Reader, Writer, BufferedReader }
+//
+//     function countLines[R: Reader](input: R): usize! {
+//         var lines = BufferedReader.new(input)
+//         var line = string.new()
+//         var n: usize = 0
+//         while lines.readLine(&mut line)? { n += 1 }
+//         return n
+//     }
+//
+// BufferedReader reads in big pieces (fewer calls to the system) and gives lines;
+// BufferedWriter collects small writes into big ones: call `flush()` at the end (dropping it
+// flushes too, but then an error cannot be seen).
+
+import alloc.list { List }
+
+// Something bytes can be read from.
+// The longest line readLine takes.
+@arch("!avr")
+const LINE_LIMIT: usize = 1048576
+@arch("avr")
+const LINE_LIMIT: usize = 4096
+
+public interface Reader {
+    // Reads up to `buffer.len()` bytes into `buffer`, and says how many: at least 1 (it waits
+    // for them), or 0 at the end, when no more will come (or when `buffer` is empty).
+    function read(mut self, buffer: &mut []u8): usize!
+}
+
+// Something bytes can be written to.
+public interface Writer {
+    // Writes the start of `data`, and says how many bytes: at least 1 when `data` is not
+    // empty. `writeAll` writes all of it.
+    function write(mut self, data: &[]u8): usize!
+
+    // Sends on what was collected but not written yet (nothing to do for most writers).
+    function flush(mut self): !
+}
+
+// Fills all of `buffer`; fails (UnexpectedEnd) if the input ends first.
+public function readExact[R: Reader](input: &mut R, buffer: &mut []u8): ! {
+    var done: usize = 0
+    while done < buffer.len() {
+        let n = input.read(&mut buffer[done..])?
+        if n == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the input ended early")) }
+        done += n
+    }
+}
+
+// Reads everything up to the end, adding it to `out`; says how many bytes.
+public function readAll[R: Reader](input: &mut R, out: &mut List[u8]): usize! {
+    var chunk: [4096]u8 = [0; 4096]
+    var total: usize = 0
+    for {
+        let n = input.read(&mut chunk)?
+        if n == 0 { return total }
+        out.pushAll(&chunk[0..n])
+        total += n
+    }
+}
+
+// Reads everything up to the end as text (it must be UTF-8).
+public function readText[R: Reader](input: &mut R): string! {
+    var bytes: List[u8] = List.new()
+    readAll(input, &mut bytes)?
+    if let text = string.fromBytes(bytes) { return text }
+    return error(Error.of(ErrorKind.InvalidData, "the input is not UTF-8 text"))
+}
+
+// Writes all of `data`.
+public function writeAll[W: Writer](output: &mut W, data: &[]u8): ! {
+    var done: usize = 0
+    while done < data.len() {
+        let n = output.write(&data[done..])?
+        if n == 0 { return error(Error.of(ErrorKind.BrokenPipe, "nothing more can be written")) }
+        done += n
+    }
+}
+
+// Writes all of `text` (as UTF-8 bytes).
+public function writeText[W: Writer](output: &mut W, text: &str): ! {
+    writeAll(output, text.bytes())?
+}
+
+// Reads everything from `input` and writes it to `output`; says how many bytes.
+public function copy[R: Reader, W: Writer](input: &mut R, output: &mut W): u64! {
+    var chunk: [4096]u8 = [0; 4096]
+    var total: u64 = 0
+    for {
+        let n = input.read(&mut chunk)?
+        if n == 0 { return total }
+        writeAll(output, &chunk[0..n])?
+        total += n as u64
+    }
+}
+
+// ---- Reading in big pieces ---------------------------------------------------
+
+// Reads from `inner` in pieces of 8 KiB (or `withSize`), and gives them out in any size:
+// bytes, lines, up to a byte. It is a Reader itself.
+public struct BufferedReader[R: Reader] {
+    reader: R
+    buffer: List[u8] // all of it in use: the bytes not given out yet are start..end
+    start: usize
+    end: usize
+
+    public function new(inner: R): BufferedReader[R] {
+        return BufferedReader.withSize(inner, 8192)
+    }
+
+    public function withSize(inner: R, size: usize): BufferedReader[R] {
+        var buffer: List[u8] = List.withCapacity(size)
+        for i in 0..(if size == 0 { 1 } else { size }) { buffer.push(0) }
+        return BufferedReader { reader: inner, buffer: buffer, start: 0, end: 0 }
+    }
+
+    // The reader below (to use it directly; bytes already buffered are not in it).
+    public function inner(mut self): &mut R { return &mut self.reader }
+
+    // The bytes read but not given out yet (may be none).
+    public function buffered(self): &[]u8 { return &self.buffer.items()[self.start..self.end] }
+
+    // Makes sure some bytes are buffered (reading if there are none), and says how many:
+    // 0 only at the end of the input. Look at them with `buffered()`, then `consume`.
+    public function fill(mut self): usize! {
+        if self.start == self.end {
+            self.start = 0
+            self.end = self.reader.read(self.buffer.itemsMut())?
+        }
+        return self.end - self.start
+    }
+
+    // Marks `n` buffered bytes as given out.
+    public function consume(mut self, n: usize) {
+        self.start = if n >= self.end - self.start { self.end } else { self.start + n }
+    }
+
+    // The next byte; fails (UnexpectedEnd) at the end.
+    public function readByte(mut self): u8! {
+        if self.fill()? == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the input ended early")) }
+        let b = self.buffer.at(self.start)
+        self.start += 1
+        return b
+    }
+
+    // Adds bytes to `out` up to and with the first `stop` byte (or to the end of the input);
+    // says how many (0: the input had ended). At most `limit` bytes are taken: then it fails
+    // (InvalidData), so a line with no end cannot fill the memory.
+    public function readUntil(mut self, stop: u8, out: &mut List[u8], limit: usize): usize! {
+        var total: usize = 0
+        for {
+            if self.fill()? == 0 { return total }
+            var k = self.start
+            var found = false
+            while k < self.end {
+                if self.buffer.at(k) == stop {
+                    found = true
+                    k += 1
+                    break
+                }
+                k += 1
+            }
+            if total + (k - self.start) > limit {
+                return error(Error.of(ErrorKind.InvalidData, "a line is longer than the limit"))
+            }
+            out.pushAll(&self.buffer.items()[self.start..k])
+            total += k - self.start
+            self.start = k
+            if found { return total }
+        }
+    }
+
+    // Reads the next line into `line` (emptied first), without its "\n" or "\r\n"; false
+    // when the input has ended. Fails (InvalidData) if the line is not UTF-8 or longer than
+    // LINE_LIMIT, 1 MiB (on AVR 4 KB; `readUntil` takes any limit).
+    public function readLine(mut self, line: &mut string): bool! {
+        line.clear()
+        var bytes: List[u8] = List.new()
+        let n = self.readUntil('\n' as u8, &mut bytes, LINE_LIMIT)?
+        if n == 0 { return false }
+        if bytes.len() > 0 && bytes.at(bytes.len() - 1) == '\n' as u8 { bytes.pop() }
+        if bytes.len() > 0 && bytes.at(bytes.len() - 1) == '\r' as u8 { bytes.pop() }
+        if let text = string.fromBytes(bytes) {
+            line.push(text.text())
+            return true
+        }
+        return error(Error.of(ErrorKind.InvalidData, "a line is not UTF-8 text"))
+    }
+}
+
+implement[R: Reader] Reader for BufferedReader[R] {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if buffer.len() == 0 { return 0 }
+        // nothing buffered and a big read: straight from the reader below
+        if self.start == self.end && buffer.len() >= self.buffer.len() { return self.reader.read(buffer)? }
+        let have = self.fill()?
+        let n = if have < buffer.len() { have } else { buffer.len() }
+        for i in 0..n { buffer[i] = self.buffer.at(self.start + i) }
+        self.start += n
+        return n
+    }
+}
+
+// ---- Writing in big pieces ---------------------------------------------------
+
+// Collects writes up to 8 KiB (or `withSize`) and writes them to `inner` in one piece.
+// Call `flush()` when done: dropping it flushes as well, but an error is then lost.
+public struct BufferedWriter[W: Writer] {
+    writer: W
+    buffer: List[u8]
+    size: usize
+
+    public function new(inner: W): BufferedWriter[W] {
+        return BufferedWriter.withSize(inner, 8192)
+    }
+
+    public function withSize(inner: W, size: usize): BufferedWriter[W] {
+        return BufferedWriter { writer: inner, buffer: List.withCapacity(size), size: if size == 0 { 1 } else { size } }
+    }
+
+    // The writer below (`flush()` first, so it has everything).
+    public function inner(mut self): &mut W { return &mut self.writer }
+
+    // Writes out what was collected (not flushing the writer below).
+    function writeBuffered(mut self): ! {
+        if self.buffer.len() == 0 { return }
+        writeAll(&mut self.writer, self.buffer.items())?
+        self.buffer.clear()
+    }
+
+    function drop(mut self) {
+        self.flush() or err {}
+    }
+}
+
+implement[W: Writer] Writer for BufferedWriter[W] {
+    function write(mut self, data: &[]u8): usize! {
+        if self.buffer.len() + data.len() > self.size { self.writeBuffered()? }
+        if data.len() >= self.size { return self.writer.write(data)? } // too big to collect
+        self.buffer.pushAll(data)
+        return data.len()
+    }
+
+    function flush(mut self): ! {
+        self.writeBuffered()?
+        self.writer.flush()?
+    }
+}

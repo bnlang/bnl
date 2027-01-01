@@ -1,0 +1,36 @@
+error: `n` does not live long enough
+ --> tests/ui/closure_errors.bnl:3:23
+  |
+3 |     return (x) => x + n
+  |                       ^ borrowed here
+  = note: a closure uses `n` through a reference, but `n` goes away while the closure is still used
+  = help: write `move` before the closure to give it its own copy: `move (x) => ...`
+
+error: cannot borrow `count`, because it is borrowed as mutable
+ --> tests/ui/closure_errors.bnl:9:15
+  |
+8 |     let inc = () => { count += 1 }
+  |                       ----- `count` is borrowed as mutable here
+9 |     println("{count}")
+  |               ^^^^^ borrowed here
+  = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: `s` is used after it was moved
+  --> tests/ui/closure_errors.bnl:13:13
+   |
+12 |     let keep = move () => s.len()
+   |                           - moved here
+13 |     println(s.text())
+   |             ^ used here after the move
+   = note: `string` is not Copy, so using it moves it
+   = help: to keep using `s`, move a copy of it: `s.copy()`
+
+error: cannot move `t` out of the closure
+  --> tests/ui/closure_errors.bnl:16:17
+   |
+16 |         let u = t
+   |                 ^ moved here
+   = note: `string` is not Copy, so using it moves it
+   = note: a closure may be called many times, so it cannot give away what it uses
+
+bnl0: 4 errors

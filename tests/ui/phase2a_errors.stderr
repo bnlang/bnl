@@ -1,0 +1,81 @@
+error: the constant `LOOP` depends on itself
+ --> tests/ui/phase2a_errors.bnl:2:7
+  |
+2 | const LOOP = LOOP + 1
+  |       ^^^^
+
+error: division by zero in a constant
+ --> tests/ui/phase2a_errors.bnl:3:17
+  |
+3 | const BAD = 1 / 0
+  |                 ^
+
+error: the result does not fit in `u8`
+ --> tests/ui/phase2a_errors.bnl:4:21
+  |
+4 | const TOO_BIG: u8 = 255 + 1
+  |                     ^^^^^^^
+  = note: this is computed while compiling, because it is part of a constant
+
+error: a constant's value must be computable while compiling
+ --> tests/ui/phase2a_errors.bnl:5:19
+  |
+5 | const FROM_CALL = main()
+  |                   ^^^^^^
+  = help: use numbers, `true`/`false`, characters, text, arrays of these, other constants, operators and `as`; use `let` for other values
+
+error: the constant `LIMIT` is 300, which does not fit in `u8`
+ --> tests/ui/phase2a_errors.bnl:8:21
+  |
+8 |     let small: u8 = LIMIT
+  |                     ^^^^^
+  = note: `u8` holds 0 to 255
+
+error: the number 5000 does not fit in `u8`
+  --> tests/ui/phase2a_errors.bnl:10:13
+   |
+10 |     let n = 5000 as char
+   |             ^^^^
+   = note: `u8` holds 0 to 255
+
+error: cannot convert an integer to `bool` with `as`
+  --> tests/ui/phase2a_errors.bnl:11:16
+   |
+11 |     let flag = 1 as bool
+   |                ^^^^^^^^^
+   = help: compare instead, e.g. `x != 0`
+
+error: mismatched types: a float number + `i32`
+  --> tests/ui/phase2a_errors.bnl:12:15
+   |
+12 |     let mix = 1.5 + 2i32
+   |               ^^^^^^^^^^
+   = help: convert one side with `as`, e.g. `x as i32`
+
+error: cannot change `i`
+  --> tests/ui/phase2a_errors.bnl:14:9
+   |
+14 |         i = 3
+   |         ^ loop variables cannot be changed
+   = help: copy it into a variable first: `var j = i`
+
+error: a `for` range needs integers, found a float number
+  --> tests/ui/phase2a_errors.bnl:16:14
+   |
+16 |     for x in 0.0..1.0 { }
+   |              ^^^^^^^^
+
+error: a constant cannot use the variable `y`
+  --> tests/ui/phase2a_errors.bnl:18:15
+   |
+18 |     const Z = y * 2
+   |               ^
+   = help: constants are computed while compiling; use `let` for values computed while the program runs
+
+error: cannot change `LIMIT`
+  --> tests/ui/phase2a_errors.bnl:19:5
+   |
+19 |     LIMIT = 1
+   |     ^^^^^ `LIMIT` is a constant
+
+bnl0: 12 errors

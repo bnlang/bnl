@@ -1,0 +1,47 @@
+error: cannot change `x`
+ --> tests/ui/type_errors.bnl:7:5
+  |
+7 |     x = 11
+  |     ^ `x` was declared with `let`
+  = help: declare it with `var x = ...` to make it changeable
+
+error: the number 300 does not fit in `u8`
+ --> tests/ui/type_errors.bnl:9:17
+  |
+9 |     let n: u8 = 300
+  |                 ^^^
+  = note: `u8` holds 0 to 255
+
+error: mismatched types: expected `i32`, found `i64`
+  --> tests/ui/type_errors.bnl:11:17
+   |
+11 |     let z = add(y, 2)
+   |                 ^ this is `i64`
+   = help: add `as i32` to convert it
+
+error: `add` takes 2 arguments but 1 was given
+  --> tests/ui/type_errors.bnl:12:13
+   |
+12 |     let w = add(1)
+   |             ^^^^^^
+
+error: cannot find `missing` here
+  --> tests/ui/type_errors.bnl:14:16
+   |
+14 |         return missing
+   |                ^^^^^^^
+   = help: declare it first, e.g. `let missing = ...`
+
+error: cannot make an unsigned `u32` value negative
+  --> tests/ui/type_errors.bnl:16:14
+   |
+16 |     let q = -3u32
+   |              ^^^^
+
+error: mismatched types: expected `i32`, found `bool`
+  --> tests/ui/type_errors.bnl:17:12
+   |
+17 |     return flag
+   |            ^^^^ this is `bool`, but the function returns a different type
+
+bnl0: 7 errors

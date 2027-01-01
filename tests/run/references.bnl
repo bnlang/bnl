@@ -1,0 +1,45 @@
+// exit: 1
+// References: &T reads, &mut T changes, `*` follows a reference.
+
+struct Counter {
+    count: i32
+
+    function add(mut self, n: i32) {
+        self.count += n
+    }
+}
+
+function increment(n: &mut i32) {
+    *n += 1
+}
+
+function total(c: &Counter): i32 {      // fields are read through the reference
+    return c.count
+}
+
+function bump(c: &mut Counter) {
+    c.add(10)                           // method call through a reference
+    c.count += 1
+}
+
+function larger(a: &i32, b: &i32): i32 {
+    return if *a > *b { *a } else { *b }
+}
+
+function main(): i32 {
+    var n = 41
+    increment(&mut n)
+    if n != 42 { return 10 }
+
+    var c = Counter { count: 0 }
+    bump(&mut c)
+    if total(&c) != 11 { return 11 }
+    if total(&mut c) != 11 { return 12 }        // &mut T works where &T is expected
+
+    let r = &mut c
+    r.add(4)
+    if c.count != 15 { return 13 }
+
+    if larger(&3, &n) != 42 { return 14 }       // references to temporaries
+    return 1
+}

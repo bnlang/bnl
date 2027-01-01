@@ -1,0 +1,15 @@
+error: `++` is not an operator
+ --> tests/ui/steps_syntax.bnl:4:14
+  |
+4 |     let b = a++
+  |              ^^
+  = help: write `i += 1` on its own line, then use `i`; to subtract a negative number, write `a - -b`
+
+error: `--` is not an operator
+ --> tests/ui/steps_syntax.bnl:5:14
+  |
+5 |     let c = 5--2
+  |              ^^
+  = help: write `i -= 1` on its own line, then use `i`; to subtract a negative number, write `a - -b`
+
+bnl0: 2 errors

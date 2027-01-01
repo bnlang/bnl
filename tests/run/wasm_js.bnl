@@ -1,0 +1,21 @@
+// arch: wasm32
+// exit: 0
+// `extern "js"` functions with a body: exported for the page (text as address and length),
+// and callable from Bnlang too.
+
+extern "js" function greet(name: &str, times: u32): u32 {
+    for i in 0..times { println("hello {name} {i}") }
+    return name.len() as u32
+}
+
+extern "js" function total(data: &[]u8): u32 {
+    var sum: u32 = 0
+    for b in data { sum += b as u32 }
+    return sum
+}
+
+function main() {
+    println("{greet("বাংলা", 2)}")
+    let bytes: [4]u8 = [1, 2, 3, 250]
+    println("{total(&bytes)}")
+}

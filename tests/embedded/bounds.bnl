@@ -1,0 +1,13 @@
+// exit: 101
+// An index out of bounds stops the program (a trap, then the start code's fault handler);
+// `bnl run` reports it with 101, as on the other systems.
+import alloc.list { List }
+
+function main() {
+    var items: List[i32] = List.new()
+    items.push(1)
+    let at: usize = 3
+    println("reading item {at}")
+    let x = items.items()[at]
+    println("never printed {x}")
+}

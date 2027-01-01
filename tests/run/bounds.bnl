@@ -1,0 +1,12 @@
+// exit: 101
+// release-exit: 101
+// Indexing outside an array stops the program, in debug and release builds.
+
+function at(values: &[]i32, i: usize): i32 {
+    return values[i]
+}
+
+function main(): i32 {
+    let a = [1, 2, 3]
+    return at(&a, 3)
+}

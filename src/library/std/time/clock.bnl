@@ -1,0 +1,140 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The system clocks: Windows, Linux, macOS, WebAssembly (WASI). A part of std.time
+// (time.bnl and time/: one module).
+
+import std.libc
+import std.linux
+import std.wasi
+import std.time { clock }
+import std.time.zones { Zone, ZoneType, zone }
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+@link("kernel32")
+extern "C" function QueryPerformanceCounter(count: *mut i64): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function QueryPerformanceFrequency(frequency: *mut i64): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetSystemTimePreciseAsFileTime(time: *mut u64)
+
+@os("windows")
+@link("kernel32")
+extern "C" function Sleep(millis: u32)
+
+@os("windows")
+function systemMonotonicNanos(): i64 {
+    var count: i64 = 0
+    var frequency: i64 = 1
+    unsafe {
+        QueryPerformanceCounter(&mut count as *mut i64)
+        QueryPerformanceFrequency(&mut frequency as *mut i64)
+    }
+    // count / frequency seconds, without overflowing the multiplication
+    return (count / frequency) * 1000000000 + (count % frequency) * 1000000000 / frequency
+}
+
+@os("windows")
+function systemUnixNanos(): i64 {
+    var t: u64 = 0 // 100-nanosecond units since 1601-01-01
+    unsafe { GetSystemTimePreciseAsFileTime(&mut t as *mut u64) }
+    return (t as i64 - 116444736000000000) * 100
+}
+
+@os("windows")
+function systemSleep(millis: u64) {
+    var left = millis
+    while left > 0 {
+        let step: u64 = if left > 4000000000 { 4000000000 } else { left }
+        unsafe { Sleep(step as u32) }
+        left -= step
+    }
+}
+
+// ---- Linux --------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+// clock_gettime(clock, &timespec): seconds and nanoseconds (64 bits each).
+@os("linux")
+function clockNanos(clock: isize): i64 {
+    var spec: [2]i64 = [0, 0]
+    unsafe { bnl_syscall3(linux.CLOCK_GETTIME, clock, spec.ptr() as isize, 0) }
+    return spec[0] * 1000000000 + spec[1]
+}
+
+@os("linux")
+function systemMonotonicNanos(): i64 { return clockNanos(1) } // CLOCK_MONOTONIC
+
+@os("linux")
+function systemUnixNanos(): i64 { return clockNanos(0) } // CLOCK_REALTIME
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize,
+                                 e: isize, f: isize): isize
+
+@os("linux")
+function systemSleep(millis: u64) {
+    var spec: [2]i64 = [(millis / 1000) as i64, ((millis % 1000) * 1000000) as i64]
+    unsafe {
+        // clock_nanosleep(CLOCK_MONOTONIC, 0, &wanted, &left): goes on after a signal with what is left
+        while bnl_syscall6(linux.CLOCK_NANOSLEEP, 1, 0, spec.ptr() as isize, spec.ptr() as isize, 0, 0) == -4 {}
+    }
+}
+
+// ---- macOS --------------------------------------------------------------------
+
+@os("macos")
+function clockNanos(clock: u32): i64 {
+    var spec: [2]i64 = [0, 0]
+    unsafe { libc.clock_gettime(clock, spec.ptr() as *mut i64) }
+    return spec[0] * 1000000000 + spec[1]
+}
+
+@os("macos")
+function systemMonotonicNanos(): i64 { return clockNanos(6) } // CLOCK_MONOTONIC
+
+@os("macos")
+function systemUnixNanos(): i64 { return clockNanos(0) } // CLOCK_REALTIME
+
+@os("macos")
+function systemSleep(millis: u64) {
+    var wanted: [2]i64 = [(millis / 1000) as i64, ((millis % 1000) * 1000000) as i64]
+    var left: [2]i64 = [0, 0]
+    unsafe {
+        while libc.nanosleep(wanted.ptr(), left.ptr() as *mut i64) != 0 { // interrupted: sleep the rest
+            wanted = left
+        }
+    }
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// No time zone files: UTC.
+
+@os("wasi")
+function systemZone(name: &str): Zone? { return null }
+
+@os("wasi")
+function systemZoneType(zone: &Zone, unix: i64): ZoneType { return ZoneType { offset: 0, dst: false, abbreviation: string.from("UTC") } }
+
+@os("wasi")
+function systemLocalZone(): Zone? { return null }
+
+@os("wasi")
+function systemMonotonicNanos(): i64 { return wasi.now(1) }
+
+@os("wasi")
+function systemUnixNanos(): i64 { return wasi.now(0) }
+
+@os("wasi")
+function systemSleep(millis: u64) { wasi.sleep(millis) }
+
+@os("wasi")
+function linkTarget(path: &str): string { return string.new() }

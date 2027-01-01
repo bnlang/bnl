@@ -1,0 +1,52 @@
+// borrows.bnl with Bangla keywords.
+আমদানি alloc.list { List }
+
+গঠন User {
+    name: string
+    age: i32
+
+    ফাংশন nameText(নিজ): &str { ফেরত নিজ.name.text() }
+}
+
+ফাংশন longest(a: &str, b: &str): &str { ফেরত যদি a.len() > b.len() { a } নাহলে { b } }
+
+ফাংশন dangling(): &str {
+    ধরি s = string.from("temp")
+    ফেরত s.text()
+}
+
+ফাংশন main() {
+    চলক x = 5
+    ধরি r = &x
+    x = 6
+    println("{*r}")
+
+    চলক list: List[i32] = List.new()
+    list.push(list.len() যেমন i32)
+    ধরি first = &list.items()[0]
+    list.push(2)
+    println("{*first}")
+
+    চলক u = User { name: string.from("Rahim"), age: 3 }
+    ধরি n = u.nameText()
+    u.name = string.from("Karim")
+    println(n)
+
+    চলক m = 1
+    ধরি a = &পরিবর্তনশীল m
+    ধরি b = &m
+    *a = 2
+    println("{*b}")
+
+    চলক keep: &str = ""
+    {
+        ধরি inner = string.from("inner")
+        keep = inner.text()
+    }
+    println(keep)
+
+    ধরি s1 = string.from("long one")
+    ধরি l = longest(s1.text(), "x")
+    ধরি moved = s1
+    println(l)
+}

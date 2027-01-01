@@ -1,0 +1,19 @@
+// exit: 0
+// std.serial without a board: a port that is not there, a speed of 0, the list of ports.
+import std.serial
+
+function main() {
+    match serial.open("no-such-port", 115200) {
+        .Ok(port) => println("opened {port.name()}"),
+        .Error(e) => println("missing: {e.is(ErrorKind.NotFound)}"),
+    }
+    match serial.open("no-such-port", 0) {
+        .Ok(port) => println("opened {port.name()}"),
+        .Error(e) => println("speed 0: {e.is(ErrorKind.InvalidInput)}"),
+    }
+    var named = true
+    for p in serial.ports() {
+        if p.name.isEmpty() { named = false }
+    }
+    println("every port has a name: {named}")
+}

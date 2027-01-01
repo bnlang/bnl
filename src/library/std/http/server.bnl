@@ -1,0 +1,677 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The HTTP server, and its async form (for async functions, with std.task). A part of
+// std.http (std/http.bnl names what it shares): `import std.http` to use it.
+
+import alloc.list { List }
+import core.io { Reader, Writer, BufferedReader, writeAll }
+import core.bytes
+import std.net { TcpStream, TcpListener, SocketAddress, IpAddress, AsyncTcpStream, AsyncTcpListener, ReadWaiter }
+import std.task
+import alloc.shared { shared }
+import core.bytes { Buffer }
+import std.tls
+import std.url { Url }
+import std.url
+import std.time { Duration }
+import std.time
+import std.thread { Thread }
+import std.thread
+import std.fs { File }
+import core.future { Future }
+import core.mem { replace }
+import std.http.headers { Headers }
+import std.http.message { ANY_SIZE, Limits, Request, Response, bodyState, encodeResponse, readBody, readBodyPart, readRequestBody, readRequestHead, reasonPhrase, requestFraming, sameName }
+import std.http.stream { BodyWriter, Incoming }
+
+// What answers requests on a server, for `serveThreads`: each connection gets its own (from
+// the function given), so it may keep things of its own; share across connections through
+// std.sync (Mutex, Atomic).
+public interface Handler {
+    // Whether `handle` reads this request's body itself, as it comes (any size): then the
+    // server leaves `request.body` empty and the request is a Reader for the body. A handler
+    // that never does gives false; one that wraps a Router asks it.
+    function readsBody(mut self, request: &Request): bool
+    function handle(mut self, request: &mut Request): Response
+}
+
+// A Handler made of a function: `server.serveThreads(() => http.handlerOf(hello))`. The
+// function may return Response or Response! (an error is answered with 500).
+public struct FunctionHandler {
+    answer: function(&Request): Response! + Send
+}
+
+implement Handler for FunctionHandler {
+    function readsBody(mut self, request: &Request): bool { return false }
+    function handle(mut self, request: &mut Request): Response { return answered(request, self.answer(request)) }
+}
+
+public function handlerOf(answer: function(&Request): Response! + Send): FunctionHandler {
+    return FunctionHandler { answer: answer }
+}
+
+// A handler for `serve`, which uses it on one thread only.
+struct LocalHandler {
+    answer: function(&Request): Response!
+}
+
+implement Handler for LocalHandler {
+    function readsBody(mut self, request: &Request): bool { return false }
+    function handle(mut self, request: &mut Request): Response { return answered(request, self.answer(request)) }
+}
+
+// The response, or for an error 500 Internal Server Error; the error is written to standard
+// error (with the request), not sent to the client.
+public function answered(request: &Request, result: Response!): Response {
+    match result {
+        .Ok(r) => return r,
+        .Error(e) => {
+            eprintln("http: {request.method} {request.path()}: {e}")
+            return Response.plain(500, "Internal Server Error\n")
+        }
+    }
+}
+
+// An HTTP server on an address (bind), or an HTTPS server (bindTls). Its limits can be
+// changed before serving.
+public struct Server {
+    listener: TcpListener
+    secure: List[tls.ServerConfig] // one for an HTTPS server
+    public maxBodySize: usize    // a bigger request gets 413
+    public maxHeadSize: usize    // bigger headers get 431
+    public idleTimeout: Duration // how long a connection may wait between (and within) requests
+    // serveThreads: at most this many connections at once (0: no limit); more wait to be taken
+    // until one ends. A connection kept open for more requests counts until `idleTimeout`.
+    public maxConnections: usize
+
+    // Listens on "host:port" ("127.0.0.1:8080", "0.0.0.0:80", port 0: the system chooses).
+    public function bind(address: &str): Server! {
+        return Server {
+            listener: TcpListener.bind(address)?, secure: List.new(), maxBodySize: 16 * 1024 * 1024, maxHeadSize: 65536,
+            idleTimeout: Duration.seconds(30), maxConnections: 1000,
+        }
+    }
+
+    // An HTTPS server: TLS with `config`'s certificates (tls.ServerConfig.load("fullchain.pem",
+    // "privkey.pem")); "http/1.1" is answered to ALPN. Keep `config` (a share of it) to
+    // load renewed certificates while the server runs.
+    public function bindTls(address: &str, config: tls.ServerConfig): Server! {
+        var s = Server.bind(address)?
+        config.addAlpn("http/1.1")
+        s.secure.push(config)
+        return s
+    }
+
+    public function localAddress(self): SocketAddress! { return self.listener.localAddress()? }
+
+    // Answers requests with `handler`, one connection at a time, each closed after its
+    // request; runs until the listener fails. For simple servers and tests.
+    public function serve(mut self, handler: function(&Request): Response!): ! {
+        var h = LocalHandler { answer: handler }
+        for {
+            self.serveNext(&mut h)?
+        }
+    }
+
+    // Waits for the next connection and answers its one request with `handler`.
+    public function serveNext[H: Handler](mut self, handler: &mut H): ! {
+        let conn = self.listener.accept()?
+        var secure: List[tls.ServerConfig] = List.new()
+        for c in self.secure.iter() { secure.push(c.share()) }
+        serveConnection(conn, &secure, handler, self.limits(), self.idleTimeout, false)
+    }
+
+    // Answers each connection on a thread of its own, with a handler `make` gives for it;
+    // connections are kept open for more requests (keep-alive). At most `maxConnections` at
+    // once. Runs until the listener fails.
+    public function serveThreads[H: Handler + Send](mut self, make: function(): H): ! {
+        var running: List[Thread[bool]] = List.new()
+        for {
+            clearFinished(&mut running)
+            while self.maxConnections > 0 && running.len() >= self.maxConnections { // full: wait for one to end
+                time.sleep(1)
+                clearFinished(&mut running)
+            }
+            var conn = self.listener.accept()?
+            var handler = make()
+            let limits = self.limits()
+            let idle = self.idleTimeout
+            var secure: List[tls.ServerConfig] = List.new()
+            for c in self.secure.iter() { secure.push(c.share()) }
+            running.push(thread.spawn(move () => {
+                serveConnection(conn.take(), &secure, &mut handler, limits, idle, true)
+                return true
+            }))
+        }
+    }
+
+    function limits(self): Limits { return Limits { head: self.maxHeadSize, body: self.maxBodySize } }
+}
+
+// Joins the threads that have finished, and lets them go.
+function clearFinished(running: &mut List[Thread[bool]]) {
+    var k: usize = 0
+    while k < running.len() {
+        if running.items()[k].isFinished() {
+            running.remove(k).join()
+        } else {
+            k += 1
+        }
+    }
+}
+
+// Answers the requests of one connection until it closes (or one, if not `keepAlive`);
+// with a TLS config, after the TLS handshake (one that fails closes the connection).
+function serveConnection[H: Handler](conn: TcpStream, secure: &List[tls.ServerConfig], handler: &mut H, limits: Limits, idle: Duration, keepAlive: bool) {
+    var c = conn
+    c.setReadTimeout(idle)
+    c.setWriteTimeout(idle)
+    let remote = c.peerAddress() or err { SocketAddress.new(IpAddress.any(), 0) }
+    if secure.len() > 0 {
+        let stream = tls.accept(c, &secure.items()[0]) or err { return }
+        serveStream(Connection { plain: null, secure: stream, pending: List.new(), taken: 0, remote: remote }, handler, limits, keepAlive)
+        return
+    }
+    serveStream(Connection { plain: c, secure: null, pending: List.new(), taken: 0, remote: remote }, handler, limits, keepAlive)
+}
+
+function serveStream[H: Handler](stream: Connection, handler: &mut H, limits: Limits, keepAlive: bool) {
+    let remote = stream.remote
+    let secure = stream.isSecure()
+    var input = BufferedReader.new(stream)
+    for {
+        var req = Request {
+            method: string.new(), url: Url.parse("http://localhost/") or err { return }, headers: Headers.new(),
+            body: List.new(), remote: remote, http10: false, params: Headers.new(), locals: Headers.new(), incoming: List.new(), taken: 0,
+        }
+        let status = readRequestHead(&mut input, &mut req, Limits { head: limits.head, body: ANY_SIZE }) or err { return } // closed, timed out, ...
+        if status == 0 { return }
+        if status != 200 {
+            var bad = Response.plain(status, "{reasonPhrase(status)}\n")
+            let message = encodeResponse(&bad, false, true) or err { return }
+            writeAll(input.inner(), message.items()) or err {}
+            return
+        }
+        if secure {
+            req.url.scheme = string.from("https")
+            if req.url.port == 80 { req.url.port = 443 }
+        }
+        let framing = requestFraming(&req.headers) or err { return }
+        let streamed = handler.readsBody(&req)
+        if !streamed {
+            match framing {
+                .Length(n) => {
+                    if n > limits.body as u64 {
+                        var big = Response.plain(413, "{reasonPhrase(413)}\n")
+                        let message = encodeResponse(&big, false, true) or err { return }
+                        writeAll(input.inner(), message.items()) or err {}
+                        // a body up to 4 times the limit is read past, so that the client,
+                        // still sending it, sees the answer (closing now would reset it)
+                        if n / 4 <= limits.body as u64 {
+                            var st = bodyState(framing)
+                            var skip: [16384]u8 = [0; 16384]
+                            for {
+                                let got = readBodyPart(&mut input, &mut st, &mut skip) or err { return }
+                                if got == 0 { return }
+                            }
+                        }
+                        return
+                    }
+                }
+                _ => {}
+            }
+        }
+        if req.headers.hasToken("Expect", "100-continue") {
+            writeAll(input.inner(), "HTTP/1.1 100 Continue\r\n\r\n".bytes()) or err { return }
+        }
+        if !streamed {
+            readBody(&mut input, framing, &mut req.body, limits.body) or err {
+                var bad = Response.plain(if err.is(ErrorKind.InvalidData) { 400 } else { 408 }, "the body could not be read\n")
+                let message = encodeResponse(&bad, false, true) or err { return }
+                writeAll(input.inner(), message.items()) or err {}
+                return
+            }
+        }
+        var close = !keepAlive || req.headers.hasToken("Connection", "close") ||
+                    (req.http10 && !req.headers.hasToken("Connection", "keep-alive"))
+        if streamed {
+            // the handler gets the connection to read the body from; it comes back after
+            let empty = Connection { plain: null, secure: null, pending: List.new(), taken: 0, remote: remote }
+            req.incoming.push(Incoming { input: replace(&mut input, BufferedReader.withSize(empty, 0)), state: bodyState(framing) })
+        }
+        var res = handler.handle(&mut req)
+        if let inc = req.incoming.pop() {
+            var back = inc
+            // what the handler left of the body is read past (up to maxBodySize), else the
+            // connection closes after the response
+            var rest: [16384]u8 = [0; 16384]
+            var left = limits.body
+            for {
+                if back.state.done { break }
+                if left == 0 {
+                    close = true
+                    break
+                }
+                let n = readBodyPart(&mut back.input, &mut back.state, &mut rest) or err {
+                    close = true
+                    break
+                }
+                left = if n > left { 0 } else { left - n }
+            }
+            if !back.state.done { close = true }
+            input = back.input
+        }
+        if res.status == 101 {
+            if let then = res.upgradeTo.pop() {
+                let head = encodeResponse(&res, false, false) or err { return }
+                writeAll(input.inner(), head.items()) or err { return }
+                // the connection, with what was read after the request, goes to `then`
+                var early: List[u8] = List.new()
+                early.pushAll(input.buffered())
+                var conn = replace(input.inner(), Connection { plain: null, secure: null, pending: List.new(), taken: 0, remote: remote })
+                conn.pending = early
+                conn.setReadTimeout(null)
+                then(conn)
+                return
+            }
+            res = Response.plain(500, "this server cannot switch protocols (Response.upgradeAsync is for serveAsync)\n")
+        }
+        let headOnly = req.method == "HEAD"
+        let streaming = res.streamTo.len() > 0
+        res.plainStream = streaming && req.http10
+        let closeAfter = close || res.plainStream
+        let message = encodeResponse(&res, headOnly, closeAfter) or err {
+            var broken = Response.plain(500, "the response could not be written\n")
+            let m = encodeResponse(&broken, false, true) or err { return }
+            writeAll(input.inner(), m.items()) or err {}
+            return
+        }
+        writeAll(input.inner(), message.items()) or err { return }
+        if streaming {
+            if headOnly {
+                if closeAfter { return }
+                continue
+            }
+            if let write = res.streamTo.pop() {
+                var out = BodyWriter { conn: input.inner(), chunked: !res.plainStream }
+                write(&mut out) or err {
+                    eprintln("http: {req.method} {req.path()}: {err}")
+                    return // the client sees the body end early
+                }
+                if !res.plainStream {
+                    writeAll(input.inner(), "0\r\n\r\n".bytes()) or err { return }
+                }
+            }
+            if closeAfter { return }
+            continue
+        }
+        if res.bodyFile.len() > 0 && !headOnly {
+            // the file, as it is read; a failure on the way can only close the connection
+            var file = File.open(res.bodyFile.text()) or err { return }
+            var buffer: List[u8] = List.new()
+            for i in 0..65536 { buffer.push(0) }
+            var left = res.bodyFileSize
+            while left > 0 {
+                let n = file.read(buffer.itemsMut()) or err { return }
+                if n == 0 { return }
+                let take = if (n as u64) > left { left as usize } else { n }
+                writeAll(input.inner(), &buffer.items()[0..take]) or err { return }
+                left -= take as u64
+            }
+        }
+        if close { return }
+    }
+}
+
+// A connection a server with threads handed over after `101 Switching Protocols`
+// (Response.upgrade): plain or TLS, with the bytes that came after the request. A Reader and
+// a Writer; it waits for reading as long as it takes (setReadTimeout to change that).
+public struct Connection {
+    plain: TcpStream?
+    secure: tls.TlsStream?
+    pending: List[u8] // read by the server, not given out yet (from `taken` on)
+    taken: usize
+    public remote: SocketAddress
+
+    // Whether it is TLS (https://, wss://).
+    public function isSecure(self): bool { return self.secure != null }
+
+    // Reading waits at most `timeout` (null: as long as it takes), then fails with TimedOut.
+    public function setReadTimeout(mut self, timeout: Duration?) {
+        if let s = &mut self.secure { s.tcp().setReadTimeout(timeout) }
+        if let s = &mut self.plain { s.setReadTimeout(timeout) }
+    }
+
+    public function setWriteTimeout(mut self, timeout: Duration?) {
+        if let s = &mut self.secure { s.tcp().setWriteTimeout(timeout) }
+        if let s = &mut self.plain { s.setWriteTimeout(timeout) }
+    }
+
+    // Something that waits for input on it (see TcpStream.readWaiter); null once closed.
+    public function readWaiter(mut self): ReadWaiter? {
+        if let s = &mut self.secure { return s.tcp().readWaiter() }
+        if let s = &self.plain { return s.readWaiter() }
+        return null
+    }
+
+    // Whether bytes are waiting to be read (a read gives them without waiting).
+    public function buffered(self): bool {
+        if self.taken < self.pending.len() { return true }
+        if let s = &self.secure { return s.buffered() }
+        return false
+    }
+
+    // Closes it now (it also closes when it goes away).
+    public function close(mut self) {
+        if let s = &mut self.secure { s.close() }
+        if let s = &mut self.plain { s.close() }
+        self.secure = null
+        self.plain = null
+    }
+}
+
+implement Reader for Connection {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if self.taken < self.pending.len() {
+            var n = self.pending.len() - self.taken
+            if n > buffer.len() { n = buffer.len() }
+            for i in 0..n { buffer[i] = self.pending.items()[self.taken + i] }
+            self.taken += n
+            if self.taken == self.pending.len() {
+                self.pending.clear()
+                self.taken = 0
+            }
+            return n
+        }
+        if let s = &mut self.secure { return s.read(buffer)? }
+        if let s = &mut self.plain { return s.read(buffer)? }
+        return 0
+    }
+}
+
+implement Writer for Connection {
+    function write(mut self, data: &[]u8): usize! {
+        if let s = &mut self.secure { return s.write(data)? }
+        if let s = &mut self.plain { return s.write(data)? }
+        return error(Error.of(ErrorKind.NotConnected, "the connection is closed"))
+    }
+
+    function flush(mut self): ! {
+        if let s = &mut self.secure { s.flush()? }
+        if let s = &mut self.plain { s.flush()? }
+    }
+}
+
+// The usual Content-Type for a file's extension (application/octet-stream if unknown).
+public function contentTypeOf(path: &str): &str {
+    var dot = path.len()
+    var i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.bytes()[i]
+        if c == '.' as u8 { dot = i; break }
+        if c == '/' as u8 || c == '\\' as u8 { break }
+    }
+    if dot == path.len() { return "application/octet-stream" }
+    let ext = &path[dot + 1..]
+    for t in CONTENT_TYPES {
+        if sameName(t[0], ext) { return t[1] }
+    }
+    return "application/octet-stream"
+}
+
+const CONTENT_TYPES: [29][2]&str = [
+    ["html", "text/html; charset=utf-8"],
+    ["htm", "text/html; charset=utf-8"],
+    ["css", "text/css; charset=utf-8"],
+    ["js", "text/javascript; charset=utf-8"],
+    ["mjs", "text/javascript; charset=utf-8"],
+    ["json", "application/json"],
+    ["txt", "text/plain; charset=utf-8"],
+    ["md", "text/markdown; charset=utf-8"],
+    ["xml", "application/xml"],
+    ["csv", "text/csv; charset=utf-8"],
+    ["svg", "image/svg+xml"],
+    ["png", "image/png"],
+    ["jpg", "image/jpeg"],
+    ["jpeg", "image/jpeg"],
+    ["gif", "image/gif"],
+    ["webp", "image/webp"],
+    ["avif", "image/avif"],
+    ["ico", "image/x-icon"],
+    ["wasm", "application/wasm"],
+    ["pdf", "application/pdf"],
+    ["zip", "application/zip"],
+    ["woff", "font/woff"],
+    ["woff2", "font/woff2"],
+    ["ttf", "font/ttf"],
+    ["mp4", "video/mp4"],
+    ["webm", "video/webm"],
+    ["mp3", "audio/mpeg"],
+    ["ogg", "audio/ogg"],
+    ["wav", "audio/wav"],
+]
+
+// Serves HTTP with an async handler: each connection is a task of its own, so a handler that
+// waits (for another server, a timer) holds up no one; all on one thread.
+//
+//     async function hello(req: Request): Response {
+//         await task.sleep(Duration.millis(5))
+//         return Response.plain(200, "hello {req.path()}\n")
+//     }
+//     function main(): ! {
+//         let listener = AsyncTcpListener.bind("127.0.0.1:8080")?
+//         task.block(http.serveAsync(listener, (req) => hello(req)))?
+//     }
+public async function serveAsync(listener: AsyncTcpListener, handler: function(Request): Future[Response]): ! {
+    await serveAsyncWith(listener, null, handler)?
+}
+
+// The same with HTTPS (TLS with `config`'s certificate).
+public async function serveTlsAsync(listener: AsyncTcpListener, config: tls.ServerConfig, handler: function(Request): Future[Response]): ! {
+    await serveAsyncWith(listener, config, handler)?
+}
+
+struct AsyncAnswer {
+    answer: function(Request): Future[Response]
+}
+
+async function serveAsyncWith(listener: AsyncTcpListener, config: tls.ServerConfig?, handler: function(Request): Future[Response]): ! {
+    var l = listener
+    let h = shared.new(AsyncAnswer { answer: handler })
+    for {
+        let c = await l.accept() or err {
+            if err.is(ErrorKind.ConnectionReset) || err.is(ErrorKind.ConnectionAborted) || err.is(ErrorKind.Interrupted) { continue }
+            return error(err)
+        }
+        let remote = c.peerAddress() or err { SocketAddress.new(IpAddress.any(), 0) }
+        if let cfg = &config {
+            task.spawn(serveConnectionAsync(c, cfg.share(), h.share(), remote))
+        } else {
+            task.spawn(servePlainAsync(c, h.share(), remote))
+        }
+    }
+}
+
+async function servePlainAsync(conn: AsyncTcpStream, h: shared[AsyncAnswer], remote: SocketAddress) {
+    var c = AsyncConnection { plain: conn, secure: null, pending: List.new(), taken: 0, remote: remote }
+    await serveAsyncStream(&mut c, &h, remote, false)
+}
+
+async function serveConnectionAsync(conn: AsyncTcpStream, config: tls.ServerConfig, h: shared[AsyncAnswer], remote: SocketAddress) {
+    let stream = await tls.acceptAsync(conn, &config) or err { return }
+    var c = AsyncConnection { plain: null, secure: stream, pending: List.new(), taken: 0, remote: remote }
+    await serveAsyncStream(&mut c, &h, remote, true)
+}
+
+// A connection of the async server: plain or TLS. Given to the function of
+// Response.upgradeAsync after `101 Switching Protocols`, with the bytes that came after the
+// request.
+public struct AsyncConnection {
+    plain: AsyncTcpStream?
+    secure: tls.AsyncTlsStream?
+    pending: List[u8] // read by the server, not given out yet (from `taken` on)
+    taken: usize
+    public remote: SocketAddress
+
+    // Whether it is TLS (https://, wss://).
+    public function isSecure(self): bool { return self.secure != null }
+
+    // Reads what has come (at least 1 byte, waiting for it); 0: the other side closed.
+    public async function read(mut self, buffer: &mut []u8): usize! {
+        if self.taken < self.pending.len() {
+            var n = self.pending.len() - self.taken
+            if n > buffer.len() { n = buffer.len() }
+            for i in 0..n { buffer[i] = self.pending.items()[self.taken + i] }
+            self.taken += n
+            if self.taken == self.pending.len() {
+                self.pending.clear()
+                self.taken = 0
+            }
+            return n
+        }
+        if let s = &mut self.secure { return await s.read(buffer)? }
+        if let s = &mut self.plain { return await s.read(buffer)? }
+        return 0
+    }
+
+    // Writes all of `data`.
+    public async function writeAll(mut self, data: &[]u8): ! {
+        if let s = &mut self.secure {
+            await s.writeAll(data)?
+            return
+        }
+        if let s = &mut self.plain {
+            await s.writeAll(data)?
+            return
+        }
+        return error(Error.of(ErrorKind.NotConnected, "the connection is closed"))
+    }
+
+    // Closes it now (it also closes when it goes away).
+    public async function close(mut self) {
+        if let s = &mut self.secure { await s.close() }
+        if let s = &mut self.plain { s.close() }
+        self.secure = null
+        self.plain = null
+    }
+}
+
+async function serveAsyncStream(c: &mut AsyncConnection, h: &shared[AsyncAnswer], remote: SocketAddress, secure: bool) {
+    let limits = Limits { head: 65536, body: 64 * 1024 * 1024 }
+    var pending: List[u8] = List.new() // read, not used yet (the next request)
+    var buffer: List[u8] = List.new()
+    for i in 0..16384 { buffer.push(0) }
+    for {
+        // the head: until an empty line
+        while bytes.find(pending.items(), "\r\n\r\n".bytes()) == null {
+            if pending.len() > limits.head {
+                await answerAndClose(c, 431)
+                return
+            }
+            let n = await c.read(buffer.itemsMut()) or err { return }
+            if n == 0 { return }
+            pending.pushAll(&buffer.items()[0..n])
+        }
+        var req = Request {
+            method: string.new(), url: Url.parse("http://localhost/") or err { return }, headers: Headers.new(),
+            body: List.new(), remote: remote, http10: false, params: Headers.new(), locals: Headers.new(), incoming: List.new(), taken: 0,
+        }
+        var status: u16 = 200
+        var used = parseRequestBytes(pending.items(), &mut req, limits, &mut status)
+        var continued = false
+        while used == 0 && status == 200 { // the body has not all come
+            if !continued && req.headers.hasToken("Expect", "100-continue") {
+                continued = true
+                await c.writeAll("HTTP/1.1 100 Continue\r\n\r\n".bytes()) or err { return }
+            }
+            if pending.len() > limits.head + limits.body {
+                status = 413
+                break
+            }
+            let n = await c.read(buffer.itemsMut()) or err { return }
+            if n == 0 { return }
+            pending.pushAll(&buffer.items()[0..n])
+            req = Request {
+                method: string.new(), url: Url.parse("http://localhost/") or err { return }, headers: Headers.new(),
+                body: List.new(), remote: remote, http10: false, params: Headers.new(), locals: Headers.new(), incoming: List.new(), taken: 0,
+            }
+            used = parseRequestBytes(pending.items(), &mut req, limits, &mut status)
+        }
+        if status != 200 {
+            await answerAndClose(c, status)
+            return
+        }
+        var rest: List[u8] = List.new()
+        rest.pushAll(&pending.items()[used..])
+        pending = rest
+        if secure {
+            req.url.scheme = string.from("https")
+            if req.url.port == 80 { req.url.port = 443 }
+        }
+        let close = req.headers.hasToken("Connection", "close") ||
+                    (req.http10 && !req.headers.hasToken("Connection", "keep-alive"))
+        let headOnly = req.method == "HEAD"
+        var res = await h.get().answer(req)
+        if res.status == 101 {
+            if let then = res.upgradeAsyncTo.pop() {
+                let head = encodeResponse(&res, false, false) or err { return }
+                await c.writeAll(head.items()) or err { return }
+                // the connection, with what was read after the request, goes to `then`
+                var conn = replace(c, AsyncConnection { plain: null, secure: null, pending: List.new(), taken: 0, remote: remote })
+                conn.pending = pending
+                await then(conn)
+                return
+            }
+            res = Response.plain(500, "this server cannot switch protocols (Response.upgrade is for serve and serveThreads)\n")
+        }
+        if res.streamTo.len() > 0 {
+            res = Response.plain(500, "Response.stream is for serve and serveThreads\n")
+        }
+        let message = encodeResponse(&res, headOnly, close) or err {
+            await answerAndClose(c, 500)
+            return
+        }
+        await c.writeAll(message.items()) or err { return }
+        if res.bodyFile.len() > 0 && !headOnly {
+            var file = File.open(res.bodyFile.text()) or err { return }
+            var left = res.bodyFileSize
+            while left > 0 {
+                let n = file.read(buffer.itemsMut()) or err { return }
+                if n == 0 { return }
+                let take = if (n as u64) > left { left as usize } else { n }
+                await c.writeAll(&buffer.items()[0..take]) or err { return }
+                left -= take as u64
+            }
+        }
+        if close { return }
+    }
+}
+
+async function answerAndClose(c: &mut AsyncConnection, status: u16) {
+    var bad = Response.plain(status, "{reasonPhrase(status)}\n")
+    let message = encodeResponse(&bad, false, true) or err { return }
+    await c.writeAll(message.items()) or err {}
+}
+
+// Parses a request from `data`: how many bytes it took, or 0 if the request has not all come
+// yet. A bad request sets `status` (400, 413, 431, ...).
+function parseRequestBytes(data: &[]u8, req: &mut Request, limits: Limits, status: &mut u16): usize {
+    var b = Buffer.new()
+    b.push(data)
+    var input = BufferedReader.new(b)
+    let s = readRequestHead(&mut input, req, limits) or err { return 0 }
+    if s == 0 { return 0 }
+    if s != 200 {
+        *status = s
+        return 0
+    }
+    readRequestBody(&mut input, req, limits) or err {
+        if err.is(ErrorKind.UnexpectedEnd) { return 0 } // more is coming
+        *status = if bytes.find(err.message.bytes(), "bigger than the limit".bytes()) != null { 413 } else { 400 }
+        return 0
+    }
+    let left = input.buffered().len() + input.inner().len()
+    return data.len() - left
+}

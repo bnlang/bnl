@@ -1,0 +1,13 @@
+// A cleanup runs by itself, once, and needs the whole value.
+struct File {
+    name: string
+
+    function drop(mut self) {}
+}
+
+function main() {
+    var f = File { name: string.from("a.txt") }
+    f.drop()
+    let g = File { name: string.from("b.txt") }
+    let n = g.name
+}

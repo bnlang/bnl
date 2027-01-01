@@ -1,0 +1,21 @@
+error: this `match` does not handle every value
+ --> tests/ui/match_result_errors.bnl:4:5
+  |
+4 |     match digit('1') {
+  |     ^^^^^^^^^^^^^^^^^^
+  = help: add `.Ok(value) => ...` (or arms for the values left)
+
+error: this `match` does not handle every value
+ --> tests/ui/match_result_errors.bnl:8:5
+  |
+8 |     match digit('1') {
+  |     ^^^^^^^^^^^^^^^^^^
+  = help: add `.Error(err) => ...` (or arms for the values left)
+
+error: a value that may fail is matched with `.Ok(value)` or `.Error(err)`, not `.Some`
+  --> tests/ui/match_result_errors.bnl:12:10
+   |
+12 |         .Some(d) => println("{d}"),
+   |          ^^^^
+
+bnl0: 3 errors

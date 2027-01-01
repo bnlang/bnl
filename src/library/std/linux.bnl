@@ -1,0 +1,694 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Linux: the numbers of the system calls the standard library makes (`linux.WRITE`, ...),
+// for 64-bit (x86_64), 32-bit (x86) and 64-bit ARM (arm64) processors, which number them
+// differently. Calls with times use 64-bit times on all (the `time64` calls of 32-bit Linux).
+// ARM Linux has only the newer forms of some calls (openat, not open): the library makes
+// those through the functions at the end (`linux.open`, `linux.fork`, ...).
+
+import core.mem
+
+@os("linux")
+@arch("x86_64")
+public const READ: isize = 0
+@os("linux")
+@arch("x86")
+public const READ: isize = 3
+@os("linux")
+@arch("arm64")
+public const READ: isize = 63
+
+@os("linux")
+@arch("x86_64")
+public const WRITE: isize = 1
+@os("linux")
+@arch("x86")
+public const WRITE: isize = 4
+@os("linux")
+@arch("arm64")
+public const WRITE: isize = 64
+
+@os("linux")
+@arch("x86_64")
+public const OPEN: isize = 2
+@os("linux")
+@arch("x86")
+public const OPEN: isize = 5
+
+@os("linux")
+@arch("x86_64")
+public const CLOSE: isize = 3
+@os("linux")
+@arch("x86")
+public const CLOSE: isize = 6
+@os("linux")
+@arch("arm64")
+public const CLOSE: isize = 57
+
+// stat on x86_64; stat64 on x86 (the one with 64-bit sizes). See STAT_MODE_AT.
+@os("linux")
+@arch("x86_64")
+public const STAT: isize = 4
+@os("linux")
+@arch("x86")
+public const STAT: isize = 195
+
+// mmap on x86_64; mmap2 on x86 (its offset counts pages: the library always gives 0).
+@os("linux")
+@arch("x86_64")
+public const MMAP: isize = 9
+@os("linux")
+@arch("x86")
+public const MMAP: isize = 192
+@os("linux")
+@arch("arm64")
+public const MMAP: isize = 222
+
+@os("linux")
+@arch("x86_64")
+public const MUNMAP: isize = 11
+@os("linux")
+@arch("x86")
+public const MUNMAP: isize = 91
+@os("linux")
+@arch("arm64")
+public const MUNMAP: isize = 215
+
+@os("linux")
+@arch("x86_64")
+public const ACCESS: isize = 21
+@os("linux")
+@arch("x86")
+public const ACCESS: isize = 33
+
+@os("linux")
+@arch("x86_64")
+public const MREMAP: isize = 25
+@os("linux")
+@arch("x86")
+public const MREMAP: isize = 163
+@os("linux")
+@arch("arm64")
+public const MREMAP: isize = 216
+
+@os("linux")
+@arch("x86_64")
+public const DUP2: isize = 33
+@os("linux")
+@arch("x86")
+public const DUP2: isize = 63
+
+@os("linux")
+@arch("x86_64")
+public const GETPID: isize = 39
+@os("linux")
+@arch("x86")
+public const GETPID: isize = 20
+@os("linux")
+@arch("arm64")
+public const GETPID: isize = 172
+
+@os("linux")
+@arch("x86_64")
+public const FORK: isize = 57
+@os("linux")
+@arch("x86")
+public const FORK: isize = 2
+
+@os("linux")
+@arch("x86_64")
+public const EXECVE: isize = 59
+@os("linux")
+@arch("x86")
+public const EXECVE: isize = 11
+@os("linux")
+@arch("arm64")
+public const EXECVE: isize = 221
+
+@os("linux")
+@arch("x86_64")
+public const WAIT4: isize = 61
+@os("linux")
+@arch("x86")
+public const WAIT4: isize = 114
+@os("linux")
+@arch("arm64")
+public const WAIT4: isize = 260
+
+@os("linux")
+@arch("x86_64")
+public const GETCWD: isize = 79
+@os("linux")
+@arch("x86")
+public const GETCWD: isize = 183
+@os("linux")
+@arch("arm64")
+public const GETCWD: isize = 17
+
+@os("linux")
+@arch("x86_64")
+public const CHDIR: isize = 80
+@os("linux")
+@arch("x86")
+public const CHDIR: isize = 12
+@os("linux")
+@arch("arm64")
+public const CHDIR: isize = 49
+
+@os("linux")
+@arch("x86_64")
+public const RENAME: isize = 82
+@os("linux")
+@arch("x86")
+public const RENAME: isize = 38
+
+@os("linux")
+@arch("x86_64")
+public const MKDIR: isize = 83
+@os("linux")
+@arch("x86")
+public const MKDIR: isize = 39
+
+@os("linux")
+@arch("x86_64")
+public const RMDIR: isize = 84
+@os("linux")
+@arch("x86")
+public const RMDIR: isize = 40
+
+@os("linux")
+@arch("x86_64")
+public const UNLINK: isize = 87
+@os("linux")
+@arch("x86")
+public const UNLINK: isize = 10
+
+@os("linux")
+@arch("x86_64")
+public const FUTEX: isize = 202
+@os("linux")
+@arch("x86")
+public const FUTEX: isize = 240
+@os("linux")
+@arch("arm64")
+public const FUTEX: isize = 98
+
+@os("linux")
+@arch("x86_64")
+public const SCHED_YIELD: isize = 24
+@os("linux")
+@arch("x86")
+public const SCHED_YIELD: isize = 158
+@os("linux")
+@arch("arm64")
+public const SCHED_YIELD: isize = 124
+
+@os("linux")
+@arch("x86_64")
+public const SCHED_GETAFFINITY: isize = 204
+@os("linux")
+@arch("x86")
+public const SCHED_GETAFFINITY: isize = 242
+@os("linux")
+@arch("arm64")
+public const SCHED_GETAFFINITY: isize = 123
+
+@os("linux")
+@arch("x86_64")
+public const GETDENTS64: isize = 217
+@os("linux")
+@arch("x86")
+public const GETDENTS64: isize = 220
+@os("linux")
+@arch("arm64")
+public const GETDENTS64: isize = 61
+
+// clock_gettime(clock, &{seconds: i64, nanoseconds: i64}); clock_gettime64 on x86.
+@os("linux")
+@arch("x86_64")
+public const CLOCK_GETTIME: isize = 228
+@os("linux")
+@arch("x86")
+public const CLOCK_GETTIME: isize = 403
+@os("linux")
+@arch("arm64")
+public const CLOCK_GETTIME: isize = 113
+
+// clock_nanosleep(clock, flags, &wanted, &left), 64-bit times; clock_nanosleep_time64 on x86.
+@os("linux")
+@arch("x86_64")
+public const CLOCK_NANOSLEEP: isize = 230
+@os("linux")
+@arch("x86")
+public const CLOCK_NANOSLEEP: isize = 407
+@os("linux")
+@arch("arm64")
+public const CLOCK_NANOSLEEP: isize = 115
+
+@os("linux")
+@arch("x86_64")
+public const EXIT_GROUP: isize = 231
+@os("linux")
+@arch("x86")
+public const EXIT_GROUP: isize = 252
+@os("linux")
+@arch("arm64")
+public const EXIT_GROUP: isize = 94
+
+// O_LARGEFILE: on 32-bit Linux, open files larger than 2 GB too (64-bit Linux always can).
+@os("linux")
+@arch("x86_64")
+public const OPEN_LARGE: isize = 0
+@os("linux")
+@arch("x86")
+public const OPEN_LARGE: isize = 0x8000
+@os("linux")
+@arch("arm64")
+public const OPEN_LARGE: isize = 0
+
+// Where `stat` puts the file's type (st_mode, 4 bytes) and its size (st_size, 8 bytes).
+@os("linux")
+@arch("x86_64")
+public const STAT_MODE_AT: usize = 24
+@os("linux")
+@arch("x86")
+public const STAT_MODE_AT: usize = 16
+@os("linux")
+@arch("arm64")
+public const STAT_MODE_AT: usize = 16
+
+@os("linux")
+@arch("x86_64")
+public const STAT_SIZE_AT: usize = 48
+@os("linux")
+@arch("x86")
+public const STAT_SIZE_AT: usize = 44
+@os("linux")
+@arch("arm64")
+public const STAT_SIZE_AT: usize = 48
+
+// getrandom(buffer, length, flags): random bytes from the kernel.
+@os("linux")
+@arch("x86_64")
+public const GETRANDOM: isize = 318
+@os("linux")
+@arch("x86")
+public const GETRANDOM: isize = 355
+@os("linux")
+@arch("arm64")
+public const GETRANDOM: isize = 278
+
+// Sockets (std.net). On x86 these are the direct calls of Linux 4.3 and later (not socketcall);
+// FCNTL is fcntl64 there.
+@os("linux")
+@arch("x86_64")
+public const SOCKET: isize = 41
+@os("linux")
+@arch("x86")
+public const SOCKET: isize = 359
+@os("linux")
+@arch("arm64")
+public const SOCKET: isize = 198
+
+@os("linux")
+@arch("x86_64")
+public const CONNECT: isize = 42
+@os("linux")
+@arch("x86")
+public const CONNECT: isize = 362
+@os("linux")
+@arch("arm64")
+public const CONNECT: isize = 203
+
+@os("linux")
+@arch("x86_64")
+public const ACCEPT4: isize = 288
+@os("linux")
+@arch("x86")
+public const ACCEPT4: isize = 364
+@os("linux")
+@arch("arm64")
+public const ACCEPT4: isize = 242
+
+@os("linux")
+@arch("x86_64")
+public const SENDTO: isize = 44
+@os("linux")
+@arch("x86")
+public const SENDTO: isize = 369
+@os("linux")
+@arch("arm64")
+public const SENDTO: isize = 206
+
+@os("linux")
+@arch("x86_64")
+public const RECVFROM: isize = 45
+@os("linux")
+@arch("x86")
+public const RECVFROM: isize = 371
+@os("linux")
+@arch("arm64")
+public const RECVFROM: isize = 207
+
+@os("linux")
+@arch("x86_64")
+public const SHUTDOWN: isize = 48
+@os("linux")
+@arch("x86")
+public const SHUTDOWN: isize = 373
+@os("linux")
+@arch("arm64")
+public const SHUTDOWN: isize = 210
+
+@os("linux")
+@arch("x86_64")
+public const BIND: isize = 49
+@os("linux")
+@arch("x86")
+public const BIND: isize = 361
+@os("linux")
+@arch("arm64")
+public const BIND: isize = 200
+
+@os("linux")
+@arch("x86_64")
+public const LISTEN: isize = 50
+@os("linux")
+@arch("x86")
+public const LISTEN: isize = 363
+@os("linux")
+@arch("arm64")
+public const LISTEN: isize = 201
+
+@os("linux")
+@arch("x86_64")
+public const GETSOCKNAME: isize = 51
+@os("linux")
+@arch("x86")
+public const GETSOCKNAME: isize = 367
+@os("linux")
+@arch("arm64")
+public const GETSOCKNAME: isize = 204
+
+@os("linux")
+@arch("x86_64")
+public const GETPEERNAME: isize = 52
+@os("linux")
+@arch("x86")
+public const GETPEERNAME: isize = 368
+@os("linux")
+@arch("arm64")
+public const GETPEERNAME: isize = 205
+
+@os("linux")
+@arch("x86_64")
+public const SETSOCKOPT: isize = 54
+@os("linux")
+@arch("x86")
+public const SETSOCKOPT: isize = 366
+@os("linux")
+@arch("arm64")
+public const SETSOCKOPT: isize = 208
+
+@os("linux")
+@arch("x86_64")
+public const GETSOCKOPT: isize = 55
+@os("linux")
+@arch("x86")
+public const GETSOCKOPT: isize = 365
+@os("linux")
+@arch("arm64")
+public const GETSOCKOPT: isize = 209
+
+@os("linux")
+@arch("x86_64")
+public const POLL: isize = 7
+@os("linux")
+@arch("x86")
+public const POLL: isize = 168
+
+@os("linux")
+@arch("x86_64")
+public const FCNTL: isize = 72
+@os("linux")
+@arch("x86")
+public const FCNTL: isize = 221
+@os("linux")
+@arch("arm64")
+public const FCNTL: isize = 25
+
+// for std.command: pipes, signals
+@os("linux")
+@arch("x86_64")
+public const PIPE2: isize = 293
+
+@os("linux")
+@arch("x86")
+public const PIPE2: isize = 331
+@os("linux")
+@arch("arm64")
+public const PIPE2: isize = 59
+
+@os("linux")
+@arch("x86_64")
+public const KILL: isize = 62
+
+@os("linux")
+@arch("x86")
+public const KILL: isize = 37
+@os("linux")
+@arch("arm64")
+public const KILL: isize = 129
+
+@os("linux")
+@arch("x86_64")
+public const RT_SIGACTION: isize = 13
+
+@os("linux")
+@arch("x86")
+public const RT_SIGACTION: isize = 174
+@os("linux")
+@arch("arm64")
+public const RT_SIGACTION: isize = 134
+
+@os("linux")
+@arch("x86_64")
+public const READLINKAT: isize = 267
+
+@os("linux")
+@arch("x86")
+public const READLINKAT: isize = 305
+@os("linux")
+@arch("arm64")
+public const READLINKAT: isize = 78
+
+@os("linux")
+@arch("x86_64")
+public const IOCTL: isize = 16
+
+@os("linux")
+@arch("x86")
+public const IOCTL: isize = 54
+@os("linux")
+@arch("arm64")
+public const IOCTL: isize = 29
+
+// O_DIRECTORY for `open`: fail unless the path is a folder.
+@os("linux")
+@arch("x86_64")
+public const OPEN_DIRECTORY: isize = 0x10000
+@os("linux")
+@arch("x86")
+public const OPEN_DIRECTORY: isize = 0x10000
+@os("linux")
+@arch("arm64")
+public const OPEN_DIRECTORY: isize = 0x4000
+
+// ---- Calls ARM Linux has only in their newer form ------------------------------------------
+// The same on every processor: x86 makes the classic call, arm64 its `*at` (or other) form.
+// Paths are addresses of 0-terminated text; each gives what the system call gives (minus
+// the errno when it failed).
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize, e: isize, f: isize): isize
+
+const AT_FDCWD: isize = -100
+
+// open(path, flags, mode)
+@os("linux")
+@arch("!arm64")
+public function open(path: isize, flags: isize, mode: isize): isize { unsafe { return bnl_syscall3(OPEN, path, flags, mode) } }
+@os("linux")
+@arch("arm64")
+public function open(path: isize, flags: isize, mode: isize): isize { unsafe { return bnl_syscall6(56, AT_FDCWD, path, flags, mode, 0, 0) } }
+
+// access(path, mode)
+@os("linux")
+@arch("!arm64")
+public function access(path: isize, mode: isize): isize { unsafe { return bnl_syscall3(ACCESS, path, mode, 0) } }
+@os("linux")
+@arch("arm64")
+public function access(path: isize, mode: isize): isize { unsafe { return bnl_syscall6(48, AT_FDCWD, path, mode, 0, 0, 0) } }
+
+// stat(path, buffer): see STAT_MODE_AT, STAT_SIZE_AT
+@os("linux")
+@arch("!arm64")
+public function stat(path: isize, buffer: isize): isize { unsafe { return bnl_syscall3(STAT, path, buffer, 0) } }
+@os("linux")
+@arch("arm64")
+public function stat(path: isize, buffer: isize): isize { unsafe { return bnl_syscall6(79, AT_FDCWD, path, buffer, 0, 0, 0) } }
+
+// unlink(path): removes a file
+@os("linux")
+@arch("!arm64")
+public function unlink(path: isize): isize { unsafe { return bnl_syscall3(UNLINK, path, 0, 0) } }
+@os("linux")
+@arch("arm64")
+public function unlink(path: isize): isize { unsafe { return bnl_syscall6(35, AT_FDCWD, path, 0, 0, 0, 0) } }
+
+// mkdir(path, mode)
+@os("linux")
+@arch("!arm64")
+public function mkdir(path: isize, mode: isize): isize { unsafe { return bnl_syscall3(MKDIR, path, mode, 0) } }
+@os("linux")
+@arch("arm64")
+public function mkdir(path: isize, mode: isize): isize { unsafe { return bnl_syscall6(34, AT_FDCWD, path, mode, 0, 0, 0) } }
+
+// rmdir(path): removes an empty folder (unlinkat with AT_REMOVEDIR)
+@os("linux")
+@arch("!arm64")
+public function rmdir(path: isize): isize { unsafe { return bnl_syscall3(RMDIR, path, 0, 0) } }
+@os("linux")
+@arch("arm64")
+public function rmdir(path: isize): isize { unsafe { return bnl_syscall6(35, AT_FDCWD, path, 0x200, 0, 0, 0) } }
+
+// rename(from, to) (renameat2 without flags)
+@os("linux")
+@arch("!arm64")
+public function rename(from: isize, to: isize): isize { unsafe { return bnl_syscall3(RENAME, from, to, 0) } }
+@os("linux")
+@arch("arm64")
+public function rename(from: isize, to: isize): isize { unsafe { return bnl_syscall6(276, AT_FDCWD, from, AT_FDCWD, to, 0, 0) } }
+
+// dup2(from, to): `to` becomes a copy of `from`
+@os("linux")
+@arch("!arm64")
+public function dup2(from: isize, to: isize): isize { unsafe { return bnl_syscall3(DUP2, from, to, 0) } }
+@os("linux")
+@arch("arm64")
+public function dup2(from: isize, to: isize): isize {
+    if from == to { return to } // dup3 refuses what dup2 allows
+    unsafe { return bnl_syscall3(24, from, to, 0) }
+}
+
+// fork(): 0 in the new process, its id in this one (clone with SIGCHLD)
+@os("linux")
+@arch("!arm64")
+public function fork(): isize { unsafe { return bnl_syscall3(FORK, 0, 0, 0) } }
+@os("linux")
+@arch("arm64")
+public function fork(): isize { unsafe { return bnl_syscall6(220, 17, 0, 0, 0, 0, 0) } }
+
+// poll(fds, count, milliseconds): -1 milliseconds waits as long as it takes
+@os("linux")
+@arch("!arm64")
+public function poll(fds: isize, count: isize, millis: isize): isize { unsafe { return bnl_syscall3(POLL, fds, count, millis) } }
+@os("linux")
+@arch("arm64")
+public function poll(fds: isize, count: isize, millis: isize): isize {
+    var wait: [2]i64 = [millis as i64 / 1000, (millis as i64 % 1000) * 1000000] // ppoll's timespec
+    let at = if millis < 0 { 0 } else { wait.ptr() as isize }
+    unsafe { return bnl_syscall6(73, fds, count, at, 0, 8, 0) }
+}
+
+// ---- Crashes -----------------------------------------------------------------------------
+// A SIGSEGV or SIGBUS (a bad address, or running out of stack) runs a handler on a stack of
+// its own: the thread's stack may be what ran out. Each thread gives its own (sigaltstack).
+
+@os("linux")
+@arch("x86_64")
+public const MPROTECT: isize = 10
+@os("linux")
+@arch("x86")
+public const MPROTECT: isize = 125
+@os("linux")
+@arch("arm64")
+public const MPROTECT: isize = 226
+
+@os("linux")
+@arch("x86_64")
+const SIGALTSTACK: isize = 131
+@os("linux")
+@arch("x86")
+const SIGALTSTACK: isize = 186
+@os("linux")
+@arch("arm64")
+const SIGALTSTACK: isize = 132
+
+// In the handler's siginfo: the address that failed; in its ucontext: the stack pointer then.
+@os("linux")
+@arch("!x86")
+public const FAULT_ADDRESS_AT: usize = 16
+@os("linux")
+@arch("x86")
+public const FAULT_ADDRESS_AT: usize = 12
+@os("linux")
+@arch("x86_64")
+public const STACK_POINTER_AT: usize = 160
+@os("linux")
+@arch("x86")
+public const STACK_POINTER_AT: usize = 48
+@os("linux")
+@arch("arm64")
+public const STACK_POINTER_AT: usize = 432
+
+// On x86-64 a handler needs a restorer (SA_RESTORER); elsewhere the system has its own.
+@os("linux")
+@arch("x86_64")
+extern "C" function bnl_signal_return()
+
+@os("linux")
+@arch("x86_64")
+function signalReturn(action: &mut [5]usize) {
+    unsafe { action[2] = mem.functionAddress(bnl_signal_return) as usize }
+    action[1] = action[1] | 0x04000000
+}
+
+@os("linux")
+@arch("!x86_64")
+function signalReturn(action: &mut [5]usize) {}
+
+// How much room the handler has (the system's signal frame, then the handler itself).
+public const SIGNAL_STACK_SIZE: usize = 32768
+
+// This thread's handler stack: `size` bytes at `at`.
+@os("linux")
+public function useSignalStack(at: isize, size: usize) {
+    var stack: [3]usize = [at as usize, 0, size] // stack_t: ss_sp, ss_flags, ss_size
+    unsafe { bnl_syscall3(SIGALTSTACK, stack.ptr() as isize, 0, 0) }
+}
+
+// `handler(signal)` (a C-style function) for signal `number`; system calls it interrupts go
+// on (SA_RESTART).
+@os("linux")
+public function onSignal(number: i32, handler: *mut u8) {
+    var action: [5]usize = [handler as usize, 0x10000000, 0, 0, 0] // SA_RESTART; restorer; mask
+    signalReturn(&mut action)
+    unsafe { bnl_syscall6(RT_SIGACTION, number as isize, action.ptr() as isize, 0, 8, 0, 0) }
+}
+
+// `handler(signal, info, context)` (a C-style function) for SIGSEGV and SIGBUS, on the
+// thread's handler stack; a second crash inside it ends the program at once (SA_RESETHAND).
+@os("linux")
+public function onCrash(handler: *mut u8) {
+    var action: [5]usize = [handler as usize, 0x88000004, 0, 0, 0] // SA_RESETHAND|SA_ONSTACK|SA_SIGINFO; restorer; mask (8 bytes)
+    signalReturn(&mut action)
+    unsafe {
+        bnl_syscall6(RT_SIGACTION, 11, action.ptr() as isize, 0, 8, 0, 0) // SIGSEGV
+        bnl_syscall6(RT_SIGACTION, 7, action.ptr() as isize, 0, 8, 0, 0)  // SIGBUS
+    }
+}

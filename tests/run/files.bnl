@@ -1,0 +1,56 @@
+// exit: 3
+// args: "two words" 'q"uote' 'end\' বাংলা
+// Command-line arguments, files (write, append, read, exists, remove), standard
+// error, `while let`, `exit`. Run from the repository root; the file goes in build/.
+
+import std.fs
+import std.process
+import alloc.list { List }
+import alloc.map { Map }
+
+// The position of the first `b` in `text`, or null.
+function find(text: &str, b: u8): usize? {
+    for i, c in text.bytes() { if c == b { return i } }
+    return null
+}
+
+function main(): ! {
+    let args = process.args()
+    for i, a in args { if i > 0 { println("arg {i}: [{a}]") } }
+
+    let path = "build/files_test.txt"
+    fs.writeFile(path, "apple banana\nকলা apple\n")?
+    fs.appendFile(path, "banana apple\n")?
+    println("exists: {fs.exists(path)}")
+
+    var text = fs.readFile(path)?
+    var counts: Map[&str, i32] = Map.new()
+    var lines = 0
+    var rest = text.text()
+    while let end = find(rest, '\n' as u8) {     // one line at a time
+        lines += 1
+        var line = &rest[0..end]
+        while let space = find(line, ' ' as u8) {
+            counts.set(&line[0..space], counts.getOr(&line[0..space], 0) + 1)
+            line = &line[space + 1..]
+        }
+        counts.set(line, counts.getOr(line, 0) + 1)
+        rest = &rest[end + 1..]
+    }
+    println("{lines} lines, apple {counts.at("apple")}, banana {counts.at("banana")}, কলা {counts.at("কলা")}")
+    counts.free()
+    text.free()
+
+    var bytes = fs.readBytes(path)?
+    println("{bytes.len()} bytes")
+    bytes.free()
+
+    fs.remove(path)?
+    println("after remove: {fs.exists(path)}")
+    let missing = fs.readFile(path) or err {
+        eprintln("expected error: {err.message}")   // standard error: not in the .stdout
+        string.new()
+    }
+    fs.remove(path) or err { println("remove again: {err.message}") }
+    process.exit(3)
+}

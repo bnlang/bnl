@@ -1,0 +1,19 @@
+error: expected `,` or `}` after the field value, found `;`
+ --> tests/ui/struct_lit_recovery.bnl:6:21
+  |
+6 |     let p = P { a: x; 1], b: 0 }
+  |                     ^
+
+error: expected a field name, found a number
+ --> tests/ui/struct_lit_recovery.bnl:6:23
+  |
+6 |     let p = P { a: x; 1], b: 0 }
+  |                       ^
+
+error: expected `,` or `}` after the field value, found `;`
+ --> tests/ui/struct_lit_recovery.bnl:7:21
+  |
+7 |     let q = P { a: 1; b: 2 }
+  |                     ^
+
+bnl0: 3 errors

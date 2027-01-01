@@ -1,0 +1,66 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// PEM: base64 DER between "-----BEGIN LABEL-----" and "-----END LABEL-----" lines, as
+// certificates and keys are usually kept in files.
+//
+//     import core.pem
+//     for block in pem.decode(text)?.items() {
+//         if block.label == "CERTIFICATE" { ... block.data ... }
+//     }
+
+import alloc.list { List }
+import core.text
+import core.encoding { fromBase64, toBase64 }
+
+public struct Block {
+    public label: string
+    public data: List[u8]
+}
+
+// The blocks in `input`, in order; text around them is skipped. Fails (InvalidData) on a
+// block that is not closed or whose base64 is broken.
+public function decode(input: &str): List[Block]! {
+    var out: List[Block] = List.new()
+    let lines = text.lines(input)
+    var i: usize = 0
+    while i < lines.len() {
+        let line = text.trim(lines.at(i))
+        i += 1
+        if !text.startsWith(line, "-----BEGIN ") || !text.endsWith(line, "-----") || line.len() < 16 { continue }
+        let label = &line[11..line.len() - 5]
+        let end = "-----END {label}-----"
+        var body = string.new()
+        var closed = false
+        while i < lines.len() {
+            let l = text.trim(lines.at(i))
+            i += 1
+            if l == end.text() {
+                closed = true
+                break
+            }
+            if text.contains(l, ":") { continue } // old headers (Proc-Type: ...)
+            body.push(l)
+        }
+        if !closed { return error(Error.of(ErrorKind.InvalidData, "PEM: a {label} block is not closed")) }
+        let data = fromBase64(body.text()) or err { return error(Error.of(ErrorKind.InvalidData, "PEM: a {label} block is not valid base64")) }
+        out.push(Block { label: string.from(label), data: data })
+    }
+    return out
+}
+
+// `data` as a PEM block, lines of 64 characters.
+public function encode(label: &str, data: &[]u8): string {
+    let b = toBase64(data)
+    var out = string.from("-----BEGIN {label}-----\n")
+    var i: usize = 0
+    let t = b.text()
+    while i < t.len() {
+        let end = if i + 64 < t.len() { i + 64 } else { t.len() }
+        out.push(&t[i..end])
+        out.push("\n")
+        i = end
+    }
+    out.push("-----END {label}-----\n")
+    return out
+}

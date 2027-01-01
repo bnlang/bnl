@@ -1,0 +1,64 @@
+// exit: 0
+// Router middleware (use, useAt, next.run), request locals, handlers returning Response! (an
+// error is a 500 the middleware still sees), plain and inline handlers. No network: the
+// router is called directly.
+
+import std.http { Request, Response, Router, Next, Handler }
+import core.json
+
+function home(req: &Request): Response { return Response.plain(200, "home") }
+
+function note(req: &Request): Response! {
+    let id = req.param("id")
+    if id == "boom" { return error("the database is down") }
+    let who = req.local("user") or { "nobody" }
+    return Response.plain(200, "note {id} for {who}")
+}
+
+function parse(req: &Request): Response! {
+    let v = req.parseJson()?
+    return Response.plain(200, "ok {v}")
+}
+
+function logRequests(req: &mut Request, next: &Next): Response! {
+    var res = next.run(req)?
+    res.headers.set("X-Logged", "yes")
+    println("log: {req.method} {req.path()} -> {res.status}")
+    return res
+}
+
+function requireUser(req: &mut Request, next: &Next): Response! {
+    if let u = req.headers.get("X-User") {
+        req.setLocal("user", u)
+        return next.run(req)?
+    }
+    return Response.plain(401, "who are you?")
+}
+
+function show(r: &mut Router, method: &str, path: &str, user: &str, body: &str) {
+    var req = Request.new(method, "http://x{path}") or err { return }
+    if user.len() > 0 { req.headers.set("X-User", user) }
+    req.body.pushAll(body.bytes())
+    let res = r.handle(&mut req)
+    let t = res.text() or err { string.new() }
+    let logged = res.headers.get("X-Logged") or { "no" }
+    println("{method} {path}: {res.status} {t.text()} (logged {logged})")
+}
+
+function main() {
+    var r = Router.new()
+    r.use(logRequests)
+    r.useAt("/notes", requireUser)
+    r.get("/", home)
+    r.get("/notes/:id", note)
+    r.post("/parse", parse)
+    r.get("/inline", (req) => Response.plain(200, "inline {req.path()}"))
+    show(&mut r, "GET", "/", "", "")
+    show(&mut r, "GET", "/notes/7", "", "")
+    show(&mut r, "GET", "/notes/7", "mina", "")
+    show(&mut r, "GET", "/notes/boom", "mina", "")
+    show(&mut r, "POST", "/parse", "", "{{\"a\": 1}}")
+    show(&mut r, "POST", "/parse", "", "{{broken")
+    show(&mut r, "GET", "/inline", "", "")
+    show(&mut r, "GET", "/missing", "", "")
+}

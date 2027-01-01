@@ -1,0 +1,11 @@
+// exit: 0
+// Text methods on `&str` and `string`, without an import: split, trim, contains, find, parseInt...
+function main() {
+    let line = "  name, age ,city  "
+    for part in line.split(",") { println("[{part.trim()}]") }
+    let s = string.from("Hello বাংলা")
+    println("{s.contains("বাংলা")} {s.startsWith("He")} {s.find("l")} {s.toUpper()} {s.charCount()}")
+    println("{"42".parseInt()} {"x".parseInt()} {"3.5".parseFloat()} {"ab".repeat(3)} {"a-b-c".replace("-", "+")}")
+    let n = "  7 ".trim().parseInt().or(0)
+    println("{n + 1} {"a\nb".lines().len()} {"one two  three".words()}")
+}

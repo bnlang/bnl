@@ -1,0 +1,542 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// C headers to Bnlang (app.bind.bind): the functions of Binder for declarations, specifiers
+// and declarators.
+
+import alloc.list { List }
+import app.bind.ctoken { Tok, C_IDENT, C_STRING, C_PUNCT, C_PRAGMA, isDigit }
+import core.text
+import app.bind.bind { Binder, Decl, EnumInfo, Enumerator, Field, Function, K_ARRAY, K_BOOL, K_FLOAT, K_FUNC, K_INT, K_RECORD, Record, Specs, TYPE_WORDS, blank, contains, isStandardName }
+
+implement Binder {
+    // ---- declarations -----------------------------------------------------------------------
+
+    function declarations(mut self) {
+        while !self.atEnd() {
+            let start = self.pos
+            self.external()
+            if self.pos == start { self.next() } // no progress: skip a token
+        }
+    }
+
+    // One declaration at file level (or a function's definition, skipped).
+    function external(mut self) {
+        let t = self.peek()
+        if t.kind == C_PRAGMA {
+            self.next()
+            self.pragma(t)
+            return
+        }
+        if self.take(";") { return }
+        let w = if t.kind == C_IDENT { self.word(t) } else { "" }
+        if w == "_Static_assert" || w == "static_assert" {
+            self.next()
+            if self.at("(") { self.skipGroup() }
+            self.take(";")
+            return
+        }
+        if w == "extern" && self.peekAt(1).kind == C_STRING { // extern "C" { ... } blocks
+            self.next()
+            self.next()
+            if self.take("{{") { return } // its `}` is skipped as a stray token
+        }
+        if self.at("}}") {
+            self.next()
+            return
+        }
+        let specs = self.specifiers()
+        if self.take(";") { return } // only a struct, union or enum
+        while true {
+            self.stdcallSeen = specs.stdcall
+            let d = self.declarator(specs.ty, false)
+            self.skipAttributes()
+            if self.at("{{") { // a function's body
+                self.skipGroup()
+                self.declare(&specs, d, t)
+                return
+            }
+            if self.take("=") { self.skipInitializer() }
+            self.declare(&specs, d, t)
+            if !self.take(",") { break }
+        }
+        if !self.take(";") {
+            let here = self.peek()
+            self.warn(here, "cannot read this declaration: `{self.word(here)}`")
+            self.recover()
+        }
+    }
+
+    // After a mistake: past the next `;` (or a `}` closing a group) at this level.
+    function recover(mut self) {
+        var depth = 0
+        while !self.atEnd() {
+            let t = self.next()
+            let w = self.word(t)
+            if t.kind != C_PUNCT { continue }
+            if w == "(" || w == "[" || w == "{{" { depth += 1 }
+            if w == ")" || w == "]" || w == "}}" {
+                depth -= 1
+                if depth <= 0 && w == "}}" {
+                    self.take(";")
+                    return
+                }
+            }
+            if w == ";" && depth <= 0 { return }
+        }
+    }
+
+    function skipInitializer(mut self) {
+        var depth = 0
+        while !self.atEnd() {
+            if depth == 0 && (self.at(",") || self.at(";")) { return }
+            let t = self.next()
+            let w = self.word(t)
+            if w == "(" || w == "[" || w == "{{" { depth += 1 }
+            if w == ")" || w == "]" || w == "}}" { depth -= 1 }
+        }
+    }
+
+    function declare(mut self, specs: &Specs, d: Decl, at: Tok) {
+        if d.name == 0 { return }
+        let ty = self.types.at(d.ty as usize)
+        if specs.isTypedef {
+            self.typedefs.set(d.name, d.ty)
+            // typedef struct { ... } NAME; / typedef struct _NAME NAME;: the struct is NAME
+            if ty.kind == K_RECORD {
+                var r = self.records.at(ty.record as usize)
+                let tag = self.pre.names.text(r.tag)
+                if r.name == 0 || (text.startsWith(tag, "_") && r.name == r.tag) {
+                    r.name = d.name
+                    self.records.set(ty.record as usize, r)
+                }
+            } else if ty.kind == K_INT && ty.name != 0 {
+                let ei = (ty.name - 1) as usize
+                var e = self.enums.at(ei)
+                if e.name == 0 {
+                    e.name = d.name
+                    self.enums.set(ei, e)
+                }
+            }
+            return
+        }
+        if ty.kind == K_FUNC {
+            for f in self.functions {
+                if f.name == d.name { return } // declared before
+            }
+            var fty = d.ty
+            if d.stdcall {
+                var c = ty
+                c.stdcall = true
+                fty = self.add(c)
+            }
+            let bound = self.isBound(at)
+            self.functions.push(Function { name: d.name, ty: fty, bound, isStatic: specs.isStatic, file: at.file, line: at.line })
+        }
+        // variables: not bound
+    }
+
+    function pragma(mut self, t: Tok) {
+        let w = self.pre.names.text(t.name) // "pack(push,1)", "pack(pop)", "pack(4)", "pack()"
+        if text.contains(w, "pop") {
+            if let p = self.packStack.pop() { self.pack = p } else { self.pack = 0 }
+            return
+        }
+        if text.contains(w, "push") { self.packStack.push(self.pack) }
+        var n: u32 = 0
+        var any = false
+        for c in w.bytes() {
+            if isDigit(c) {
+                n = n * 10 + (c - '0' as u8) as u32
+                any = true
+            } else if c == ',' as u8 {
+                n = 0
+                any = false
+            }
+        }
+        if any { self.pack = n } else if !text.contains(w, "push") { self.pack = 0 }
+    }
+
+    // ---- specifiers -----------------------------------------------------------------------
+
+    function specifiers(mut self): Specs {
+        var specs = Specs { ty: 0, isTypedef: false, isStatic: false, isExtern: false, stdcall: false }
+        var isConst = false
+        var sign = 0         // 1: signed, 2: unsigned
+        var shorts = 0
+        var longs = 0
+        var base = ""        // void, char, int, int16, int64, int128, float, double, bool, unsupported
+        var ty: u32 = 0
+        var haveType = false // a struct, enum or typedef name
+        var unknown: u32 = 0 // a name bind does not know, taken as a type
+        while true {
+            if self.skipAttributes() { continue }
+            let t = self.peek()
+            if t.kind != C_IDENT { break }
+            var wordText = string.from(self.word(t))
+            let w = wordText.text()
+            if w == "typedef" { specs.isTypedef = true } else if w == "extern" { specs.isExtern = true } else if w == "static" { specs.isStatic = true } else if w == "inline" || w == "__inline" || w == "__inline__" || w == "__forceinline" || w == "register" ||
+                    w == "auto" || w == "_Thread_local" || w == "__thread" || w == "_Noreturn" || w == "__extension__" ||
+                    w == "__cdecl" || w == "_cdecl" || w == "__fastcall" || w == "__vectorcall" || w == "__unaligned" ||
+                    w == "__w64" || w == "__ptr32" || w == "__ptr64" || w == "volatile" || w == "__volatile__" ||
+                    w == "__volatile" || w == "restrict" || w == "__restrict" || w == "__restrict__" ||
+                    w == "_Nonnull" || w == "_Nullable" || w == "_Null_unspecified" || w == "__nonnull" ||
+                    w == "__nullable" || w == "_Atomic" {
+                // nothing to keep
+            } else if w == "__stdcall" || w == "_stdcall" || w == "WINAPI" || w == "APIENTRY" || w == "CALLBACK" { specs.stdcall = true } else if w == "const" || w == "__const" { isConst = true } else if w == "signed" || w == "__signed__" || w == "__signed" { sign = 1 } else if w == "unsigned" { sign = 2 } else if w == "short" { shorts += 1 } else if w == "long" { longs += 1 } else if w == "void" { base = "void" } else if w == "char" { base = "char" } else if w == "int" { base = "int" }
+            else if w == "float" { base = "float" } else if w == "double" { base = "double" } else if w == "_Bool" { base = "bool" } else if w == "__int64" { base = "int64" } else if w == "__int128" { base = "int128" } else if w == "__int32" { base = "int" } else if w == "__int16" { base = "int16" } else if w == "__int8" { base = "char" } else if w == "_Complex" || w == "__complex__" || w == "_Float16" || w == "_Float128" || w == "__float128" || w == "_Decimal64" {
+                base = "unsupported"
+            } else if w == "struct" || w == "union" {
+                let isUnion = w == "union"
+                self.next()
+                ty = self.recordSpecifier(isUnion)
+                haveType = true
+                continue
+            } else if w == "enum" {
+                self.next()
+                ty = self.enumSpecifier()
+                haveType = true
+                continue
+            } else if !haveType && base.len() == 0 && sign == 0 && shorts == 0 && longs == 0 {
+                if let td = self.typedefs.get(t.name) {
+                    ty = td
+                    haveType = true
+                } else {
+                    let std = self.standardType(w)
+                    if std != 0 {
+                        ty = std
+                        haveType = true
+                    } else if unknown == 0 && self.looksLikeType() {
+                        unknown = t.name
+                    } else {
+                        break
+                    }
+                }
+            } else { break }
+            self.next()
+        }
+        if unknown != 0 && (haveType || base.len() > 0 || sign != 0 || shorts > 0 || longs > 0) {
+            unknown = 0 // a macro bind does not know, before the real type: left out
+        }
+        if haveType {
+            // `ty` as it is
+        } else if unknown != 0 {
+            ty = self.named(unknown)
+        } else if base == "void" {
+            ty = 0
+        } else if base == "bool" {
+            ty = self.add(blank(K_BOOL))
+        } else if base == "float" || base == "double" {
+            if base == "double" && longs > 0 {
+                ty = self.unsupported("long double")
+            } else {
+                var f = blank(K_FLOAT)
+                f.bits = if base == "float" { 32 } else { 64 }
+                ty = self.add(f)
+            }
+        } else if base == "unsupported" {
+            ty = self.unsupported("complex or unusual floating-point type")
+        } else if base == "char" {
+            if sign == 0 { ty = self.charType() } else { ty = self.intType(8, sign == 1) }
+        } else {
+            var bits: u32 = 32
+            if shorts > 0 || base == "int16" { bits = 16 } else if longs == 1 { bits = self.longBits() } else if longs >= 2 || base == "int64" { bits = 64 } else if base == "int128" { bits = 128 }
+            ty = self.intType(bits, sign != 2)
+        }
+        if isConst { ty = self.withConst(ty) }
+        specs.ty = ty
+        return specs
+    }
+
+    // After a name bind does not know: does it look like a type? (`FILE *`, `HANDLE h`)
+    function looksLikeType(self): bool {
+        let n = self.peekAt(1)
+        if n.kind == C_IDENT { return true }
+        if n.kind != C_PUNCT { return false }
+        let w = self.word(n)
+        return w == "*" || w == "(" || w == ")" || w == "," || w == "&"
+    }
+
+    // After `struct` / `union`: a tag, members, or both.
+    function recordSpecifier(mut self, isUnion: bool): u32 {
+        self.skipAttributes()
+        let start = self.peek()
+        var tag: u32 = 0
+        if self.peek().kind == C_IDENT {
+            tag = self.next().name
+        }
+        self.skipAttributes()
+        var ri: u32 = 0
+        if tag != 0 {
+            if let found = self.tags.get(tag) { ri = found }
+        }
+        if self.at("{{") {
+            // defined again: the first one stays
+            if ri != 0 && self.records.at(ri as usize).defined { ri = 0 }
+            if ri == 0 {
+                self.records.push(Record { name: tag, tag, isUnion, fields: 0, fieldCount: 0, defined: false, bound: false,
+                                           why: 0, used: false, pack: 0, file: start.file, line: start.line })
+                ri = (self.records.len() - 1) as u32
+                if tag != 0 && !self.tags.has(tag) { self.tags.set(tag, ri) }
+            }
+            self.next() // {
+            self.members(ri)
+            self.take("}}")
+            self.skipAttributes()
+        } else if ri == 0 {
+            self.records.push(Record { name: tag, tag, isUnion, fields: 0, fieldCount: 0, defined: false, bound: false,
+                                       why: 0, used: false, pack: 0, file: start.file, line: start.line })
+            ri = (self.records.len() - 1) as u32
+            if tag != 0 { self.tags.set(tag, ri) }
+        }
+        var t = blank(K_RECORD)
+        t.record = ri
+        return self.add(t)
+    }
+
+    // The members of record `ri`, up to its `}`.
+    function members(mut self, ri: u32) {
+        var list: List[Field] = List.new()
+        var why = string.new()
+        let start = self.peek()
+        var anon: u32 = 0
+        while !self.atEnd() && !self.at("}}") {
+            let t = self.peek()
+            if t.kind == C_PRAGMA {
+                self.next()
+                self.pragma(t)
+                continue
+            }
+            if self.take(";") { continue }
+            if t.kind == C_IDENT && (self.word(t) == "_Static_assert" || self.word(t) == "static_assert") {
+                self.next()
+                if self.at("(") { self.skipGroup() }
+                continue
+            }
+            let specs = self.specifiers()
+            if self.take(";") { // a struct or union inside, without a name
+                var n = "anon{anon}"
+                anon += 1
+                list.push(Field { name: self.pre.names.id(n.text()), ty: specs.ty, bits: -1 })
+                continue
+            }
+            while true {
+                let d = self.declarator(specs.ty, true)
+                var bits: i32 = -1
+                if self.take(":") {
+                    bits = self.constant() as i32
+                    if why.isEmpty() { why.push("bit fields") }
+                }
+                self.skipAttributes()
+                if d.name != 0 || bits < 0 { list.push(Field { name: d.name, ty: d.ty, bits }) }
+                // a struct or union inside without a name of its own: named after its member
+                let dt = self.types.at(d.ty as usize)
+                if dt.kind == K_RECORD && d.name != 0 {
+                    var inner = self.records.at(dt.record as usize)
+                    if inner.name == 0 {
+                        inner.name = d.name // made unique (with the outer name) when it is written
+                        inner.tag = 0
+                        self.records.set(dt.record as usize, inner)
+                    }
+                }
+                if !self.take(",") { break }
+            }
+            if !self.take(";") {
+                let here = self.peek()
+                self.warn(here, "cannot read this member")
+                self.recover()
+                return
+            }
+        }
+        var r = self.records.at(ri as usize)
+        r.fields = self.fields.len() as u32
+        r.fieldCount = list.len() as u32
+        self.fields.pushAll(list.items())
+        r.defined = true
+        r.bound = self.isBound(start)
+        r.pack = self.pack
+        r.file = start.file
+        r.line = start.line
+        if !why.isEmpty() { r.why = self.pre.names.id(why.text()) }
+        self.records.set(ri as usize, r)
+    }
+
+    // After `enum`: a tag, the constants, or both. Its type: an int (or wider, for big values).
+    function enumSpecifier(mut self): u32 {
+        self.skipAttributes()
+        var tag: u32 = 0
+        if self.peek().kind == C_IDENT { tag = self.next().name }
+        if self.take(":") { self.specifiers() } // enum E : unsigned char (C23)
+        self.skipAttributes()
+        if !self.at("{{") {
+            if tag != 0 {
+                if let found = self.enumTags.get(tag) { return found }
+            }
+            return self.intType(32, true)
+        }
+        self.next()
+        let owner = self.enums.len() as u32
+        let start = self.peek()
+        let first = self.enumerators.len() as u32
+        var value: i64 = 0
+        var low: i64 = 0
+        var high: i64 = 0
+        while !self.atEnd() && !self.at("}}") {
+            let t = self.next()
+            if t.kind != C_IDENT { continue }
+            self.skipAttributes()
+            if self.take("=") { value = self.constant() }
+            self.enumerators.push(Enumerator { name: t.name, value, owner })
+            self.enumValues.set(t.name, value)
+            if value < low { low = value }
+            if value > high { high = value }
+            value += 1
+            if !self.take(",") { break }
+        }
+        self.take("}}")
+        self.skipAttributes()
+        let bound = self.isBound(start)
+        let count = self.enumerators.len() as u32 - first
+        self.enums.push(EnumInfo { name: tag, bound, first, count })
+        var t = blank(K_INT)
+        t.bits = if high > 2147483647 && low >= 0 && high <= 4294967295 { 32 } else if high > 2147483647 || low < -2147483648 { 64 } else { 32 }
+        t.signed = !(high > 2147483647 && low >= 0 && high <= 4294967295)
+        t.name = owner + 1
+        let ty = self.add(t)
+        if tag != 0 { self.enumTags.set(tag, ty) }
+        return ty
+    }
+
+    // ---- declarators ------------------------------------------------------------------------
+
+    // A declarator of type `base`: `*name`, `(*name)(int)`, `name[4]`; `abstract`: the name
+    // may be left out (parameters, casts).
+    function declarator(mut self, base: u32, abstract: bool): Decl {
+        var t = base
+        while true {
+            if self.skipAttributes() { continue }
+            if self.take("*") || self.take("^") {
+                t = self.pointerTo(t)
+                continue
+            }
+            let p = self.peek()
+            if p.kind == C_IDENT {
+                let w = self.word(p)
+                if (w == "const" || w == "__const") && t != base { // `* const`: the pointer itself
+                    self.next()
+                    t = self.withConst(t)
+                    continue
+                }
+                if w == "const" || w == "__const" || w == "volatile" || w == "restrict" || w == "__restrict" ||
+                   w == "__restrict__" || w == "_Nonnull" || w == "_Nullable" || w == "_Null_unspecified" ||
+                   w == "__nonnull" || w == "__nullable" || w == "__ptr64" || w == "__ptr32" || w == "__cdecl" ||
+                   w == "_cdecl" || w == "__unaligned" || w == "_Atomic" {
+                    self.next()
+                    continue
+                }
+                if w == "__stdcall" || w == "_stdcall" || w == "WINAPI" || w == "APIENTRY" || w == "CALLBACK" {
+                    self.next()
+                    self.stdcallSeen = true
+                    continue
+                }
+            }
+            break
+        }
+        // ( declarator ): its type is worked out after what follows the `)`
+        if self.at("(") && self.nestedDeclarator() {
+            let inner = self.pos + 1
+            self.skipGroup()
+            t = self.suffixes(t)
+            let end = self.pos
+            self.pos = inner
+            let d = self.declarator(t, abstract)
+            self.pos = end
+            return d
+        }
+        var name: u32 = 0
+        if self.peek().kind == C_IDENT && !self.isTypeStart(self.peek()) {
+            name = self.next().name
+        }
+        let stdcall = self.stdcallSeen
+        t = self.suffixes(t)
+        return Decl { name, ty: t, stdcall }
+    }
+
+    // At `(`: a declarator in parentheses (not a parameter list)?
+    function nestedDeclarator(self): bool {
+        let n = self.peekAt(1)
+        if n.kind == C_PUNCT { let w = self.word(n)
+            return w == "*" || w == "(" || w == "^" || w == "["
+        }
+        if n.kind != C_IDENT { return false }
+        let w = self.word(n)
+        if w == "__stdcall" || w == "_stdcall" || w == "__cdecl" || w == "WINAPI" || w == "APIENTRY" || w == "CALLBACK" ||
+           w == "__attribute__" || w == "__declspec" { return true }
+        return !self.isTypeStart(n)
+    }
+
+    // Does a type start at `t` (a keyword, a typedef name)?
+    function isTypeStart(self, t: Tok): bool {
+        if t.kind != C_IDENT { return false }
+        let w = self.word(t)
+        for k in TYPE_WORDS {
+            if k == w { return true }
+        }
+        if self.typedefs.has(t.name) { return true }
+        return isStandardName(w)
+    }
+
+    // [N] and (parameters) after a declarator's name.
+    function suffixes(mut self, base: u32): u32 {
+        if self.take("[") {
+            var count: i64 = -1
+            while self.peek().kind == C_IDENT && (self.word(self.peek()) == "static" || self.word(self.peek()) == "const" ||
+                                                  self.word(self.peek()) == "restrict") { self.next() }
+            if !self.at("]") { count = self.constant() }
+            self.take("]")
+            let of = self.suffixes(base)
+            var a = blank(K_ARRAY)
+            a.of = of
+            a.count = count
+            return self.add(a)
+        }
+        if self.at("(") {
+            self.next()
+            var types: List[u32] = List.new()
+            var names: List[u32] = List.new()
+            var variadic = false
+            let saved = self.stdcallSeen
+            if self.at("void") && self.peekAt(1).kind == C_PUNCT && self.word(self.peekAt(1)) == ")" { self.next() }
+            while !self.atEnd() && !self.at(")") {
+                if self.take("...") {
+                    variadic = true
+                    continue
+                }
+                let specs = self.specifiers()
+                self.stdcallSeen = false
+                let d = self.declarator(specs.ty, true)
+                self.skipAttributes()
+                var pt = d.ty
+                let k = self.types.at(pt as usize)
+                if k.kind == K_ARRAY { pt = self.pointerTo(k.of) }   // int a[] is int *a
+                if k.kind == K_FUNC { pt = self.pointerTo(pt) }      // int f(void) is int (*f)(void)
+                types.push(pt)
+                names.push(d.name)
+                if !self.take(",") { break }
+            }
+            self.take(")")
+            self.stdcallSeen = saved
+            self.skipAttributes()
+            let ret = self.suffixes(base)
+            var f = blank(K_FUNC)
+            f.of = ret
+            f.params = self.paramTypes.len() as u32
+            f.paramCount = types.len() as u32
+            f.variadic = variadic
+            self.paramTypes.pushAll(types.items())
+            self.paramNames.pushAll(names.items())
+            return self.add(f)
+        }
+        return base
+    }
+}

@@ -1,0 +1,308 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Tar archives (POSIX ustar, as GNU tar and bsdtar make them): write them and read
+// them. In core: the archive is bytes; with core.compress it becomes a .tar.gz.
+//
+//     import core.tar { TarWriter }
+//     import core.tar
+//     import core.compress
+//
+//     var t = TarWriter.new()
+//     t.setTime(1700000000)                        // unix seconds on what is added next
+//     t.addDir("app", 0o755)?
+//     t.addFile("app/run", program.items(), 0o755)?
+//     t.addFile("app/README.txt", "Hello".bytes(), 0o644)?
+//     let packed = compress.gzip(t.finish().items(), 9)    // app.tar.gz
+//
+//     let gz = compress.gunzip(packed.items())?
+//     for e in tar.read(gz.items())? {
+//         if e.isFile { println("{e.name}  {e.data.len()} bytes") }
+//     }
+//
+// Writing: names up to 255 bytes (split into ustar's prefix and name), files up to 8 GiB.
+// Reading also takes the longer names and sizes of pax ('x') and GNU ('L') headers; links
+// are listed (isLink, linkName) with no data; other kinds (devices, FIFOs) are skipped.
+
+import alloc.list { List }
+
+const BLOCK: usize = 512
+
+// Builds an archive in memory.
+public struct TarWriter {
+    out: List[u8]
+    mtime: i64
+
+    public function new(): TarWriter { return TarWriter { out: List.new(), mtime: 0 } }
+
+    // The modification time (unix seconds) put on what is added next (default 0).
+    public function setTime(mut self, unixSeconds: i64) { self.mtime = unixSeconds }
+
+    // Adds a file named `name` (folders separated by "/") with these contents and mode
+    // (0o644: readable; 0o755: a program).
+    public function addFile(mut self, name: &str, data: &[]u8, mode: u32): ! {
+        self.header(name, data.len() as u64, mode, '0' as u8)?
+        self.out.pushAll(data)
+        pad(&mut self.out)
+    }
+
+    // Adds a folder.
+    public function addDir(mut self, name: &str, mode: u32): ! {
+        var n = string.from(name)
+        if n.len() == 0 || n.bytes()[n.len() - 1] != '/' as u8 { n.push("/") }
+        self.header(n.text(), 0, mode, '5' as u8)?
+    }
+
+    // The finished archive (two empty blocks end it); the writer is then empty again.
+    public function finish(mut self): List[u8] {
+        for i in 0..BLOCK * 2 { self.out.push(0) }
+        var done: List[u8] = List.new()
+        done.pushAll(self.out.items())
+        self.out.clear()
+        return done
+    }
+
+    function header(mut self, name: &str, size: u64, mode: u32, kind: u8): ! {
+        let n = name.bytes()
+        if n.len() == 0 { return error(Error.of(ErrorKind.InvalidInput, "a tar entry needs a name")) }
+        if size >= 8589934592 { return error(Error.of(ErrorKind.InvalidInput, "`{name}` is 8 GiB or more: too big for tar")) }
+        // name: the last 100 bytes or fewer; prefix: the folders before, up to 155 bytes
+        var split: usize = 0
+        if n.len() > 100 {
+            var k = n.len() - 1
+            var found = false
+            while k > 0 {
+                if n[k] == '/' as u8 && n.len() - k - 1 <= 100 && k <= 155 && k > 0 {
+                    split = k
+                    found = true
+                    break
+                }
+                k -= 1
+            }
+            if !found { return error(Error.of(ErrorKind.InvalidInput, "the name `{name}` is too long for tar (over 255 bytes, or a part over 100)")) }
+        }
+        var h: List[u8] = List.new()
+        for i in 0..BLOCK { h.push(0) }
+        let b = h.itemsMut()
+        if split == 0 {
+            putText(b, 0, n)
+        } else {
+            putText(b, 0, &n[split + 1..])
+            putText(b, 345, &n[0..split])
+        }
+        putOctal(b, 100, 8, mode as u64)
+        putOctal(b, 108, 8, 0)               // uid
+        putOctal(b, 116, 8, 0)               // gid
+        putOctal(b, 124, 12, size)
+        putOctal(b, 136, 12, if self.mtime < 0 { 0 } else { self.mtime as u64 })
+        b[156] = kind
+        putText(b, 257, "ustar".bytes())     // ustar, a 0, version "00"
+        b[263] = '0' as u8
+        b[264] = '0' as u8
+        // the checksum: the sum of all bytes, with its own field as spaces
+        for i in 148..156 { b[i] = ' ' as u8 }
+        var sum: u64 = 0
+        for c in b { sum += c as u64 }
+        putOctal(b, 148, 7, sum)             // 6 digits and a 0, then the space left
+        self.out.pushAll(h.items())
+    }
+}
+
+// An entry of an archive that was read.
+public struct TarEntry {
+    public name: string       // "folder/file.txt" (folders without their ending "/")
+    public size: u64
+    public mode: u32          // 0o755, 0o644, ...
+    public mtime: i64         // unix seconds
+    public isFile: bool
+    public isDir: bool
+    public isLink: bool       // a symbolic or hard link to linkName
+    public linkName: string
+    public data: List[u8]     // a file's contents
+}
+
+// The entries of a tar archive (not compressed: gunzip a .tar.gz first). Fails
+// (InvalidData) on a bad checksum or a number that is not one, and (UnexpectedEnd) when
+// the archive is cut short.
+public function read(archive: &[]u8): List[TarEntry]! {
+    var entries: List[TarEntry] = List.new()
+    var at: usize = 0
+    var longName = string.new()  // from a pax or GNU header, for the next entry
+    var longLink = string.new()
+    var paxSize: u64 = 0
+    var hasPaxSize = false
+    while at + BLOCK <= archive.len() {
+        let h = &archive[at..at + BLOCK]
+        if isZero(h) { break }       // the end (two empty blocks; one is enough here)
+        checkSum(h, at)?
+        var size = number(&h[124..136], at)?
+        if hasPaxSize { size = paxSize }
+        let kind = h[156]
+        let start = at + BLOCK
+        if size > (archive.len() - start) as u64 {
+            return error(Error.of(ErrorKind.UnexpectedEnd, "tar: an entry at byte {at} goes past the end of the archive"))
+        }
+        let body = &archive[start..start + size as usize]
+        at = start + ((size as usize + BLOCK - 1) / BLOCK) * BLOCK
+        if kind == 'x' as u8 {       // pax: "length key=value\n" records for the next entry
+            paxRecords(body, &mut longName, &mut longLink, &mut paxSize, &mut hasPaxSize)?
+            continue
+        }
+        if kind == 'g' as u8 { continue } // pax global: nothing needed
+        if kind == 'L' as u8 {       // GNU long name
+            longName = textOf(body)
+            continue
+        }
+        if kind == 'K' as u8 {       // GNU long link name
+            longLink = textOf(body)
+            continue
+        }
+        var name = string.new()
+        if !longName.isEmpty() {
+            name.push(longName.text())
+        } else {
+            let prefix = textOf(&h[345..500])
+            let magic = textOf(&h[257..262])
+            if magic == "ustar" && !prefix.isEmpty() {
+                name.push(prefix.text())
+                name.push("/")
+            }
+            let short = textOf(&h[0..100])
+            name.push(short.text())
+        }
+        while name.len() > 1 && name.bytes()[name.len() - 1] == '/' as u8 {
+            let cut = name.len() - 1
+            name = string.from(&name.text()[0..cut])
+        }
+        let link = if !longLink.isEmpty() { longLink.copy() } else { textOf(&h[157..257]) }
+        let isFile = kind == '0' as u8 || kind == 0 || kind == '7' as u8
+        let isDir = kind == '5' as u8
+        let isLink = kind == '1' as u8 || kind == '2' as u8
+        let mode = number(&h[100..108], at)?
+        let mtime = number(&h[136..148], at)?
+        if isFile || isDir || isLink {
+            var data: List[u8] = List.new()
+            if isFile { data.pushAll(body) }
+            entries.push(TarEntry {
+                name: name, size: if isFile { size } else { 0 }, mode: mode as u32, mtime: mtime as i64,
+                isFile: isFile, isDir: isDir, isLink: isLink, linkName: link, data: data,
+            })
+        }
+        longName.clear()
+        longLink.clear()
+        hasPaxSize = false
+    }
+    return entries
+}
+
+// The file named `name` in a tar archive, or null.
+public function find(entries: &List[TarEntry], name: &str): &TarEntry? {
+    for e in entries {
+        if e.isFile && e.name == name { return e }
+    }
+    return null
+}
+
+// ---- helpers ----
+
+function pad(out: &mut List[u8]) {
+    while out.len() % BLOCK != 0 { out.push(0) }
+}
+
+function putText(b: &mut []u8, at: usize, text: &[]u8) {
+    for i in 0..text.len() { b[at + i] = text[i] }
+}
+
+// `value` in octal, filling `width` - 1 digits (zeros first), then a 0 byte.
+function putOctal(b: &mut []u8, at: usize, width: usize, value: u64) {
+    var v = value
+    var i = width - 1
+    b[at + i] = 0
+    while i > 0 {
+        i -= 1
+        b[at + i] = '0' as u8 + (v & 7) as u8
+        v = v >> 3
+    }
+}
+
+function isZero(b: &[]u8): bool {
+    for c in b {
+        if c != 0 { return false }
+    }
+    return true
+}
+
+function checkSum(h: &[]u8, at: usize): ! {
+    var sum: u64 = 0
+    for i in 0..BLOCK {
+        sum += if i >= 148 && i < 156 { ' ' as u64 } else { h[i] as u64 }
+    }
+    let want = number(&h[148..156], at)?
+    if sum != want { return error(Error.of(ErrorKind.InvalidData, "tar: a bad header checksum at byte {at}")) }
+}
+
+// An octal number field (spaces and 0 bytes around it), or base-256 (the high bit set).
+function number(field: &[]u8, at: usize): u64! {
+    if field.len() > 0 && (field[0] & 0x80) != 0 {
+        var v: u64 = (field[0] & 0x7F) as u64
+        for i in 1..field.len() { v = (v << 8) | field[i] as u64 }
+        return v
+    }
+    var v: u64 = 0
+    var started = false
+    for c in field {
+        if c >= '0' as u8 && c <= '7' as u8 {
+            v = (v << 3) | (c - '0' as u8) as u64
+            started = true
+        } else if c == ' ' as u8 || c == 0 {
+            if started { break }
+        } else {
+            return error(Error.of(ErrorKind.InvalidData, "tar: a header number is not a number (at byte {at})"))
+        }
+    }
+    return v
+}
+
+// The text in a field, up to its first 0 byte.
+function textOf(field: &[]u8): string {
+    var end: usize = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    var out = string.new()
+    for c in &field[0..end] { out.pushByte(c) }
+    return out
+}
+
+function paxRecords(body: &[]u8, name: &mut string, link: &mut string, size: &mut u64, hasSize: &mut bool): ! {
+    var i: usize = 0
+    while i < body.len() {
+        // "<length> <key>=<value>\n": the length counts the whole record
+        var length: usize = 0
+        var j = i
+        while j < body.len() && body[j] >= '0' as u8 && body[j] <= '9' as u8 {
+            length = length * 10 + (body[j] - '0' as u8) as usize
+            j += 1
+        }
+        if length == 0 || i + length > body.len() || j >= body.len() || body[j] != ' ' as u8 {
+            return error(Error.of(ErrorKind.InvalidData, "tar: a bad pax record"))
+        }
+        let record = &body[j + 1..i + length - 1] // without the "\n"
+        var eq: usize = 0
+        while eq < record.len() && record[eq] != '=' as u8 { eq += 1 }
+        let key = textOf(&record[0..eq])
+        let value = if eq < record.len() { textOf(&record[eq + 1..]) } else { string.new() }
+        if key == "path" {
+            *name = value
+        } else if key == "linkpath" {
+            *link = value
+        } else if key == "size" {
+            var v: u64 = 0
+            for c in value.bytes() {
+                if c < '0' as u8 || c > '9' as u8 { return error(Error.of(ErrorKind.InvalidData, "tar: a bad pax size")) }
+                v = v * 10 + (c - '0' as u8) as u64
+            }
+            *size = v
+            *hasSize = true
+        }
+        i += length
+    }
+}

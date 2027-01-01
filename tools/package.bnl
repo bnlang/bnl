@@ -1,0 +1,205 @@
+// Makes the release files of bnl: one per system bnl runs on, each with bnl, the bnl-backend
+// files it needs and the licenses. From the repository, after building every system:
+//
+//     .\scripts\bootstrap.ps1 --target all
+//     .\scripts\build.ps1 --target all
+//     build\stage2\windows-x64\bnl.exe run --release tools\package.bnl -- OUT_DIR
+//
+// Each package is build/stage2/<system>/ (bnl, the bnl-backend library and bnl-ld) with the
+// licenses and a README. OUT_DIR gets bnl-<version>-<system>.zip (Windows) or .tar.gz
+// (others), and SHA256SUMS.txt; the `stage0.*` lines for toolchain.conf are printed.
+
+import alloc.list { List }
+import core.text
+import core.compress
+import core.encoding { toHex }
+import core.crypto.sha256
+import core.tar { TarWriter }
+import std.fs
+import std.path
+import std.process
+import std.time
+import std.zip { ZipWriter }
+
+// The systems bnl runs on: the release name, what it runs on (for the README).
+// (Linux: the glibc bnl-backend's files need, as its build printed.)
+const NAMES: [7]&str = ["windows-x64", "windows-x86", "linux-x64", "linux-x86", "linux-arm64", "macos-arm64", "macos-x64"]
+const RUNS_ON: [7]&str = [
+    "Windows 10 or later, 64-bit (x64)", "Windows 10 or later, 32-bit (x86)",
+    "Linux, 64-bit (x64), glibc 2.38 or later", "Linux, 32-bit (x86), glibc 2.38 or later",
+    "Linux, 64-bit ARM (arm64: Raspberry Pi 4/5 with a 64-bit system, ARM servers), glibc 2.35 or later",
+    "macOS 11 or later, Apple Silicon", "macOS 10.15 or later, Intel",
+]
+
+// A file of a package.
+struct Item {
+    name: string
+    data: List[u8]
+    program: bool   // mode 755 in a .tar.gz
+}
+
+function main() {
+    let args = process.args()
+    if args.len() != 2 {
+        eprintln("usage: bnl run --release tools/package.bnl -- OUT_DIR   (from the repository)")
+        process.exit(2)
+    }
+    run(args.at(1)) or err {
+        eprintln("package: {err.message}")
+        process.exit(1)
+    }
+}
+
+function run(outDir: &str): ! {
+    if !fs.exists("src/compiler/bnl.toml") { return error("run this from the repository (src/compiler/bnl.toml is not here)") }
+    fs.createDirAll(outDir)?
+    let version = packageVersion()?
+    let pin = fs.readFile("toolchain.conf")?
+    let backendVersion = pinned(pin.text(), "backend.version")?
+    let now = time.unixSeconds()
+    var sums = string.new()
+    // The lines for toolchain.conf, once this release is published and becomes stage0.
+    var conf = string.from("stage0.version = {version}\nstage0.url = https://github.com/bnlang/bnl/releases/download/v{version}/\n")
+    for k in 0..NAMES.len() {
+        let name = NAMES[k]
+        let windows = text.startsWith(name, "windows")
+        let exe = if windows { "bnl.exe" } else { "bnl" }
+        let lib = if windows { "bnl-backend.dll" } else if text.startsWith(name, "macos") { "libbnl-backend.dylib" } else { "libbnl-backend.so" }
+        let ld = if windows { "bnl-ld.exe" } else { "bnl-ld" }
+        let stage2 = "build/stage2/{name}"
+        let backend = "build/backend/{backendVersion}/{name}"
+        var contents: List[Item] = List.new()
+        contents.push(item(stage2.text(), exe, true)?)
+        contents.push(item(stage2.text(), lib, true)?)
+        contents.push(item(stage2.text(), ld, true)?)
+        let readmeText = readme(version.text(), name, RUNS_ON[k], windows, backendVersion.text(), lib)
+        var readmeBytes: List[u8] = List.new()
+        readmeBytes.pushAll(readmeText.bytes())
+        contents.push(Item { name: string.from("README.txt"), data: readmeBytes, program: false })
+        contents.push(item(".", "LICENSE-MIT", false)?)
+        contents.push(item(".", "LICENSE-APACHE", false)?)
+        contents.push(item(backend.text(), "LICENSE-LLVM.txt", false)?)
+        contents.push(item(backend.text(), "LICENSE-LLD.txt", false)?)
+
+        let top = "bnl-{version}-{name}"
+        var fileName = string.new()
+        var packed: List[u8] = List.new()
+        if windows {
+            fileName.push("{top}.zip")
+            var z = ZipWriter.new()
+            z.setLevel(9)
+            z.setTime(time.localNow().local)
+            for c in contents { z.add("{top}/{c.name}".text(), c.data.items())? }
+            packed = z.finish()
+        } else {
+            fileName.push("{top}.tar.gz")
+            var t = TarWriter.new()
+            t.setTime(now)
+            t.addDir(top.text(), 0o755)?
+            for c in contents {
+                t.addFile("{top}/{c.name}".text(), c.data.items(), if c.program { 0o755 } else { 0o644 })?
+            }
+            let raw = t.finish()
+            packed = compress.gzip(raw.items(), 9)
+        }
+        let target = path.join(outDir, fileName.text())
+        fs.writeBytes(target.text(), packed.items())?
+        let h = sha256Hex(packed.items())
+        sums.push("{h}  {fileName}\n")
+        conf.push("stage0.{name} = {fileName} {h}\n")
+        println("{fileName}  {packed.len() / 1000000} MB  {h}")
+    }
+    let sumsPath = path.join(outDir, "SHA256SUMS.txt")
+    fs.writeFile(sumsPath.text(), sums.text())?
+    println("\nFor toolchain.conf, once this release is published and becomes stage0:\n{conf}")
+}
+
+// The version in src/compiler/bnl.toml.
+function packageVersion(): string! {
+    let toml = fs.readFile("src/compiler/bnl.toml")?
+    for line in text.lines(toml.text()) {
+        let l = text.trim(line)
+        if text.startsWith(l, "version = \"") && text.endsWith(l, "\"") {
+            return string.from(&l[11..l.len() - 1])
+        }
+    }
+    return error("no version in src/compiler/bnl.toml")
+}
+
+// The value of `key = value` in toolchain.conf.
+function pinned(pin: &str, key: &str): string! {
+    for line in text.lines(pin) {
+        let l = text.trim(line)
+        if let eq = text.find(l, "=") {
+            if text.trim(&l[0..eq]) == key { return string.from(text.trim(&l[eq + 1..])) }
+        }
+    }
+    return error("toolchain.conf has no `{key}`")
+}
+
+function sha256Hex(data: &[]u8): string {
+    let h = sha256.hash(data)
+    return toHex(&h)
+}
+
+// The file `dir/name`, for a package.
+function item(dir: &str, name: &str, program: bool): Item! {
+    let file = path.join(dir, name)
+    if !fs.isFile(file.text()) {
+        return error("{file} is missing: run scripts/bootstrap and scripts/build with --target all first")
+    }
+    return Item { name: string.from(name), data: fs.readBytes(file.text())?, program }
+}
+
+function readme(version: &str, name: &str, runsOn: &str, windows: bool, backendVersion: &str, lib: &str): string {
+    let exe = if windows { "bnl.exe" } else { "bnl" }
+    let ld = if windows { "bnl-ld.exe" } else { "bnl-ld" }
+    let run = if windows { "bnl" } else { "./bnl" }
+    var t = string.new()
+    t.push("Bnlang {version} for {runsOn}
+
+  {exe:<22}the Bnlang compiler
+  {lib:<22}LLVM 23.1.7 (bnl-backend {backendVersion}), used by bnl
+  {ld:<22}the LLD linker (bnl-backend {backendVersion}), used by bnl
+
+Keep the three files together in one folder; add it to PATH to use `bnl` anywhere.
+
+  {run} run hello.bnl
+  {run} build --release hello.bnl
+
+Programs built by bnl need none of these files.
+
+bnl also builds programs for every other system (no other tools needed):
+
+  bnl build --target x86_64-windows hello.bnl  Windows, 64-bit
+  bnl build --target x86-windows hello.bnl     Windows, 32-bit
+  bnl build --target x86_64-linux hello.bnl    Linux, 64-bit
+  bnl build --target x86-linux hello.bnl       Linux, 32-bit
+  bnl build --target arm64-linux hello.bnl     Linux, 64-bit ARM
+  bnl build --target arm64-macos hello.bnl     macOS, Apple Silicon
+  bnl build --target x86_64-macos hello.bnl    macOS, Intel
+")
+    if text.startsWith(name, "macos") {
+        t.push("
+macOS marks files downloaded with a browser; bnl is not signed by an Apple developer, so
+macOS refuses to open it. Remove the mark once, in this folder:
+
+  xattr -dr com.apple.quarantine .
+")
+    }
+    if name == "linux-x86" {
+        t.push("
+On a 64-bit Linux, 32-bit programs need the 32-bit C libraries (Ubuntu, Debian:
+sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install libc6:i386 libstdc++6:i386).
+")
+    }
+    t.push("
+Source: https://github.com/bnlang/bnl (tag v{version})
+License: MIT or Apache-2.0, at your option (LICENSE-MIT, LICENSE-APACHE).
+{lib} and {ld} are LLVM and LLD (https://llvm.org), built by bnl-backend
+(https://github.com/bnlang/bnl-backend): Apache-2.0 with LLVM exceptions; see
+LICENSE-LLVM.txt and LICENSE-LLD.txt.
+")
+    if windows { return text.replace(t.text(), "\n", "\r\n") }
+    return t
+}

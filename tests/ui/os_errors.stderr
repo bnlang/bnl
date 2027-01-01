@@ -1,0 +1,21 @@
+error: `while let` needs an optional (`T?`) or a result (`T!`), but this is an integer
+ --> tests/ui/os_errors.bnl:7:19
+  |
+7 |     while let x = n { n -= 1 }
+  |                   ^
+  = help: use a plain `while` with a condition
+
+error: mismatched types: expected `string`, found `string!`
+ --> tests/ui/os_errors.bnl:8:24
+  |
+8 |     let text: string = fs.readFile("a.txt")
+  |                        ^^^^^^^^^^^^^^^^^^^^ this is `string!`
+  = help: it may be an error: add `?` after it to pass the error on, or handle it with `or err { ... }`
+
+error: mismatched types: expected `&str`, found an integer
+ --> tests/ui/os_errors.bnl:9:27
+  |
+9 |     fs.writeFile("a.txt", 5)
+  |                           ^ this is an integer
+
+bnl0: 3 errors

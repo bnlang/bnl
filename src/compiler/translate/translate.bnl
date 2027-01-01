@@ -1,0 +1,238 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// `bnl translate --to bn|en`: a file's keywords and library names in the other language;
+// your own names, strings, comments and layout stay. A library name changes only where the
+// checker found what it is, so a `push` of your own type stays `push`.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.ast.ast { Ast, ExprNode, TypeKind, Word, WORD_OR, WORD_ATTRIBUTE, NONE, Range }
+import app.hir.hir { Hir, Res, Item, ItemKind, key }
+import app.resolve.load { Program }
+import app.types.check { Checker }
+import app.lex.token { keywordEnglish, keywordBangla, attributeEnglish, attributeBangla }
+import app.basic.utf8 { view }
+
+// What a translation changed and what it left.
+public struct Translation {
+    public text: string
+    public changes: usize
+    public kept: List[string] // names left as they were, and why
+}
+
+struct Edit {
+    hi: u32
+    text: u32 // of Translator.texts
+}
+
+struct Names {
+    name: u32
+    alias: u32
+    thing: u64 // what they name: thingOf(kind, id)
+}
+
+const FUNCTION: u64 = 1
+const STRUCT: u64 = 2
+const CONST: u64 = 3
+const INTERFACE: u64 = 4
+const VARIANT: u64 = 5
+const TYPE_ALIAS: u64 = 6
+const LOCAL: u64 = 7
+
+function thingOf(kind: u64, id: u32): u64 { return (kind << 32) | (id as u64) }
+
+struct Translator {
+    ast: &Ast
+    src: &[]u8
+    base: u32
+    toBangla: bool
+    edits: Map[u32, Edit] // by the position in the file (a later edit of a place replaces one)
+    texts: List[string]
+    // the names the file declares itself, and what each names: a name never becomes one of them
+    // for something else
+    own: Map[u32, u64]
+    kept: List[string]
+
+    function inFile(self, lo: u32): bool { return lo >= self.base && lo - self.base < self.src.len() as u32 }
+
+    function put(mut self, lo: u32, hi: u32, text: &str) {
+        let a = lo - self.base
+        let b = hi - self.base
+        if view(&self.src[a as usize..b as usize]) == text { return }
+        self.edits.set(a, Edit { hi: b, text: self.texts.len() as u32 })
+        self.texts.push(string.from(text))
+    }
+
+    // The name at `lo` is `n.name` or `n.alias`: it becomes the one in the other language.
+    // `free`: a name on its own (not after a `.`), which a name of the file may hide.
+    function rename(mut self, lo: u32, n: Names, free: bool) {
+        if n.alias == NONE || !self.inFile(lo) { return }
+        let a = self.ast.str(n.name)
+        let b = self.ast.str(n.alias)
+        if isBangla(a) == isBangla(b) { return }
+        let wanted = if isBangla(b) == self.toBangla { n.alias } else { n.name }
+        let from = if wanted == n.alias { a } else { b }
+        let to = self.ast.str(wanted)
+        let at = (lo - self.base) as usize
+        if at + from.len() > self.src.len() || view(&self.src[at..at + from.len()]) != from { return }
+        if at + from.len() < self.src.len() && isNameByte(self.src[at + from.len()]) { return }
+        if free && self.own.has(wanted) && self.own.at(wanted) != n.thing {
+            var why = "`{from}` (the file has its own `{to}`)"
+            for k in self.kept.items() { if k.text() == why.text() { return } }
+            self.kept.push(why)
+            return
+        }
+        self.put(lo, lo + from.len() as u32, to)
+    }
+
+    // A name the file declares, and its `@alias`.
+    function declares(mut self, name: u32, attrs: Range, thing: u64) {
+        self.own.set(name, thing)
+        let alias = self.ast.aliasOf(attrs)
+        if alias != NONE { self.own.set(alias, thing) }
+    }
+
+    function namesOf(self, res: Res): Names {
+        let a = self.ast
+        return match res {
+            .Function(id) => Names { name: a.functions.at(id as usize).name, alias: a.aliasOf(a.functions.at(id as usize).attrs), thing: thingOf(FUNCTION, id) },
+            .Struct(id) => Names { name: a.structs.at(id as usize).name, alias: a.aliasOf(a.structs.at(id as usize).attrs), thing: thingOf(STRUCT, id) },
+            .Const(id) => Names { name: a.consts.at(id as usize).name, alias: a.aliasOf(a.consts.at(id as usize).attrs), thing: thingOf(CONST, id) },
+            .Interface(id) => Names { name: a.interfaces.at(id as usize).name, alias: a.aliasOf(a.interfaces.at(id as usize).attrs), thing: thingOf(INTERFACE, id) },
+            .Variant(id) => Names { name: a.variants.at(id as usize).name, alias: a.variants.at(id as usize).alias, thing: thingOf(VARIANT, id) },
+            .Alias(id) => Names { name: a.typeAliases.at(id as usize).name, alias: a.aliasOf(a.typeAliases.at(id as usize).attrs), thing: thingOf(TYPE_ALIAS, id) },
+            _ => Names { name: NONE, alias: NONE, thing: 0 },
+        }
+    }
+
+    function keywords(mut self) {
+        for w in self.ast.words.items() {
+            if !self.inFile(w.lo) { continue }
+            let text = if w.index >= WORD_ATTRIBUTE {
+                           let i = (w.index - WORD_ATTRIBUTE) as usize
+                           if self.toBangla { attributeBangla(i) } else { attributeEnglish(i) }
+                       } else if w.index == WORD_OR { if self.toBangla { "অথবা" } else { "or" } }
+                       else if self.toBangla { keywordBangla(w.index as usize) } else { keywordEnglish(w.index as usize) }
+            self.put(w.lo, w.hi, text)
+        }
+    }
+
+    // The text with the edits, in order.
+    function finish(move self): Translation {
+        var places = self.edits.keys()
+        places.sort()
+        var out = string.new()
+        var at: u32 = 0
+        for p in places {
+            if p < at { continue }
+            let ed = self.edits.at(p)
+            out.push(view(&self.src[at as usize..p as usize]))
+            out.push(self.texts.items()[ed.text as usize].text())
+            at = ed.hi
+        }
+        out.push(view(&self.src[at as usize..]))
+        return Translation { text: out, changes: places.len(), kept: self.kept }
+    }
+
+    function namesOfItem(self, item: Item): Names {
+        return match item.kind {
+            .Function => self.namesOf(Res.Function(item.id)),
+            .Struct => self.namesOf(Res.Struct(item.id)),
+            .Const => self.namesOf(Res.Const(item.id)),
+            .Interface => self.namesOf(Res.Interface(item.id)),
+            .TypeAlias => self.namesOf(Res.Alias(item.id)),
+            .Module => Names { name: NONE, alias: NONE, thing: 0 },
+        }
+    }
+}
+
+// The keywords of the file at `base` (`src`, loaded into `ast`) in the other language: for a
+// file with errors.
+public function translateKeywords(ast: &Ast, src: &[]u8, base: u32, toBangla: bool): Translation {
+    var t = Translator { ast, src, base, toBangla, edits: Map.new(), texts: List.new(), own: Map.new(), kept: List.new() }
+    t.keywords()
+    return t.finish()
+}
+
+// The file at `base` (`src`, the root of the program checked), keywords and library names.
+public function translateFile(ast: &Ast, hir: &Hir, c: &Checker, program: &Program, src: &[]u8, base: u32,
+                              toBangla: bool): Translation {
+    var t = Translator { ast, src, base, toBangla, edits: Map.new(), texts: List.new(), own: Map.new(), kept: List.new() }
+    t.keywords()
+    {
+        // the names the file declares: a library name never becomes one of them
+        for i, l in ast.locals.items() { if t.inFile(l.span.lo) { t.own.set(l.name, thingOf(LOCAL, i as u32)) } }
+        for i, f in ast.functions.items() {
+            if t.inFile(f.nameSpan.lo) && hir.fnOwner.at(i) == NONE { t.declares(f.name, f.attrs, thingOf(FUNCTION, i as u32)) }
+        }
+        for i, d in ast.structs.items() { if t.inFile(d.nameSpan.lo) { t.declares(d.name, d.attrs, thingOf(STRUCT, i as u32)) } }
+        for i, k in ast.consts.items() { if t.inFile(k.nameSpan.lo) { t.declares(k.name, k.attrs, thingOf(CONST, i as u32)) } }
+
+        for e, ex in ast.exprs.items() {
+            if !t.inFile(ex.span.lo) { continue }
+            match ex.node {
+                .Name(_) => {
+                    let n = t.namesOf(hir.exprs.at(e))
+                    t.rename(ex.span.lo, n, true)
+                }
+                .Field(_, _, nameSpan) => {
+                    let fd = c.fieldDecl.at(e)
+                    if fd != NONE {
+                        let d = ast.fieldDecls.at(fd as usize)
+                        t.rename(nameSpan.lo, Names { name: d.name, alias: d.alias, thing: 0 }, false)
+                    } else {
+                        let n = t.namesOf(hir.exprs.at(e))
+                        t.rename(nameSpan.lo, n, false)
+                    }
+                }
+                .Call(callee, _) => {
+                    let f = c.callTarget.at(e)
+                    if f != NONE {
+                        match ast.exprs.at(callee as usize).node {
+                            .Field(_, _, nameSpan) => {
+                                let d = ast.functions.at(f as usize)
+                                t.rename(nameSpan.lo, Names { name: d.name, alias: ast.aliasOf(d.attrs), thing: 0 }, false)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for i, te in ast.types.items() {
+            if te.kind != TypeKind.Named || !t.inFile(te.span.lo) { continue }
+            let lo = if te.module != 0 { te.moduleSpan.hi + 1 } else { te.span.lo }
+            let n = t.namesOf(hir.types.at(i))
+            t.rename(lo, n, te.module == 0)
+        }
+        // `import std.fs { readFile }`: the names an import brings in
+        for i, im in ast.imports.items() {
+            if !t.inFile(im.span.lo) { continue }
+            let target = program.importTargets.at(i)
+            if target == NONE { continue }
+            for k in im.items.start..im.items.start + im.items.count {
+                let it = ast.importItems.at(k as usize)
+                var n = Names { name: NONE, alias: NONE, thing: 0 }
+                if let item = hir.own.get(key(target, it.name)) {
+                    n = t.namesOfItem(item)
+                } else if let item = hir.imported.get(key(target, it.name)) {
+                    n = t.namesOfItem(item)
+                }
+                t.rename(it.span.lo, n, true)
+            }
+        }
+    }
+    return t.finish()
+}
+
+function isBangla(text: &str): bool {
+    for b in text.bytes() { if b >= 0x80 { return true } }
+    return false
+}
+
+function isNameByte(b: u8): bool {
+    return b >= 0x80 || b == '_' as u8 || (b >= 'a' as u8 && b <= 'z' as u8) || (b >= 'A' as u8 && b <= 'Z' as u8) ||
+           (b >= '0' as u8 && b <= '9' as u8)
+}

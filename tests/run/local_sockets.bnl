@@ -1,0 +1,75 @@
+// arch: !wasm32 (needs local sockets: not in WebAssembly)
+// exit: 0
+// Local sockets (between programs on one computer): a server and a client on two threads,
+// a second server on the same path refused, the path removed on close, async ones.
+
+import std.net { LocalListener, LocalStream, AsyncLocalListener, AsyncLocalStream }
+import std.thread
+import std.task
+import std.fs
+import std.process
+import core.io
+
+function client(path: &str) {
+    var c = LocalStream.connect(path) or err { println("connect: {err}"); return }
+    io.writeAll(&mut c, "hello, বাংলা".bytes()) or {}
+    c.shutdownWrite() or {}
+    let answer = io.readText(&mut c) or err { println("client read: {err}"); return }
+    println("client got: {answer}")
+}
+
+async function echo(server: AsyncLocalListener) {
+    var l = server
+    for i in 0..2 {
+        var c = await l.accept() or err { println("accept: {err}"); return }
+        var buffer: [64]u8 = [0; 64]
+        let n = await c.read(&mut buffer) or err { println("read: {err}"); return }
+        await c.writeAll(&buffer[0..n]) or {}
+    }
+}
+
+async function ask(path: &str, word: &str): string! {
+    var c = AsyncLocalStream.connect(path)?
+    await c.writeAll(word.bytes())?
+    c.shutdownWrite()?
+    let back = await c.readToEnd(100)?
+    return string.fromBytes(back).or(string.new())
+}
+
+async function asyncPart(path: string): ! {
+    let server = AsyncLocalListener.bind(path.text())?
+    let t = task.spawn(echo(server))
+    for w in ["এক", "two"] {
+        let answer = await ask(path.text(), w)?
+        println("echo: {answer}")
+    }
+    await t.wait()
+}
+
+function main() {
+    // the system's temporary folder: some file systems have no local sockets
+    let file = process.temporaryFile("sock")
+    let path = file.text()
+    var server = LocalListener.bind(path) or err { println("bind: {err}"); return }
+    println("file there: {fs.exists(path)}")
+    let forClient = string.from(path)
+    let t = thread.spawn(move () => client(forClient.text()))
+    var conn = server.accept() or err { println("accept: {err}"); return }
+    let got = io.readText(&mut conn) or err { println("read: {err}"); return }
+    println("server got: {got}")
+    io.writeAll(&mut conn, "answer".bytes()) or {}
+    conn.close()
+    t.join()
+    match LocalListener.bind(path) {
+        .Ok(l) => println("second bind: wrongly worked"),
+        .Error(e) => println("second bind refused: {e.is(ErrorKind.AddressInUse)}"),
+    }
+    server.close()
+    println("after close, file there: {fs.exists(path)}")
+    match LocalStream.connect(path) {
+        .Ok(s) => println("connect after close: wrongly worked"),
+        .Error(e) => println("connect after close fails"),
+    }
+    task.block(asyncPart(string.from(path))) or err { println("async: {err}") }
+    println("file there at the end: {fs.exists(path)}")
+}

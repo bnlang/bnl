@@ -1,0 +1,1224 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Borrow checking, on MIR. A borrow lasts until the reference's last use: while a `&mut` is in
+// use the variable is used only through it; while a `&` is in use it cannot change; a borrowed
+// variable cannot be moved or go away. Without lifetime annotations, a call's result and a
+// `&mut` argument hold the borrows of the arguments its declared types allow.
+
+import alloc.list { List }
+import core.mem
+import app.ast.ast { Ast, NONE, Range, Span }
+import app.basic.utf8 { view }
+import app.resolve.load { LIBRARY_PREFIX }
+import core.text
+import app.types.types { Kind }
+import app.types.check { Checker }
+import app.mir.mir { Body, Place, Proj, Operand, Rvalue, StatementKind, Terminator }
+
+struct Loan {
+    place: u32     // the place borrowed (Body.places)
+    local: u32     // its variable
+    deref: bool    // the place is reached through a reference (`&(*r).f`)
+    mutable: bool
+    twoPhase: bool // a `&mut` made for a call: acts like `&` until the call
+    dest: u32      // the local the reference is first stored in
+    // a `&mut` variable given to the call ending this block, whose result is a reference (it
+    // borrows `*r`); NONE: made by `&`
+    call: u32
+    shared: bool   // reached through a `&` (`&self.ast.names`): not owned by the variable
+}
+
+public struct BorrowChecker {
+    ck: &mut Checker
+    ast: &Ast
+    report: bool
+    public problems: u32
+    refCache: List[u8]   // per type: 0 not known, 1 may hold a reference, 2 does not
+    // For the function being checked:
+    loans: List[Loan]
+    lw: usize            // u64 words per set of loans
+    vw: usize            // u64 words per set of locals
+    holds: List[u64]     // per local: the loans it may hold (lw words each)
+    reach: List[u64]     // per block: the loans that may exist when it starts
+    liveIn: List[u64]    // per block: the locals used later (vw words each)
+    state: List[u64]     // the current loans (lw words)
+    live: List[u64]      // the locals used later, per statement of a block (vw words each)
+    reported: List[u32]  // variables already reported
+    copiedFrom: List[u32] // per local: the place of the `&mut` variable a temporary is a copy of
+
+    public function new(ck: &mut Checker, ast: &Ast, report: bool, refCache: List[u8]): BorrowChecker {
+        return BorrowChecker {
+            ck, ast, report, problems: 0, refCache, loans: List.new(), lw: 0, vw: 0,
+            holds: List.new(), reach: List.new(), liveIn: List.new(), state: List.new(), live: List.new(),
+            reported: List.new(), copiedFrom: List.new(),
+        }
+    }
+
+    // Its type cache, for the next function's checker.
+    public function done(mut self): List[u8] { return mem.replace(&mut self.refCache, List.new()) }
+
+    public function check(mut self, b: &Body) {
+        self.loans.clear()
+        self.reported.clear()
+        self.findLoans(b)
+        if self.loans.len() == 0 { return }
+        self.lw = (self.loans.len() + 63) / 64
+        self.vw = (b.locals.len() + 63) / 64
+        self.flows(b)
+        self.ownedArguments(b)
+        self.liveness(b)
+        self.reaching(b)
+        for bi in 0..b.blocks.len() { self.checkBlock(b, bi as u32) }
+    }
+
+    // ---- loans -----------------------------------------------------------------------------------
+
+    function named(self, b: &Body, l: u32): bool { return l != NONE && b.locals.at(l as usize).name != NONE }
+
+    function hasDeref(self, b: &Body, p: u32): bool {
+        for pr in b.projsOf(p) {
+            match pr {
+                .Deref => return true,
+                _ => {}
+            }
+        }
+        return false
+    }
+
+    // The borrows of named variables (temporaries of the compiler are not checked).
+    function findLoans(mut self, b: &Body) {
+        self.copiesOfMutRefs(b)
+        for bi in 0..b.blocks.len() {
+            var s = b.blocks.at(bi).first
+            while s != NONE {
+                let st = b.stmts.at(s as usize)
+                match st.kind {
+                    .Assign(dest, rv) => {
+                        match b.rvalues.at(rv as usize) {
+                            .Ref(p) => {
+                                let pl = b.places.at(p as usize)
+                                // named variables, and text made for an argument (see goesAway)
+                                if self.named(b, pl.local) || (pl.local != NONE && self.ck.isString(b.locals.at(pl.local as usize).ty)) {
+                                    let dl = b.places.at(dest as usize).local
+                                    let dt = self.placeType(b, dest)
+                                    let mutable = self.ck.types.kind(dt) == Kind.Ref && self.ck.types.get(dt).isMut
+                                    let temp = b.places.at(dest as usize).proj.count == 0 && !self.named(b, dl)
+                                    let deref = self.hasDeref(b, p)
+                                    let twoPhase = mutable && temp && !self.heldByClosure(b, dl)
+                                    let shared = self.throughShared(b, p)
+                                    self.loans.push(Loan { place: p, local: pl.local, deref, mutable, twoPhase, dest: dl, call: NONE, shared })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                s = st.next
+            }
+            match b.blocks.at(bi).term {
+                .Call(callee, args, dest, next) => {
+                    if dest == NONE { continue }
+                    let dl = b.places.at(dest as usize).local
+                    if dl == NONE || !self.mayHoldRef(self.placeType(b, dest)) || !self.resultBorrows(b, callee) { continue }
+                    for k, a in b.idsOf(args) {
+                        let p = self.mutRefGiven(b, a)
+                        if p == NONE { continue }
+                        let mutable = self.givenAsMut(b, callee, k as u32)
+                        self.loans.push(Loan {
+                            place: p, local: b.places.at(p as usize).local, deref: true, mutable, twoPhase: false,
+                            dest: dl, call: bi as u32, shared: false,
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // The result of the call may borrow from its arguments: its type is written with a reference
+    // (or the function is async: its Future holds them). A result through a type parameter only
+    // holds what the arguments hold inside.
+    function resultBorrows(mut self, b: &Body, callee: u32): bool {
+        let c = b.callees.at(callee as usize)
+        if c.fn != NONE { return self.ast.functions.at(c.fn as usize).isAsync || self.writtenRef(self.ck.fnRet.at(c.fn as usize)) }
+        let ft = self.ck.resolve(self.placeType(b, c.value))
+        return self.ck.types.kind(ft) != Kind.Fn || self.writtenRef(self.ck.types.pointee(ft))
+    }
+
+    // The place of a `&mut` of a named variable (the variable itself, or a field of it or of
+    // what it refers to: `self.r`), given as operand `op` itself or through a temporary copy
+    // of it (a method's receiver); else NONE.
+    function mutRefGiven(mut self, b: &Body, op: u32): u32 {
+        let p = self.opPlace(b, op)
+        if p == NONE { return NONE }
+        let pl = b.places.at(p as usize)
+        if pl.local == NONE { return NONE }
+        if self.named(b, pl.local) { return if self.isMutRefPlace(b, p) { p } else { NONE } }
+        if pl.proj.count != 0 { return NONE }
+        return self.copiedFrom.at(pl.local as usize)
+    }
+
+    // A `&mut` reached from a named variable: the variable, or a field (`self.r`).
+    function isMutRefPlace(mut self, b: &Body, p: u32): bool {
+        let pl = b.places.at(p as usize)
+        if !self.named(b, pl.local) { return false }
+        if pl.proj.count == 0 { return self.isMutRef(b.locals.at(pl.local as usize).ty) }
+        for pr in b.projsOf(p) {
+            match pr {
+                .Deref => {}
+                .Field(_) => {}
+                _ => return false,
+            }
+        }
+        return self.isMutRef(self.placeType(b, p))
+    }
+
+    // Temporaries assigned a copy of a named `&mut` variable, once.
+    function copiesOfMutRefs(mut self, b: &Body) {
+        self.copiedFrom.clear()
+        for i in 0..b.locals.len() { self.copiedFrom.push(NONE) }
+        var times: List[u32] = List.new()
+        for i in 0..b.locals.len() { times.push(0) }
+        for bi in 0..b.blocks.len() {
+            var s = b.blocks.at(bi).first
+            while s != NONE {
+                let st = b.stmts.at(s as usize)
+                match st.kind {
+                    .Assign(dest, rv) => {
+                        let d = b.places.at(dest as usize)
+                        if d.local != NONE && !self.named(b, d.local) {
+                            times.set(d.local as usize, times.at(d.local as usize) + 1)
+                            match b.rvalues.at(rv as usize) {
+                                .Use(op) => {
+                                    let p = self.opPlace(b, op)
+                                    if d.proj.count == 0 && p != NONE && self.isMutRefPlace(b, p) {
+                                        self.copiedFrom.set(d.local as usize, p)
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                s = st.next
+            }
+        }
+        for i in 0..b.locals.len() {
+            if times.at(i) != 1 { self.copiedFrom.set(i, NONE) }
+        }
+    }
+
+    function opPlace(self, b: &Body, op: u32): u32 {
+        if op == NONE { return NONE }
+        match b.operands.at(op as usize) {
+            .Copy(p) => return p,
+            _ => return NONE,
+        }
+    }
+
+    // Whether argument k of the call is given as `&mut` (or a type parameter, which may be
+    // one): not when the parameter is a `&`.
+    function givenAsMut(mut self, b: &Body, callee: u32, k: u32): bool {
+        let c = b.callees.at(callee as usize)
+        var t = NONE
+        if c.fn != NONE {
+            let fd = self.ast.functions.at(c.fn as usize)
+            if k >= fd.params.count { return true }
+            t = self.ck.localTypes.at(self.ast.params.at((fd.params.start + k) as usize).local as usize)
+        } else {
+            let ft = self.ck.resolve(self.placeType(b, c.value))
+            let fty = self.ck.types.get(ft)
+            if fty.kind != Kind.Fn || k >= fty.args.count { return true }
+            t = self.ck.types.argIds.at((fty.args.start + k) as usize)
+        }
+        if t == NONE { return true }
+        let r = self.ck.resolve(t)
+        let ty = self.ck.types.get(r)
+        return !(ty.kind == Kind.Ref && !ty.isMut)
+    }
+
+    function loanAt(self, b: &Body, dest: u32, p: u32): u32 {
+        let dl = b.places.at(dest as usize).local
+        for i in 0..self.loans.len() {
+            let l = self.loans.at(i)
+            if l.place == p && l.dest == dl { return i as u32 }
+        }
+        return NONE
+    }
+
+    // ---- where borrows flow ---------------------------------------------------------------------
+
+    function bit(self, set: &List[u64], base: usize, i: u32): bool {
+        return ((set.at(base + i as usize / 64) >> (i as u64 % 64)) & 1) == 1
+    }
+
+    // holds[to] |= holds[from] (minus `except`); true if it changed.
+    function addHolds(mut self, to: u32, from: u32, except: u32): bool {
+        if to == NONE || from == NONE || to == from { return false }
+        var changed = false
+        for w in 0..self.lw {
+            var add = self.holds.at(from as usize * self.lw + w)
+            if except != NONE {
+                for i in 0..self.loans.len() {
+                    let l = self.loans.at(i)
+                    if l.dest == except && i / 64 == w { add = add & !((1 as u64) << (i as u64 % 64)) }
+                }
+            }
+            let old = self.holds.at(to as usize * self.lw + w)
+            if (old | add) != old {
+                self.holds.set(to as usize * self.lw + w, old | add)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    function addLoan(mut self, to: u32, loan: u32): bool {
+        let i = to as usize * self.lw + loan as usize / 64
+        let m = (1 as u64) << (loan as u64 % 64)
+        if (self.holds.at(i) & m) != 0 { return false }
+        self.holds.set(i, self.holds.at(i) | m)
+        return true
+    }
+
+    function opLocal(self, b: &Body, op: u32): u32 {
+        if op == NONE { return NONE }
+        match b.operands.at(op as usize) {
+            .Copy(p) => return b.places.at(p as usize).local,
+            _ => return NONE,
+        }
+    }
+
+    // Which locals may hold which loans (the same for the whole function).
+    function flows(mut self, b: &Body) {
+        self.holds.clear()
+        for i in 0..b.locals.len() * self.lw { self.holds.push(0) }
+        for i in 0..self.loans.len() { // the result of the call holds what it borrows through `*r`
+            let l = self.loans.at(i)
+            if l.call != NONE && l.dest != NONE { self.addLoan(l.dest, i as u32) }
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for bi in 0..b.blocks.len() {
+                var s = b.blocks.at(bi).first
+                while s != NONE {
+                    let st = b.stmts.at(s as usize)
+                    match st.kind {
+                        .Assign(dest, rv) => {
+                            let d = b.places.at(dest as usize).local
+                            if d != NONE && self.mayHoldRef(self.placeType(b, dest)) {
+                                if self.flowRvalue(b, dest, d, b.rvalues.at(rv as usize)) { changed = true }
+                            }
+                        }
+                        _ => {}
+                    }
+                    s = st.next
+                }
+                match b.blocks.at(bi).term {
+                    .Call(callee, args, dest, next) => {
+                        if self.flowCall(b, callee, args, dest) { changed = true }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // A function marked `@ownsArguments` (starting a task, which runs on after this function
+    // returns) may not be given anything that borrows.
+    function ownedArguments(mut self, b: &Body) {
+        for bi in 0..b.blocks.len() {
+            match b.blocks.at(bi).term {
+                .Call(callee, args, dest, next) => {
+                    let c = b.callees.at(callee as usize)
+                    if c.fn == NONE { continue }
+                    if !self.ck.hasAttribute(self.ast.functions.at(c.fn as usize).attrs, "ownsArguments") { continue }
+                    for a in b.idsOf(args) {
+                        let al = self.opLocal(b, a)
+                        if al == NONE { continue }
+                        for i in 0..self.loans.len() {
+                            if !self.bit(&self.holds, al as usize * self.lw, i as u32) { continue }
+                            let l = self.loans.at(i)
+                            var q = self.quoted(b, l.place)
+                            let sp = b.spans.at(l.place as usize)
+                            self.ck.diag.error(sp.lo, sp.hi, "a task cannot borrow {q.text()}: it may run after this function has returned")
+                            self.ck.diag.label("borrowed here")
+                            self.ck.diag.help("give the task its own copy (move the value in), or `await` the future here instead of starting a task")
+                            return
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    function flowRvalue(mut self, b: &Body, dest: u32, d: u32, rv: Rvalue): bool {
+        var changed = false
+        match rv {
+            .Ref(p) => {
+                let l = self.loanAt(b, dest, p)
+                if l != NONE && self.addLoan(d, l) { changed = true }
+                if self.addHolds(d, b.places.at(p as usize).local, NONE) { changed = true }
+            }
+            .Use(op) => { if self.addHolds(d, self.opLocal(b, op), NONE) { changed = true } }
+            .Cast(op, t) => { if self.addHolds(d, self.opLocal(b, op), NONE) { changed = true } }
+            .Aggregate(t, args) => {
+                for a in b.idsOf(args) {
+                    if self.addHolds(d, self.opLocal(b, a), NONE) { changed = true }
+                }
+            }
+            .Variant(t, v, args) => {
+                for a in b.idsOf(args) {
+                    if self.addHolds(d, self.opLocal(b, a), NONE) { changed = true }
+                }
+            }
+            .Tagged(t, tag, a) => { if self.addHolds(d, self.opLocal(b, a), NONE) { changed = true } }
+            .Repeat(t, a) => { if self.addHolds(d, self.opLocal(b, a), NONE) { changed = true } }
+            .Fat(t, x, y) => { if self.addHolds(d, self.opLocal(b, x), NONE) { changed = true } }
+            .PtrAdd(x, y) => { if self.addHolds(d, self.opLocal(b, x), NONE) { changed = true } }
+            .Closure(f, inst, args) => { // a closure holds the borrows of what it uses
+                for a in b.idsOf(args) {
+                    if self.addHolds(d, self.opLocal(b, a), NONE) { changed = true }
+                }
+            }
+            _ => {}
+        }
+        return changed
+    }
+
+    function flowCall(mut self, b: &Body, callee: u32, args: Range, dest: u32): bool {
+        var changed = false
+        let c = b.callees.at(callee as usize)
+        let ids = b.idsOf(args)
+        if c.fn == NONE { // a function value: the result may hold what it and the arguments hold
+            if dest == NONE { return false }
+            let d = b.places.at(dest as usize).local
+            if d == NONE || !self.mayHoldRef(self.placeType(b, dest)) { return false }
+            for a in ids {
+                if self.addHolds(d, self.opLocal(b, a), NONE) { changed = true }
+            }
+            // what the closure holds, apart from borrows of other function values (a result
+            // cannot point into one)
+            let cl = b.places.at(c.value as usize).local
+            if cl == NONE { return changed }
+            for i in 0..self.loans.len() {
+                if !self.bit(&self.holds, cl as usize * self.lw, i as u32) { continue }
+                let bl = self.loans.at(i).local
+                let lt = self.ck.resolve(b.locals.at(bl as usize).ty)
+                if self.ck.types.kind(lt) == Kind.Fn { continue }
+                if self.addLoan(d, i as u32) { changed = true }
+            }
+            return changed
+        }
+        // the result: with a declared reference, it borrows from the arguments;
+        // through a type parameter only, it holds what they hold inside
+        if dest != NONE {
+            let d = b.places.at(dest as usize).local
+            if d != NONE && self.mayHoldRef(self.placeType(b, dest)) {
+                // an async function's Future holds its arguments until it ends
+                let written = self.ast.functions.at(c.fn as usize).isAsync || self.writtenRef(self.ck.fnRet.at(c.fn as usize))
+                for a in ids {
+                    let al = self.opLocal(b, a)
+                    if self.addHolds(d, al, if written { NONE } else { al }) { changed = true }
+                }
+            }
+        }
+        // a `&mut s` argument may get the borrows of arguments given as a type parameter
+        let fd = self.ast.functions.at(c.fn as usize)
+        for a in ids {
+            let al = self.opLocal(b, a)
+            if al == NONE { continue }
+            for li in 0..self.loans.len() {
+                let l = self.loans.at(li)
+                if l.dest != al || !l.mutable || l.deref { continue }
+                if !self.mayHoldRef(self.ck.resolve(b.locals.at(l.local as usize).ty)) { continue }
+                for k, o in ids {
+                    if o == a || k as u32 >= fd.params.count { continue }
+                    let pl = self.ast.params.at((fd.params.start + k as u32) as usize).local
+                    if !self.hasParam(self.ck.localTypes.at(pl as usize)) { continue }
+                    if self.addHolds(l.local, self.opLocal(b, o), NONE) { changed = true }
+                }
+            }
+        }
+        return changed
+    }
+
+    // ---- types -----------------------------------------------------------------------------------
+
+    // Values of type t may hold a reference (type parameters may).
+    function mayHoldRef(mut self, t0: u32): bool {
+        let t = self.ck.resolve(t0)
+        let k = self.ck.types.kind(t)
+        // A Send type parameter or function (`+ Send`) holds no references.
+        if (k == Kind.Param || k == Kind.Fn) && self.ck.isSend(t) { return false }
+        // a closure may hold references
+        if k == Kind.Ref || k == Kind.Param || k == Kind.TypeVar || k == Kind.Fn { return true }
+        if k == Kind.Optional || k == Kind.Array { return self.mayHoldRef(self.ck.types.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.ck.types.get(t).errorType
+            return self.mayHoldRef(self.ck.types.pointee(t)) || (e != NONE && self.mayHoldRef(e))
+        }
+        if k != Kind.Struct && k != Kind.Enum { return false }
+        if self.ck.isFuture(t) { return true } // it holds what its async function was given
+        while self.refCache.len() <= t as usize { self.refCache.push(0) }
+        let c = self.refCache.at(t as usize)
+        if c != 0 { return c == 1 }
+        self.refCache.set(t as usize, 2)
+        var yes = false
+        let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+        for i in 0..d.fields.count {
+            if !yes && self.mayHoldRef(self.ck.fieldTypeIn(t, d.fields.start + i)) { yes = true }
+        }
+        for v in 0..d.variants.count {
+            let vd = self.ast.variants.at((d.variants.start + v) as usize)
+            for i in 0..vd.fields.count {
+                if !yes && self.mayHoldRef(self.ck.fieldTypeIn(t, vd.fields.start + i)) { yes = true }
+            }
+        }
+        self.refCache.set(t as usize, if yes { 1 } else { 2 })
+        return yes
+    }
+
+    // A type that mentions a type parameter.
+    function hasParam(mut self, t0: u32): bool {
+        if t0 == NONE { return false }
+        let t = self.ck.resolve(t0)
+        let k = self.ck.types.kind(t)
+        if k == Kind.Param || k == Kind.TypeVar { return true }
+        if k == Kind.Ref || k == Kind.Ptr || k == Kind.Optional || k == Kind.Array || k == Kind.Slice {
+            return self.hasParam(self.ck.types.pointee(t))
+        }
+        if k == Kind.Result { return self.hasParam(self.ck.types.pointee(t)) || self.hasParam(self.ck.types.get(t).errorType) }
+        if k == Kind.Struct || k == Kind.Enum {
+            var args: List[u32] = List.new()
+            for a in self.ck.types.args(t) { args.push(a) }
+            var yes = false
+            for a in args {
+                if !yes && self.hasParam(a) { yes = true }
+            }
+            return yes
+        }
+        return false
+    }
+
+    // A declared type with a reference written in it (not only through a type parameter). The
+    // library's structs (`Error`) hold only text constants.
+    function writtenRef(mut self, t0: u32): bool {
+        let t = self.ck.resolve(t0)
+        let k = self.ck.types.kind(t)
+        // a closure returned may use what it was given
+        if k == Kind.Ref || k == Kind.Fn { return true }
+        if k == Kind.Optional || k == Kind.Array { return self.writtenRef(self.ck.types.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.ck.types.get(t).errorType
+            return self.writtenRef(self.ck.types.pointee(t)) || (e != NONE && self.writtenRef(e))
+        }
+        if k != Kind.Struct && k != Kind.Enum { return false }
+        // a reference written in its type arguments: `Iter[&T]`
+        var args: List[u32] = List.new()
+        for a in self.ck.types.args(t) { args.push(a) }
+        for a in args {
+            if self.writtenRef(a) { return true }
+        }
+        let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+        if let fi = self.ck.diag.sources.fileFor(d.span.lo) {
+            if text.startsWith(self.ck.diag.sources.files.items()[fi].name.text(), LIBRARY_PREFIX) { return false }
+        }
+        for i in 0..d.fields.count {
+            let ft = self.ck.resolve(self.ck.fieldTypes.at((d.fields.start + i) as usize))
+            if self.ck.types.kind(ft) == Kind.Ref { return true }
+        }
+        return false
+    }
+
+    // Place p is reached through a `&` reference (not `&mut`).
+    function throughShared(mut self, b: &Body, p: u32): bool {
+        let pl = b.places.at(p as usize)
+        if pl.local == NONE { return false }
+        var t = self.ck.resolve(b.locals.at(pl.local as usize).ty)
+        for pr in b.projsOf(p) {
+            let k = self.ck.types.kind(t)
+            match pr {
+                .Deref => {
+                    if k == Kind.Ref && !self.ck.types.get(t).isMut { return true }
+                    t = self.ck.resolve(self.ck.types.pointee(t))
+                }
+                .Field(i) => { t = self.ck.fieldTypeIn(t, self.ast.structs.at(self.ck.types.get(t).decl as usize).fields.start + i) }
+                .Index(_) => { t = if k == Kind.Str { t } else { self.ck.resolve(self.ck.types.pointee(t)) } }
+                .VariantField(v, i) => {
+                    let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                    t = self.ck.fieldTypeIn(t, self.ast.variants.at((d.variants.start + v) as usize).fields.start + i)
+                }
+                .Slice(_, _, _) => {}
+                _ => return false,
+            }
+        }
+        return false
+    }
+
+    function placeType(mut self, b: &Body, p: u32): u32 {
+        let pl = b.places.at(p as usize)
+        var t = self.ck.resolve(b.locals.at(pl.local as usize).ty)
+        for pr in b.projsOf(p) {
+            let k = self.ck.types.kind(t)
+            match pr {
+                .Deref => { t = self.ck.resolve(self.ck.types.pointee(t)) }
+                .Field(i) => { t = self.ck.fieldTypeIn(t, self.ast.structs.at(self.ck.types.get(t).decl as usize).fields.start + i) }
+                .Index(_) => { t = if k == Kind.Str { t } else { self.ck.resolve(self.ck.types.pointee(t)) } }
+                .Slice(_, _, _) => {}
+                .VariantField(v, i) => {
+                    let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+                    t = self.ck.fieldTypeIn(t, self.ast.variants.at((d.variants.start + v) as usize).fields.start + i)
+                }
+                .Value => { t = self.ck.resolve(self.ck.types.pointee(t)) }
+                .Error => { t = self.ck.resolve(self.ck.types.get(t).errorType) }
+                .Capture(i) => { t = self.ck.captureType(b.fn, i) }
+            }
+        }
+        return t
+    }
+
+    // ---- liveness: which locals are used later ---------------------------------------------------
+
+    function setLive(mut self, base: usize, l: u32, on: bool) {
+        if l == NONE { return }
+        let i = base + l as usize / 64
+        let m = (1 as u64) << (l as u64 % 64)
+        self.live.set(i, if on { self.live.at(i) | m } else { self.live.at(i) & !m })
+    }
+
+    // The uses of place p (its local, and the positions in it).
+    function usePlace(mut self, b: &Body, base: usize, p: u32) {
+        let pl = b.places.at(p as usize)
+        self.setLive(base, pl.local, true)
+        for pr in b.projsOf(p) {
+            match pr {
+                .Index(l) => self.setLive(base, l, true),
+                .Slice(lo, hi, _) => {
+                    self.setLive(base, lo, true)
+                    self.setLive(base, hi, true)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    function useOp(mut self, b: &Body, base: usize, op: u32) {
+        if op == NONE { return }
+        match b.operands.at(op as usize) {
+            .Copy(p) => self.usePlace(b, base, p),
+            _ => {}
+        }
+    }
+
+    function useRvalue(mut self, b: &Body, base: usize, rv: Rvalue) {
+        match rv {
+            .Use(op) => self.useOp(b, base, op),
+            .Ref(p) => self.usePlace(b, base, p),
+            .Binary(op, x, y) => {
+                self.useOp(b, base, x)
+                self.useOp(b, base, y)
+            }
+            .Neg(x) => self.useOp(b, base, x),
+            .Not(x) => self.useOp(b, base, x),
+            .Cast(x, t) => self.useOp(b, base, x),
+            .Aggregate(t, args) => { for a in b.idsOf(args) { self.useOp(b, base, a) } }
+            .Repeat(t, x) => self.useOp(b, base, x),
+            .Variant(t, v, args) => { for a in b.idsOf(args) { self.useOp(b, base, a) } }
+            .Tagged(t, tag, x) => self.useOp(b, base, x),
+            .Fat(t, x, y) => {
+                self.useOp(b, base, x)
+                self.useOp(b, base, y)
+            }
+            .Len(p) => self.usePlace(b, base, p),
+            .Addr(p) => self.usePlace(b, base, p),
+            .Tag(p) => self.usePlace(b, base, p),
+            .PtrAdd(x, y) => {
+                self.useOp(b, base, x)
+                self.useOp(b, base, y)
+            }
+            .Atomic(op, x, y, z) => {
+                self.useOp(b, base, x)
+                if y != NONE { self.useOp(b, base, y) }
+                if z != NONE { self.useOp(b, base, z) }
+            }
+            .Wrapping(op, x, y) => {
+                self.useOp(b, base, x)
+                self.useOp(b, base, y)
+            }
+            .Closure(f, inst, args) => { for a in b.idsOf(args) { self.useOp(b, base, a) } }
+            _ => {}
+        }
+    }
+
+    // A write to place p: a whole local gets a new value (it is not used before that);
+    // writing through a reference or into an element uses the local.
+    function writePlace(mut self, b: &Body, base: usize, p: u32) {
+        let pl = b.places.at(p as usize)
+        if pl.local == NONE { return }
+        if pl.proj.count == 0 {
+            self.setLive(base, pl.local, false)
+            return
+        }
+        for pr in b.projsOf(p) {
+            match pr {
+                .Deref => self.setLive(base, pl.local, true),
+                .Index(l) => self.setLive(base, l, true),
+                .Slice(lo, hi, _) => {
+                    self.setLive(base, lo, true)
+                    self.setLive(base, hi, true)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Statement s backwards (live: after it -> before it).
+    function liveStmt(mut self, b: &Body, base: usize, kind: StatementKind) {
+        match kind {
+            .Assign(dest, rv) => {
+                self.writePlace(b, base, dest)
+                self.useRvalue(b, base, b.rvalues.at(rv as usize))
+            }
+            .CopyBytes(to, from, count) => {
+                self.useOp(b, base, to)
+                self.useOp(b, base, from)
+                self.useOp(b, base, count)
+            }
+            .FillBytes(to, value, count) => {
+                self.useOp(b, base, to)
+                self.useOp(b, base, value)
+                self.useOp(b, base, count)
+            }
+            .Drop(l) => {
+                // a cleanup uses the value when a `drop` in it may use the references in it
+                if self.ck.dropUsesRefs(b.locals.at(l as usize).ty) { self.setLive(base, l, true) }
+            }
+        }
+    }
+
+    function liveTerm(mut self, b: &Body, base: usize, term: Terminator) {
+        match term {
+            .Branch(cond, yes, no) => self.useOp(b, base, cond),
+            .Return(v) => self.useOp(b, base, v),
+            .Call(callee, args, dest, next) => {
+                if dest != NONE { self.writePlace(b, base, dest) }
+                for a in b.idsOf(args) { self.useOp(b, base, a) }
+                let fv = b.callees.at(callee as usize).value
+                if fv != NONE { self.usePlace(b, base, fv) }
+            }
+            _ => {}
+        }
+    }
+
+    function successors(self, b: &Body, bi: u32, out: &mut List[u32]) {
+        out.clear()
+        match b.blocks.at(bi as usize).term {
+            .Goto(t) => out.push(t),
+            .Branch(c, yes, no) => {
+                out.push(yes)
+                out.push(no)
+            }
+            .Call(c, a, d, next) => { if next != NONE { out.push(next) } }
+            .Suspend(next, cancel) => {
+                out.push(next)
+                out.push(cancel)
+            }
+            _ => {}
+        }
+    }
+
+    // The statements of block bi, in order.
+    function stmtsOf(self, b: &Body, bi: u32, out: &mut List[u32]) {
+        out.clear()
+        var s = b.blocks.at(bi as usize).first
+        while s != NONE {
+            out.push(s)
+            s = b.stmts.at(s as usize).next
+        }
+    }
+
+    // Fills `live` for block bi: entry k (k = 0 .. n) holds the locals used from statement k on
+    // (k = n: the terminator). Returns n.
+    function liveBlock(mut self, b: &Body, bi: u32, succ: &mut List[u32], stmts: &mut List[u32]): usize {
+        self.stmtsOf(b, bi, stmts)
+        let n = stmts.len()
+        self.live.clear()
+        for i in 0..(n + 2) * self.vw { self.live.push(0) }
+        // after the terminator: what the next blocks need
+        let after = (n + 1) * self.vw
+        self.successors(b, bi, succ)
+        for s in succ {
+            for w in 0..self.vw { self.live.set(after + w, self.live.at(after + w) | self.liveIn.at(s as usize * self.vw + w)) }
+        }
+        for w in 0..self.vw { self.live.set(n * self.vw + w, self.live.at(after + w)) }
+        self.liveTerm(b, n * self.vw, b.blocks.at(bi as usize).term)
+        var k = n
+        while k > 0 {
+            k -= 1
+            for w in 0..self.vw { self.live.set(k * self.vw + w, self.live.at((k + 1) * self.vw + w)) }
+            self.liveStmt(b, k * self.vw, b.stmts.at(stmts.at(k) as usize).kind)
+        }
+        return n
+    }
+
+    function liveness(mut self, b: &Body) {
+        self.liveIn.clear()
+        for i in 0..b.blocks.len() * self.vw { self.liveIn.push(0) }
+        var succ: List[u32] = List.new()
+        var stmts: List[u32] = List.new()
+        var changed = true
+        while changed {
+            changed = false
+            var bi = b.blocks.len()
+            while bi > 0 {
+                bi -= 1
+                self.liveBlock(b, bi as u32, &mut succ, &mut stmts)
+                for w in 0..self.vw {
+                    let now = self.live.at(w)
+                    if now != self.liveIn.at(bi * self.vw + w) {
+                        self.liveIn.set(bi * self.vw + w, now)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- which loans exist where ----------------------------------------------------------------
+
+    function stateBit(self, i: u32): bool { return ((self.state.at(i as usize / 64) >> (i as u64 % 64)) & 1) == 1 }
+    function setState(mut self, i: u32, on: bool) {
+        let w = i as usize / 64
+        let m = (1 as u64) << (i as u64 % 64)
+        self.state.set(w, if on { self.state.at(w) | m } else { self.state.at(w) & !m })
+    }
+
+    // Statement effects on the loans: made by `&`, ended when the only local holding one gets a
+    // new value, or when the borrowed variable goes away.
+    function loanStmt(mut self, b: &Body, kind: StatementKind) {
+        match kind {
+            .Assign(dest, rv) => {
+                let pl = b.places.at(dest as usize)
+                if pl.local != NONE && pl.proj.count == 0 { self.endHeldOnlyBy(pl.local) }
+                match b.rvalues.at(rv as usize) {
+                    .Ref(p) => {
+                        let l = self.loanAt(b, dest, p)
+                        if l != NONE { self.setState(l, true) }
+                    }
+                    _ => {}
+                }
+            }
+            .Drop(x) => {
+                for i in 0..self.loans.len() {
+                    let l = self.loans.at(i)
+                    if l.local == x && !l.deref { self.setState(i as u32, false) }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    function endHeldOnlyBy(mut self, d: u32) {
+        for i in 0..self.loans.len() {
+            let l = self.loans.at(i)
+            if l.dest != d || !self.stateBit(i as u32) { continue }
+            if self.heldOnlyBy(i as u32, d) { self.setState(i as u32, false) }
+        }
+    }
+
+    function heldOnlyBy(self, i: u32, d: u32): bool {
+        if self.loans.at(i as usize).dest != d { return false }
+        for x in 0..self.holds.len() / self.lw {
+            if x as u32 != d && self.bit(&self.holds, x * self.lw, i) { return false }
+        }
+        return true
+    }
+
+    function reaching(mut self, b: &Body) {
+        self.reach.clear()
+        for i in 0..b.blocks.len() * self.lw { self.reach.push(0) }
+        var succ: List[u32] = List.new()
+        var changed = true
+        while changed {
+            changed = false
+            for bi in 0..b.blocks.len() {
+                self.state.clear()
+                for w in 0..self.lw { self.state.push(self.reach.at(bi * self.lw + w)) }
+                var s = b.blocks.at(bi).first
+                while s != NONE {
+                    let st = b.stmts.at(s as usize)
+                    self.loanStmt(b, st.kind)
+                    s = st.next
+                }
+                match b.blocks.at(bi).term {
+                    .Call(c, a, dest, next) => {
+                        if dest != NONE {
+                            let pl = b.places.at(dest as usize)
+                            if pl.local != NONE && pl.proj.count == 0 { self.endHeldOnlyBy(pl.local) }
+                        }
+                        for i in 0..self.loans.len() {
+                            let l = self.loans.at(i)
+                            if l.call == bi as u32 { self.setState(i as u32, true) }
+                        }
+                    }
+                    _ => {}
+                }
+                self.successors(b, bi as u32, &mut succ)
+                for t in succ {
+                    for w in 0..self.lw {
+                        let old = self.reach.at(t as usize * self.lw + w)
+                        let now = old | self.state.at(w)
+                        if now != old {
+                            self.reach.set(t as usize * self.lw + w, now)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- checking --------------------------------------------------------------------------------
+
+    // Loan i is in use at the point whose live locals start at `live[base]`.
+    function inUse(self, i: u32, base: usize): bool { return self.inUseBesides(i, base, NONE) }
+
+    // The same, apart from through local `besides` (a call's result, which gets a new value).
+    function inUseBesides(self, i: u32, base: usize, besides: u32): bool {
+        if !self.stateBit(i) { return false }
+        for x in 0..self.holds.len() / self.lw {
+            if x as u32 == besides { continue }
+            if self.bit(&self.holds, x * self.lw, i) && self.bit(&self.live, base, x as u32) { return true }
+        }
+        return false
+    }
+
+    // Places p and q may be the same memory, or one a part of the other.
+    function overlap(self, b: &Body, p: u32, q: u32): bool {
+        let a = b.places.at(p as usize)
+        let c = b.places.at(q as usize)
+        if a.local != c.local { return false }
+        let pa = b.projsOf(p)
+        let pc = b.projsOf(q)
+        let n = if pa.len() < pc.len() { pa.len() } else { pc.len() }
+        for i in 0..n {
+            match pa[i] {
+                .Field(x) => {
+                    match pc[i] {
+                        .Field(y) => { if x != y { return false } }
+                        _ => {}
+                    }
+                }
+                .VariantField(v, x) => {
+                    match pc[i] {
+                        .VariantField(w, y) => { if v != w || x != y { return false } }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        return true
+    }
+
+    // What an access does: 0 read, 1 move, 2 write, 3 `&` borrow, 4 `&mut` borrow, 5 the
+    // variable goes away.
+    function access(mut self, b: &Body, p: u32, what: u32, base: usize, own: u32) {
+        let pl = b.places.at(p as usize)
+        if !self.named(b, pl.local) { return }
+        for i in 0..self.loans.len() {
+            let l = self.loans.at(i)
+            if i as u32 == own || l.local != pl.local || !self.stateBit(i as u32) { continue }
+            // a borrow through a reference does not depend on the reference variable itself
+            if l.deref && (what == 1 || what == 5 || (what == 2 && pl.proj.count == 0)) { continue }
+            if !self.overlap(b, p, l.place) { continue }
+            let excl = l.mutable && !l.twoPhase
+            let conflict = if what == 0 || what == 3 { excl } else { true }
+            if !conflict || !self.inUse(i as u32, base) { continue }
+            self.conflict(b, p, what, i as u32)
+            return
+        }
+    }
+
+    function isMutRef(mut self, t: u32): bool {
+        let r = self.ck.resolve(t)
+        let ty = self.ck.types.get(r)
+        return ty.kind == Kind.Ref && ty.isMut
+    }
+
+    // A `&mut` variable (or field) given to a call lets it use everything it reaches: as `&mut`,
+    // no borrow made through it may still be in use; as `&`, no `&mut` one.
+    function handedOn(mut self, b: &Body, op: u32, asMut: bool, base: usize, over: u32) {
+        let p = self.mutRefGiven(b, op)
+        if p == NONE { return }
+        let x = b.places.at(p as usize).local
+        for i in 0..self.loans.len() {
+            let l = self.loans.at(i)
+            // what a `&` in the variable's memory points to cannot be changed or freed through it
+            if l.local != x || !l.deref || l.shared || !self.stateBit(i as u32) { continue }
+            // `self.r` given: not what `self.s` reaches
+            if !self.overlap(b, p, l.place) { continue }
+            if !asMut && !(l.mutable && !l.twoPhase) { continue }
+            if !self.inUseBesides(i as u32, base, over) { continue }
+            self.conflict(b, p, if asMut { 4 } else { 0 }, i as u32)
+            return
+        }
+    }
+
+    // A two-phase `&mut` borrow becomes active at its call: no other borrow may be in use.
+    function activate(mut self, b: &Body, op: u32, base: usize) {
+        let t = self.opLocal(b, op)
+        if t == NONE { return }
+        for i in 0..self.loans.len() {
+            let l = self.loans.at(i)
+            if !l.twoPhase || l.dest != t || !self.stateBit(i as u32) { continue }
+            for j in 0..self.loans.len() {
+                let o = self.loans.at(j)
+                if j == i || o.local != l.local || !self.stateBit(j as u32) { continue }
+                if !self.overlap(b, l.place, o.place) { continue }
+                // in use after the call, apart from through the call's own arguments
+                if !self.inUse(j as u32, base) { continue }
+                if o.dest == t { continue }
+                self.conflict(b, l.place, 4, j as u32)
+                return
+            }
+        }
+    }
+
+    function checkBlock(mut self, b: &Body, bi: u32) {
+        var succ: List[u32] = List.new()
+        var stmts: List[u32] = List.new()
+        let n = self.liveBlock(b, bi, &mut succ, &mut stmts)
+        self.state.clear()
+        for w in 0..self.lw { self.state.push(self.reach.at(bi as usize * self.lw + w)) }
+        for k in 0..n {
+            let base = (k + 1) * self.vw // in use after this statement
+            let st = b.stmts.at(stmts.at(k) as usize)
+            match st.kind {
+                .Assign(dest, rv) => {
+                    let r = b.rvalues.at(rv as usize)
+                    // a copy of a `&mut` variable for a call is checked at the call (handedOn)
+                    let dl = b.places.at(dest as usize).local
+                    if dl == NONE || self.copiedFrom.at(dl as usize) == NONE { self.checkRvalue(b, r, base) }
+                    match r {
+                        .Ref(p) => {
+                            let l = self.loanAt(b, dest, p)
+                            if l != NONE {
+                                let lo = self.loans.at(l as usize)
+                                self.access(b, p, if lo.mutable && !lo.twoPhase { 4 } else { 3 }, base, l)
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.access(b, dest, 2, base, NONE)
+                }
+                .CopyBytes(to, from, count) => {}
+                .FillBytes(to, value, count) => {}
+                .Drop(x) => self.goesAway(b, x, bi, base),
+            }
+            self.loanStmt(b, st.kind)
+        }
+        let base = (n + 1) * self.vw
+        match b.blocks.at(bi as usize).term {
+            .Branch(cond, yes, no) => self.readOp(b, cond, n * self.vw),
+            .Return(v) => self.readOp(b, v, n * self.vw),
+            .Call(callee, args, dest, next) => {
+                let fv = b.callees.at(callee as usize).value
+                if fv != NONE { self.access(b, fv, 0, base, NONE) } // a function value is read
+                // what only the result held before (a loop's earlier round) ends here, unless it
+                // is also given
+                var over = if dest == NONE { NONE } else { b.places.at(dest as usize).local }
+                for a in b.idsOf(args) {
+                    if self.opLocal(b, a) == over { over = NONE }
+                }
+                for k, a in b.idsOf(args) {
+                    self.readOp(b, a, base)
+                    self.activate(b, a, base)
+                    self.handedOn(b, a, self.givenAsMut(b, callee, k as u32), base, over)
+                }
+                if dest != NONE { self.access(b, dest, 2, base, NONE) }
+            }
+            _ => {}
+        }
+    }
+
+    function readOp(mut self, b: &Body, op: u32, base: usize) {
+        if op == NONE { return }
+        match b.operands.at(op as usize) {
+            .Copy(p) => {
+                if b.places.at(p as usize).local == NONE { return }
+                let moving = !self.ck.isCopy(self.placeType(b, p))
+                self.access(b, p, if moving { 1 } else { 0 }, base, NONE)
+            }
+            _ => {}
+        }
+    }
+
+    function checkRvalue(mut self, b: &Body, rv: Rvalue, base: usize) {
+        match rv {
+            .Use(op) => self.readOp(b, op, base),
+            .Binary(op, x, y) => {
+                self.readOp(b, x, base)
+                self.readOp(b, y, base)
+            }
+            .Neg(x) => self.readOp(b, x, base),
+            .Not(x) => self.readOp(b, x, base),
+            .Cast(x, t) => self.readOp(b, x, base),
+            .Aggregate(t, args) => { for a in b.idsOf(args) { self.readOp(b, a, base) } }
+            .Repeat(t, x) => self.readOp(b, x, base),
+            .Variant(t, v, args) => { for a in b.idsOf(args) { self.readOp(b, a, base) } }
+            .Tagged(t, tag, x) => self.readOp(b, x, base),
+            .Fat(t, x, y) => {
+                self.readOp(b, x, base)
+                self.readOp(b, y, base)
+            }
+            .Len(p) => self.access(b, p, 0, base, NONE),
+            .Tag(p) => self.access(b, p, 0, base, NONE),
+            .Addr(p) => self.access(b, p, 0, base, NONE),
+            .PtrAdd(x, y) => {
+                self.readOp(b, x, base)
+                self.readOp(b, y, base)
+            }
+            .Atomic(op, x, y, z) => {
+                self.readOp(b, x, base)
+                if y != NONE { self.readOp(b, y, base) }
+                if z != NONE { self.readOp(b, z, base) }
+            }
+            .Wrapping(op, x, y) => {
+                self.readOp(b, x, base)
+                self.readOp(b, y, base)
+            }
+            .Closure(f, inst, args) => { for a in b.idsOf(args) { self.readOp(b, a, base) } }
+            _ => {}
+        }
+    }
+
+    // Variable x goes away (the end of its block): no borrow of it may be in use afterwards.
+    function goesAway(mut self, b: &Body, x: u32, bi: u32, base: usize) {
+        // a temporary is checked when it is text made for an argument ("{x}" given as `&str`)
+        if !self.named(b, x) && !self.ck.isString(b.locals.at(x as usize).ty) { return }
+        for i in 0..self.loans.len() {
+            let l = self.loans.at(i)
+            if l.local != x || l.deref || !self.stateBit(i as u32) { continue }
+            if !self.inUse(i as u32, base) { continue }
+            self.dies(b, i as u32, bi)
+            return
+        }
+    }
+
+    // ---- messages --------------------------------------------------------------------------------
+
+    function textOf(self, b: &Body, p: u32): &str {
+        let sp = b.spans.at(p as usize)
+        if sp.hi <= sp.lo || sp.hi - sp.lo > 60 { return "" }
+        if let fi = self.ck.diag.sources.fileFor(sp.lo) {
+            let f = &self.ck.diag.sources.files.items()[fi]
+            let bytes = &f.bytes()[(sp.lo - f.base) as usize..(sp.hi - f.base) as usize]
+            for c in bytes {
+                if c == '\n' as u8 { return "" }
+            }
+            return view(bytes)
+        }
+        return ""
+    }
+
+    function quoted(self, b: &Body, p: u32): string {
+        let t = self.textOf(b, p)
+        if t.len() > 0 { return "`{t}`" }
+        let l = b.places.at(p as usize).local
+        return "`{self.ast.str(b.locals.at(l as usize).name)}`"
+    }
+
+    // One message per variable.
+    function first(mut self, local: u32): bool {
+        self.problems += 1
+        for x in self.reported {
+            if x == local { return false }
+        }
+        self.reported.push(local)
+        return self.report
+    }
+
+    function conflict(mut self, b: &Body, p: u32, what: u32, loan: u32) {
+        let l = self.loans.at(loan as usize)
+        if !self.first(l.local) { return }
+        let sp = b.spans.at(p as usize)
+        let ls = b.spans.at(l.place as usize)
+        var q = self.quoted(b, p)
+        var lq = self.quoted(b, l.place)
+        let kind = if l.mutable { "borrowed as mutable" } else { "borrowed" }
+        if what == 0 {
+            self.ck.diag.error(sp.lo, sp.hi, "cannot use {q.text()}, because it is {kind}")
+            self.ck.diag.label("used here")
+        } else if what == 1 {
+            self.ck.diag.error(sp.lo, sp.hi, "cannot move {q.text()}, because it is {kind}")
+            self.ck.diag.label("moved here")
+        } else if what == 2 {
+            self.ck.diag.error(sp.lo, sp.hi, "cannot change {q.text()}, because it is {kind}")
+            self.ck.diag.label("changed here")
+        } else if what == 3 {
+            self.ck.diag.error(sp.lo, sp.hi, "cannot borrow {q.text()}, because it is {kind}")
+            self.ck.diag.label("borrowed here")
+        } else {
+            self.ck.diag.error(sp.lo, sp.hi, "cannot borrow {q.text()} as mutable, because it is already {kind}")
+            self.ck.diag.label("borrowed as mutable here")
+        }
+        if ls.lo != sp.lo || ls.hi != sp.hi {
+            self.ck.diag.mark(ls.lo, ls.hi, "{lq.text()} is {kind} here")
+        }
+        self.ck.diag.note("the borrow is still used later; a borrow lasts until the last use of the reference made from it")
+    }
+
+    // Local l (holding a reference) is given to a closure.
+    function heldByClosure(self, b: &Body, l: u32): bool {
+        for rv in b.rvalues {
+            match rv {
+                .Closure(f, inst, args) => {
+                    for a in b.idsOf(args) {
+                        if self.opLocal(b, a) == l { return true }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false
+    }
+
+    function dies(mut self, b: &Body, loan: u32, bi: u32) {
+        let l = self.loans.at(loan as usize)
+        if !self.first(l.local) { return }
+        let sp = b.spans.at(l.place as usize)
+        if !self.named(b, l.local) {
+            self.ck.diag.error(sp.lo, sp.hi, "this text does not live long enough")
+            self.ck.diag.label("made here, for this call")
+            self.ck.diag.note("what the call returns still uses the text, which goes away at the end of the block")
+            self.ck.diag.help("make it a variable where it lives long enough: `let text = \"...\"`, then pass `text.text()`; or keep an owned `string`")
+            return
+        }
+        var q = self.quoted(b, l.place)
+        var returning = false
+        match b.blocks.at(bi as usize).term {
+            .Return(_) => { returning = true }
+            _ => {}
+        }
+        self.ck.diag.error(sp.lo, sp.hi, "{q.text()} does not live long enough")
+        self.ck.diag.label("borrowed here")
+        if self.heldByClosure(b, l.dest) {
+            self.ck.diag.note("a closure uses {q.text()} through a reference, but {q.text()} goes away while the closure is still used")
+            self.ck.diag.help("write `move` before the closure to give it its own copy: `move (x) => ...`")
+            return
+        }
+        if returning {
+            self.ck.diag.note("a reference to it is returned, but {q.text()} belongs to this function and goes away when it returns")
+            self.ck.diag.help("return an owned value instead (for text: a `string`)")
+        } else {
+            self.ck.diag.note("{q.text()} goes away at the end of its block, but a reference to it is still used after that")
+        }
+    }
+}

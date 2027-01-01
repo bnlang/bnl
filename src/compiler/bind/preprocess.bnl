@@ -1,0 +1,787 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The C preprocessor of `bnl bind` (C11 6.10): #include, #define (object and function
+// macros, #, ##, __VA_ARGS__), #if / #ifdef / #elif / #else / #endif, #undef, #pragma once
+// and #pragma pack (handed to the parser). <system> headers are looked for only in the -I
+// folders: bind reads the library's own headers, and knows the standard types itself.
+
+import alloc.list { List }
+import alloc.map { Map }
+import std.fs
+import app.basic.path
+import core.text
+import app.bind.ctoken { Tok, Names, lexC, C_IDENT, C_NUMBER, C_STRING, C_CHAR, C_PUNCT, C_OTHER, C_PRAGMA, C_END, isDigit }
+
+struct Macro {
+    name: u32
+    isFunction: bool // NAME(params) ...
+    params: u32      // in Pre.params
+    paramCount: u32
+    variadic: bool   // the last parameter is `...` (__VA_ARGS__)
+    body: u32        // in Pre.bodies
+    bodyCount: u32
+    bound: bool      // defined in a file being bound
+}
+
+// A hidden set: `name` and the names of `rest` (0 is the empty set).
+struct Hidden {
+    name: u32
+    rest: u32
+}
+
+// Tokens to read: a list, and tokens put back in front of it (from a macro), last first.
+public struct Source {
+    toks: List[Tok]
+    pos: usize
+    back: List[Tok]
+
+    public function new(toks: List[Tok]): Source { return Source { toks, pos: 0, back: List.new() } }
+
+    function atEnd(self): bool { return self.back.isEmpty() && self.toks.at(self.pos).kind == C_END }
+
+    function next(mut self): Tok {
+        if let t = self.back.pop() { return t }
+        let t = self.toks.at(self.pos)
+        if t.kind != C_END { self.pos += 1 }
+        return t
+    }
+
+    function peek(self): Tok {
+        if let t = self.back.last() { return t }
+        return self.toks.at(self.pos)
+    }
+
+    // Puts `ts` back, to be read next, in order.
+    function unread(mut self, ts: &[]Tok) {
+        var k = ts.len()
+        while k > 0 {
+            k -= 1
+            self.back.push(ts[k])
+        }
+    }
+}
+
+public struct Pre {
+    public names: Names
+    public out: List[Tok]          // the tokens of the program, macros expanded
+    public files: List[string]
+    public bound: List[bool]       // per file: are its declarations bound?
+    public defines: List[u32]      // macros #defined in bound files, in order (names)
+    public warnings: List[string]
+    public includeDirs: List[string]
+    boundDir: string               // files in this folder (or below) are bound
+    macros: Map[u32, u32]          // name → Pre.macroList
+    macroList: List[Macro]
+    params: List[u32]
+    bodies: List[Tok]
+    hidden: List[Hidden]
+    once: List[string]             // files with #pragma once, or included already with a guard
+    conds: List[u32]               // #if nesting: COND_*
+    depth: u32
+
+    public function new(includeDirs: List[string], boundDir: &str): Pre {
+        var p = Pre { names: Names.new(), out: List.new(), files: List.new(), bound: List.new(), defines: List.new(),
+                      warnings: List.new(), includeDirs, boundDir: string.from(boundDir), macros: Map.new(),
+                      macroList: List.new(), params: List.new(), bodies: List.new(), hidden: List.new(),
+                      once: List.new(), conds: List.new(), depth: 0 }
+        p.hidden.push(Hidden { name: 0, rest: 0 })
+        return p
+    }
+
+    // `NAME` or `NAME=VALUE` (as -D gives it), defined before the header is read.
+    public function define(mut self, spec: &str) {
+        var name = string.new()
+        var value = string.from("1")
+        var k: usize = 0
+        while k < spec.len() && spec.bytes()[k] != '=' as u8 {
+            name.pushByte(spec.bytes()[k])
+            k += 1
+        }
+        if k < spec.len() { value = string.from(&spec[k + 1..]) }
+        var src = "#define {name.text()} {value.text()}\n"
+        var toks = lexC(src.bytes(), 0, &mut self.names)
+        var s = Source.new(toks)
+        s.next()
+        self.directive(&mut s)
+    }
+
+    // Reads file `file` (and what it includes) into `out`.
+    public function run(mut self, file: &str) {
+        self.include(file, true)
+        self.out.push(Tok { kind: C_END, name: 0, file: 0, line: 0, bol: true, space: false, hide: 0 })
+    }
+
+    function include(mut self, file: &str, first: bool) {
+        var normal = path.normalize(file)
+        for o in self.once {
+            if o.text() == normal.text() { return }
+        }
+        if self.depth > 100 {
+            self.warn(file, 0, "too many nested #include")
+            return
+        }
+        var data = fs.readBytes(file) or err {
+            self.warn(file, 0, "cannot read it")
+            return
+        }
+        let index = self.files.len() as u32
+        self.files.push(string.from(normal.text()))
+        var dir = path.normalize(self.boundDir.text())
+        let inside = first || (text.startsWith(normal.text(), dir.text()) && normal.len() > dir.len())
+        self.bound.push(inside)
+        var toks = lexC(data.items(), index, &mut self.names)
+        var s = Source.new(toks)
+        let conds = self.conds.len()
+        self.depth += 1
+        self.process(&mut s)
+        self.depth -= 1
+        if self.conds.len() != conds {
+            self.warn(file, 0, "#if without #endif")
+            self.conds.truncate(conds)
+        }
+    }
+
+    // Reads `s` to its end: directives, and the other tokens (macros expanded) into `out`.
+    function process(mut self, s: &mut Source) {
+        while true {
+            if s.back.isEmpty() {
+                let t = s.peek()
+                if t.kind == C_END { return }
+                if t.bol && t.kind == C_PUNCT && self.is(t, "#") {
+                    s.next()
+                    self.directive(s)
+                    continue
+                }
+            }
+            let t = s.next()
+            if t.kind == C_END { return }
+            if !self.active() { continue }
+            if !self.expand(s, t) { self.out.push(t) }
+        }
+    }
+
+    function active(self): bool {
+        for c in self.conds {
+            if c != COND_ON { return false }
+        }
+        return true
+    }
+
+    // ---- directives ----------------------------------------------------------------------
+
+    // After `#`: the directive to the end of its line.
+    function directive(mut self, s: &mut Source) {
+        let first = s.peek()
+        if first.bol || first.kind == C_END { return } // `#` alone
+        var line: List[Tok] = List.new()
+        while true {
+            let t = s.peek()
+            if t.kind == C_END || (t.bol && line.len() > 0) { break }
+            line.push(s.next())
+        }
+        var wordText = string.from(self.names.text(line.at(0).name))
+        let word = wordText.text()
+        let rest = &line.items()[1..]
+        let on = self.active()
+        if word == "if" || word == "ifdef" || word == "ifndef" {
+            if !on {
+                self.conds.push(COND_DEAD)
+                return
+            }
+            var yes = false
+            if word == "if" {
+                yes = self.evaluate(rest) != 0
+            } else if rest.len() > 0 {
+                yes = self.macros.has(rest[0].name) == (word == "ifdef")
+            }
+            self.conds.push(if yes { COND_ON } else { COND_WAIT })
+        } else if word == "elif" || word == "elifdef" || word == "elifndef" {
+            var c = COND_DEAD
+            if let last = self.conds.pop() { c = last } else { return }
+            if c == COND_WAIT && self.active() {
+                var yes = false
+                if word == "elif" { yes = self.evaluate(rest) != 0 } else if rest.len() > 0 { yes = self.macros.has(rest[0].name) == (word == "elifdef") }
+                self.conds.push(if yes { COND_ON } else { COND_WAIT })
+            } else {
+                self.conds.push(if c == COND_DEAD { COND_DEAD } else { COND_DONE })
+            }
+        } else if word == "else" {
+            var c = COND_DEAD
+            if let last = self.conds.pop() { c = last } else { return }
+            self.conds.push(if c == COND_WAIT { COND_ON } else if c == COND_DEAD { COND_DEAD } else { COND_DONE })
+        } else if word == "endif" {
+            self.conds.pop()
+        } else if !on {
+            return
+        } else if word == "define" {
+            self.defineMacro(rest)
+        } else if word == "undef" {
+            if rest.len() > 0 { self.macros.remove(rest[0].name) }
+        } else if word == "include" || word == "include_next" || word == "import" {
+            self.includeLine(rest, first)
+        } else if word == "pragma" {
+            if rest.len() > 0 && self.is(rest[0], "once") {
+                let f = &self.files.items()[first.file as usize]
+                self.once.push(string.from(f.text()))
+            } else if rest.len() > 0 && self.is(rest[0], "pack") {
+                var t = string.new()
+                for k in rest { t.push(self.names.text(k.name)) }
+                let id = self.names.id(t.text())
+                self.out.push(Tok { kind: C_PRAGMA, name: id, file: first.file, line: first.line, bol: true, space: false, hide: 0 })
+            }
+        } else if word == "error" {
+            var t = string.new()
+            for k in rest {
+                if k.space { t.push(" ") }
+                t.push(self.names.text(k.name))
+            }
+            let f = &self.files.items()[first.file as usize]
+            self.warn(f.text(), first.line, "#error {t.text()}")
+        }
+        // #line, #warning, #ident and others: nothing to do
+    }
+
+    function defineMacro(mut self, rest: &[]Tok) {
+        if rest.len() == 0 || rest[0].kind != C_IDENT { return }
+        let name = rest[0].name
+        var m = Macro { name, isFunction: false, params: self.params.len() as u32, paramCount: 0, variadic: false,
+                        body: 0, bodyCount: 0, bound: false }
+        var k: usize = 1
+        // NAME( right after the name: a function macro
+        if k < rest.len() && self.is(rest[k], "(") && !rest[k].space {
+            m.isFunction = true
+            k += 1
+            while k < rest.len() && !self.is(rest[k], ")") {
+                if self.is(rest[k], "...") {
+                    m.variadic = true
+                    let va = self.names.id("__VA_ARGS__")
+                    self.params.push(va)
+                    m.paramCount += 1
+                } else if rest[k].kind == C_IDENT {
+                    self.params.push(rest[k].name)
+                    m.paramCount += 1
+                    if k + 1 < rest.len() && self.is(rest[k + 1], "...") { // NAME... (GNU)
+                        m.variadic = true
+                        k += 1
+                    }
+                }
+                k += 1
+            }
+            k += 1
+        }
+        m.body = self.bodies.len() as u32
+        while k < rest.len() {
+            self.bodies.push(rest[k])
+            m.bodyCount += 1
+            k += 1
+        }
+        if self.bound.len() > 0 && rest[0].file < self.bound.len() as u32 {
+            m.bound = self.bound.at(rest[0].file as usize)
+        }
+        let index = self.macroList.len() as u32
+        self.macroList.push(m)
+        self.macros.set(name, index)
+        if m.bound && !m.isFunction {
+            var seen = false
+            for d in self.defines {
+                if d == name { seen = true }
+            }
+            if !seen { self.defines.push(name) }
+        }
+    }
+
+    function includeLine(mut self, rest: &[]Tok, at: Tok) {
+        var toks: List[Tok] = List.new()
+        toks.pushAll(rest)
+        toks.push(Tok { kind: C_END, name: 0, file: at.file, line: at.line, bol: true, space: false, hide: 0 })
+        // #include MACRO: expanded first
+        var line = if rest.len() > 0 && rest[0].kind == C_IDENT { self.expandAll(toks) } else { toks }
+        if line.len() == 0 { return }
+        var file = string.new()
+        var angle = false
+        let t0 = line.at(0)
+        if t0.kind == C_STRING {
+            let q = self.names.text(t0.name)
+            file.push(&q[1..q.len() - 1])
+        } else if self.is(t0, "<") {
+            angle = true
+            var k: usize = 1
+            while k < line.len() && line.at(k).kind != C_END && !self.is(line.at(k), ">") {
+                file.push(self.names.text(line.at(k).name))
+                k += 1
+            }
+        } else {
+            return
+        }
+        var found = string.new()
+        if !angle {
+            let here = &self.files.items()[at.file as usize]
+            var candidate = path.join(path.parent(here.text()), file.text())
+            if fs.isFile(candidate.text()) { found = candidate }
+        }
+        if found.isEmpty() {
+            for d in self.includeDirs {
+                var candidate = path.join(d.text(), file.text())
+                if found.isEmpty() && fs.isFile(candidate.text()) { found = candidate }
+            }
+        }
+        if found.isEmpty() {
+            if !angle {
+                let here = &self.files.items()[at.file as usize]
+                self.warn(here.text(), at.line, "#include \"{file.text()}\" not found (give its folder with -I)")
+            }
+            return
+        }
+        self.include(found.text(), false)
+    }
+
+    // ---- macros ---------------------------------------------------------------------------
+
+    // If `t` is a macro (that may expand here), puts what it gives back into `s`.
+    function expand(mut self, s: &mut Source, t: Tok): bool {
+        if t.kind != C_IDENT { return false }
+        var mi: u32 = 0
+        if let found = self.macros.get(t.name) { mi = found } else { return false }
+        let m = self.macroList.at(mi as usize)
+        if self.isHidden(t.hide, t.name) { return false }
+        let hide = self.hide(t.hide, t.name)
+        if !m.isFunction {
+            var body: List[Tok] = List.new()
+            body.pushAll(&self.bodies.items()[m.body as usize..(m.body + m.bodyCount) as usize])
+            var result = self.substitute(&m, body.items(), &[], &[], t, hide)
+            s.unread(result.items())
+            return true
+        }
+        // NAME(args): the arguments, split at commas outside parentheses
+        if !self.is(s.peek(), "(") { return false }
+        s.next()
+        var args: List[Tok] = List.new()     // the arguments' tokens, one after another
+        var starts: List[u32] = List.new()   // where each argument starts (and the end)
+        starts.push(0)
+        var depth = 0
+        while true {
+            let a = s.next()
+            if a.kind == C_END { return true } // unfinished: dropped
+            if depth == 0 && self.is(a, ")") { break }
+            if self.is(a, "(") { depth += 1 }
+            if self.is(a, ")") { depth -= 1 }
+            if depth == 0 && self.is(a, ",") && !(m.variadic && starts.len() as u32 >= m.paramCount) {
+                starts.push(args.len() as u32)
+                continue
+            }
+            args.push(a)
+        }
+        starts.push(args.len() as u32)
+        var body: List[Tok] = List.new()
+        body.pushAll(&self.bodies.items()[m.body as usize..(m.body + m.bodyCount) as usize])
+        var result = self.substitute(&m, body.items(), args.items(), starts.items(), t, hide)
+        s.unread(result.items())
+        return true
+    }
+
+    // A macro's body with its parameters replaced (#, ##), every token marked as coming
+    // from `at` and hidden from `hide`.
+    function substitute(mut self, m: &Macro, body: &[]Tok, args: &[]Tok, starts: &[]u32, at: Tok, hide: u32): List[Tok] {
+        var out: List[Tok] = List.new()
+        var k: usize = 0
+        while k < body.len() {
+            let t = body[k]
+            // #param: the argument as a string
+            if m.isFunction && self.is(t, "#") && k + 1 < body.len() {
+                let p = self.paramIndex(m, body[k + 1])
+                if p >= 0 {
+                    var str = string.from("\"")
+                    for i in starts[p as usize]..starts[p as usize + 1] {
+                        let a = args[i as usize]
+                        if a.space && i > starts[p as usize] { str.push(" ") }
+                        let txt = self.names.text(a.name)
+                        if a.kind == C_STRING || a.kind == C_CHAR {
+                            for c in txt.bytes() {
+                                if c == '"' as u8 || c == '\\' as u8 { str.push("\\") }
+                                str.pushByte(c)
+                            }
+                        } else {
+                            str.push(txt)
+                        }
+                    }
+                    str.push("\"")
+                    out.push(Tok { kind: C_STRING, name: self.names.id(str.text()), file: at.file, line: at.line,
+                                   bol: false, space: t.space, hide })
+                    k += 2
+                    continue
+                }
+            }
+            // a ## b: one token made of both
+            if self.is(t, "##") && !out.isEmpty() && k + 1 < body.len() {
+                let right = body[k + 1]
+                var rightToks: List[Tok] = List.new()
+                let p = if m.isFunction { self.paramIndex(m, right) } else { -1 }
+                if p >= 0 {
+                    for i in starts[p as usize]..starts[p as usize + 1] { rightToks.push(args[i as usize]) }
+                } else {
+                    rightToks.push(right)
+                }
+                // `, ## __VA_ARGS__` with no arguments: the comma goes too
+                if rightToks.isEmpty() {
+                    if let last = out.last() {
+                        if self.is(last, ",") && self.names.text(right.name) == "__VA_ARGS__" { out.pop() }
+                    }
+                    k += 2
+                    continue
+                }
+                var left = body[k]
+                if let l = out.pop() { left = l }
+                var joined = string.from(self.names.text(left.name))
+                joined.push(self.names.text(rightToks.at(0).name))
+                var lexed = lexC(joined.bytes(), at.file, &mut self.names)
+                for i in 0..lexed.len() {
+                    var n = lexed.at(i)
+                    if n.kind == C_END { break }
+                    n.file = at.file
+                    n.line = at.line
+                    n.hide = hide
+                    n.space = left.space && i == 0
+                    out.push(n)
+                }
+                for i in 1..rightToks.len() {
+                    var n = rightToks.at(i)
+                    n.file = at.file
+                    n.line = at.line
+                    n.hide = self.union(n.hide, hide)
+                    out.push(n)
+                }
+                k += 2
+                continue
+            }
+            let p = if m.isFunction { self.paramIndex(m, t) } else { -1 }
+            if p >= 0 {
+                let pasted = k + 1 < body.len() && self.is(body[k + 1], "##")
+                var arg: List[Tok] = List.new()
+                for i in starts[p as usize]..starts[p as usize + 1] { arg.push(args[i as usize]) }
+                var expanded = if pasted { arg } else {
+                    arg.push(Tok { kind: C_END, name: 0, file: at.file, line: at.line, bol: true, space: false, hide: 0 })
+                    self.expandAll(arg)
+                }
+                for i in 0..expanded.len() {
+                    var n = expanded.at(i)
+                    n.file = at.file
+                    n.line = at.line
+                    n.hide = self.union(n.hide, hide)
+                    if i == 0 { n.space = t.space }
+                    out.push(n)
+                }
+                k += 1
+                continue
+            }
+            var n = t
+            n.file = at.file
+            n.line = at.line
+            n.bol = false
+            n.hide = self.union(n.hide, hide)
+            out.push(n)
+            k += 1
+        }
+        if !out.isEmpty() {
+            var first = out.at(0)
+            first.space = at.space
+            out.set(0, first)
+        }
+        return out
+    }
+
+    function paramIndex(self, m: &Macro, t: Tok): i32 {
+        if t.kind != C_IDENT { return -1 }
+        for i in 0..m.paramCount {
+            if self.params.at((m.params + i) as usize) == t.name { return i as i32 }
+        }
+        return -1
+    }
+
+    // `toks` (ending with C_END) with every macro expanded.
+    public function expandAll(mut self, toks: List[Tok]): List[Tok] {
+        var s = Source.new(toks)
+        var out: List[Tok] = List.new()
+        while true {
+            let t = s.next()
+            if t.kind == C_END { break }
+            if !self.expand(&mut s, t) { out.push(t) }
+        }
+        return out
+    }
+
+    // The tokens of macro `name` (an object macro), expanded; empty if there is none.
+    public function macroValue(mut self, name: u32): List[Tok] {
+        var toks: List[Tok] = List.new()
+        var mi: u32 = 0
+        if let found = self.macros.get(name) { mi = found } else { return toks }
+        let m = self.macroList.at(mi as usize)
+        if m.isFunction { return toks }
+        let at = Tok { kind: C_IDENT, name, file: 0, line: 0, bol: false, space: false, hide: 0 }
+        toks.push(at)
+        toks.push(Tok { kind: C_END, name: 0, file: 0, line: 0, bol: true, space: false, hide: 0 })
+        return self.expandAll(toks)
+    }
+
+    public function isMacro(self, name: u32): bool { return self.macros.has(name) }
+
+    function hide(mut self, set: u32, name: u32): u32 {
+        if self.isHidden(set, name) { return set }
+        self.hidden.push(Hidden { name, rest: set })
+        return (self.hidden.len() - 1) as u32
+    }
+
+    function union(mut self, a: u32, b: u32): u32 {
+        var out = a
+        var k = b
+        while k != 0 {
+            let h = self.hidden.at(k as usize)
+            out = self.hide(out, h.name)
+            k = h.rest
+        }
+        return out
+    }
+
+    function isHidden(self, set: u32, name: u32): bool {
+        var k = set
+        while k != 0 {
+            let h = self.hidden.at(k as usize)
+            if h.name == name { return true }
+            k = h.rest
+        }
+        return false
+    }
+
+    // ---- #if ------------------------------------------------------------------------------
+
+    // The value of an #if line: `defined X` first, then macros, then the rest are 0.
+    function evaluate(mut self, line: &[]Tok): i64 {
+        var toks: List[Tok] = List.new()
+        var k: usize = 0
+        while k < line.len() {
+            let t = line[k]
+            let word = if t.kind == C_IDENT { self.names.text(t.name) } else { "" }
+            if word == "defined" {
+                var paren = k + 1 < line.len() && self.is(line[k + 1], "(")
+                let n = k + if paren { 2 } else { 1 }
+                var yes = false
+                if n < line.len() { yes = self.macros.has(line[n].name) }
+                toks.push(self.number(if yes { "1" } else { "0" }, t))
+                k = n + if paren { 2 } else { 1 }
+                continue
+            }
+            if text.startsWith(word, "__has_") && k + 1 < line.len() && self.is(line[k + 1], "(") {
+                var depth = 0
+                k += 1
+                while k < line.len() {
+                    if self.is(line[k], "(") { depth += 1 }
+                    if self.is(line[k], ")") {
+                        depth -= 1
+                        if depth == 0 { break }
+                    }
+                    k += 1
+                }
+                toks.push(self.number("0", t))
+                k += 1
+                continue
+            }
+            toks.push(t)
+            k += 1
+        }
+        toks.push(Tok { kind: C_END, name: 0, file: 0, line: 0, bol: true, space: false, hide: 0 })
+        var expanded = self.expandAll(toks)
+        var e = Eval { pre: self, toks: expanded.items(), pos: 0 }
+        return e.conditional()
+    }
+
+    function number(mut self, n: &str, at: Tok): Tok {
+        return Tok { kind: C_NUMBER, name: self.names.id(n), file: at.file, line: at.line, bol: false, space: true, hide: 0 }
+    }
+
+    public function is(self, t: Tok, s: &str): bool {
+        return (t.kind == C_PUNCT || t.kind == C_IDENT) && self.names.text(t.name) == s
+    }
+
+    function warn(mut self, file: &str, line: u32, message: &str) {
+        if line > 0 { self.warnings.push("{file}:{line}: {message}") } else { self.warnings.push("{file}: {message}") }
+    }
+}
+
+const COND_ON: u32 = 0    // taken
+const COND_WAIT: u32 = 1  // not yet: an #elif or #else may be
+const COND_DONE: u32 = 2  // taken before: the rest are not
+const COND_DEAD: u32 = 3  // inside a part not taken
+
+// An #if expression (C's integer constant expressions; names left are 0).
+struct Eval {
+    pre: &Pre
+    toks: &[]Tok
+    pos: usize
+
+    function peekIs(self, s: &str): bool {
+        if self.pos >= self.toks.len() { return false }
+        return self.pre.is(self.toks[self.pos], s)
+    }
+
+    function take(mut self, s: &str): bool {
+        if self.peekIs(s) {
+            self.pos += 1
+            return true
+        }
+        return false
+    }
+
+    function conditional(mut self): i64 {
+        let c = self.binary(0)
+        if self.take("?") {
+            let a = self.conditional()
+            self.take(":")
+            let b = self.conditional()
+            return if c != 0 { a } else { b }
+        }
+        return c
+    }
+
+    function binary(mut self, level: u32): i64 {
+        if level >= 10 { return self.unary() }
+        var v = self.binary(level + 1)
+        while self.pos < self.toks.len() {
+            let t = self.toks[self.pos]
+            if t.kind != C_PUNCT { break }
+            if levelOf(self.pre.names.text(t.name)) != level { break }
+            self.pos += 1
+            let r = self.binary(level + 1)
+            v = applyBinary(self.pre.names.text(t.name), v, r) // read again: reading on adds names
+        }
+        return v
+    }
+
+    function unary(mut self): i64 {
+        if self.take("-") { return 0 - self.unary() }
+        if self.take("+") { return self.unary() }
+        if self.take("!") { return if self.unary() == 0 { 1 } else { 0 } }
+        if self.take("~") { return self.unary() ^ -1 }
+        if self.take("(") {
+            let v = self.conditional()
+            self.take(")")
+            return v
+        }
+        if self.pos >= self.toks.len() { return 0 }
+        let t = self.toks[self.pos]
+        self.pos += 1
+        if t.kind == C_NUMBER { return parseCInt(self.pre.names.text(t.name)) }
+        if t.kind == C_CHAR { return charValue(self.pre.names.text(t.name)) }
+        return 0 // a name that is no macro
+    }
+}
+
+// The binary operators, loosest first: || && | ^ & (== !=) (< > <= >=) (<< >>) (+ -) (* / %).
+public function levelOf(op: &str): u32 {
+    if op == "||" { return 0 }
+    if op == "&&" { return 1 }
+    if op == "|" { return 2 }
+    if op == "^" { return 3 }
+    if op == "&" { return 4 }
+    if op == "==" || op == "!=" { return 5 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" { return 6 }
+    if op == "<<" || op == ">>" { return 7 }
+    if op == "+" || op == "-" { return 8 }
+    if op == "*" || op == "/" || op == "%" { return 9 }
+    return 99
+}
+
+public function applyBinary(op: &str, a: i64, b: i64): i64 {
+    if op == "||" { return if a != 0 || b != 0 { 1 } else { 0 } }
+    if op == "&&" { return if a != 0 && b != 0 { 1 } else { 0 } }
+    if op == "|" { return a | b }
+    if op == "^" { return a ^ b }
+    if op == "&" { return a & b }
+    if op == "==" { return if a == b { 1 } else { 0 } }
+    if op == "!=" { return if a != b { 1 } else { 0 } }
+    if op == "<" { return if a < b { 1 } else { 0 } }
+    if op == ">" { return if a > b { 1 } else { 0 } }
+    if op == "<=" { return if a <= b { 1 } else { 0 } }
+    if op == ">=" { return if a >= b { 1 } else { 0 } }
+    if op == "<<" { return if b >= 0 && b < 64 { ((a as u64) << (b as u64)) as i64 } else { 0 } }
+    if op == ">>" { return if b >= 0 && b < 64 { a >> b } else { 0 } }
+    if op == "+" { return ((a as u64) + (b as u64)) as i64 }
+    if op == "-" { return ((a as u64) - (b as u64)) as i64 }
+    if op == "*" { return ((a as u64) * (b as u64)) as i64 }
+    if op == "/" { return if b == 0 || (b == -1 && a == MIN_I64) { 0 } else { a / b } }
+    if op == "%" { return if b == 0 || b == -1 { 0 } else { a % b } }
+    return 0
+}
+
+const MIN_I64: i64 = -9223372036854775807 - 1
+
+// A C integer literal: 12, 0x1F, 017, 0b101, with suffixes (u, l, ll) and ' separators.
+public function parseCInt(s: &str): i64 {
+    var v: u64 = 0
+    var base: u64 = 10
+    var k: usize = 0
+    let b = s.bytes()
+    if b.len() > 1 && b[0] == '0' as u8 && (b[1] == 'x' as u8 || b[1] == 'X' as u8) {
+        base = 16
+        k = 2
+    } else if b.len() > 1 && b[0] == '0' as u8 && (b[1] == 'b' as u8 || b[1] == 'B' as u8) {
+        base = 2
+        k = 2
+    } else if b.len() > 1 && b[0] == '0' as u8 {
+        base = 8
+        k = 1
+    }
+    while k < b.len() {
+        let c = b[k]
+        var d: u64 = 99
+        if isDigit(c) { d = (c - '0' as u8) as u64 } else if c >= 'a' as u8 && c <= 'f' as u8 { d = (c - 'a' as u8) as u64 + 10 } else if c >= 'A' as u8 && c <= 'F' as u8 { d = (c - 'A' as u8) as u64 + 10 }
+        if c == '\'' as u8 {
+            k += 1
+            continue
+        }
+        if d >= base { break } // a suffix
+        v = v * base + d
+        k += 1
+    }
+    return v as i64
+}
+
+// A character literal's value: 'a', '\n', '\x41', '\0'.
+public function charValue(s: &str): i64 {
+    let b = s.bytes()
+    var k: usize = 0
+    while k < b.len() && b[k] != '\'' as u8 { k += 1 }
+    k += 1
+    if k >= b.len() { return 0 }
+    if b[k] != '\\' as u8 { return b[k] as i64 }
+    k += 1
+    if k >= b.len() { return 0 }
+    let c = b[k]
+    if c == 'n' as u8 { return 10 }
+    if c == 't' as u8 { return 9 }
+    if c == 'r' as u8 { return 13 }
+    if c == 'a' as u8 { return 7 }
+    if c == 'b' as u8 { return 8 }
+    if c == 'f' as u8 { return 12 }
+    if c == 'v' as u8 { return 11 }
+    if c == 'x' as u8 {
+        var v: i64 = 0
+        k += 1
+        while k < b.len() && b[k] != '\'' as u8 {
+            let d = b[k]
+            let n = if isDigit(d) { (d - '0' as u8) as i64 } else if d >= 'a' as u8 && d <= 'f' as u8 { (d - 'a' as u8) as i64 + 10 } else if d >= 'A' as u8 && d <= 'F' as u8 { (d - 'A' as u8) as i64 + 10 } else { 0 }
+            v = v * 16 + n
+            k += 1
+        }
+        return v
+    }
+    if isDigit(c) {
+        var v: i64 = 0
+        while k < b.len() && isDigit(b[k]) {
+            v = v * 8 + (b[k] - '0' as u8) as i64
+            k += 1
+        }
+        return v
+    }
+    return c as i64
+}
+

@@ -1,0 +1,65 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// shared[T]: one value on the heap with several owners. `share()` makes another owner of
+// the same value; the value is cleaned up when the last owner goes away (reference
+// counting, for one thread). The value can be read by every owner, not changed.
+//
+//     import alloc.shared { shared }
+//     let a = shared.new(string.from("config"))
+//     let b = a.share()
+//     println(b.get().text())   // both a and b see the same text
+//     println("{a.owners()}")   // 2
+
+import core.mem { sizeOf, alignOf }
+import alloc.heap
+
+@notSend // its count of owners is not atomic: one thread only
+public struct shared[T] {
+    count: *mut usize // how many owners there are (a block of its own)
+    value: *mut T
+
+    // The first owner of `value`.
+    public function new(value: T): shared[T] {
+        unsafe {
+            let n = heap.allocate(sizeOf[usize](), alignOf[usize]()) as *mut usize
+            *n = 1
+            let p = heap.allocate(sizeOf[T](), alignOf[T]()) as *mut T
+            *p = value
+            return shared { count: n, value: p }
+        }
+    }
+
+    // Another owner of the same value.
+    public function share(self): shared[T] {
+        unsafe { *self.count += 1 }
+        return shared { count: self.count, value: self.value }
+    }
+
+    // The value, borrowed.
+    public function get(self): &T {
+        unsafe { return &*self.value }
+    }
+
+    // How many owners the value has.
+    public function owners(self): usize {
+        unsafe { return *self.count }
+    }
+
+    function drop(mut self) {
+        unsafe {
+            *self.count -= 1
+            if *self.count == 0 {
+                let at = self.value
+            let v = *at // taken out: cleaned up here
+                heap.release(self.value as *mut u8, sizeOf[T](), alignOf[T]())
+                heap.release(self.count as *mut u8, sizeOf[usize](), alignOf[usize]())
+            }
+        }
+    }
+}
+
+// "{s}": the value shared.
+implement[T: Display] Display for shared[T] {
+    function format(self, out: &mut string) { self.get().format(out) }
+}

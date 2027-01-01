@@ -1,0 +1,24 @@
+// exit: 0
+// The groundwork that needs no operating system, on a microcontroller: core.bytes, core.io
+// (Buffer, BufferedReader), core.encoding, core.bits and error kinds.
+import alloc.list { List }
+import core.bytes { Buffer }
+import core.bytes
+import core.io { BufferedReader, readExact }
+import core.encoding
+import core.bits
+
+function main(): ! {
+    var out: List[u8] = List.new()
+    bytes.pushU32Be(&mut out, 0xC0A80001)
+    println("{encoding.toHex(out.items())} {bytes.u32Be(out.items(), 0) == 0xC0A80001}")
+    println("{encoding.toBase64("foobar".bytes())}")
+    let back = encoding.fromBase64("Zm9vYmE=")?
+    println("{back.len()} {bits.rotateLeft32(0x80000001, 1)} {bits.countOnes32(255)}")
+    var lines = BufferedReader.withSize(Buffer.from("one\r\ntwo\n".bytes()), 3)
+    var line = string.new()
+    while lines.readLine(&mut line)? { println("[{line}]") }
+    var b = Buffer.from("ab".bytes())
+    var three: [3]u8 = [0; 3]
+    readExact(&mut b, &mut three) or err { println("{err.kind}") }
+}

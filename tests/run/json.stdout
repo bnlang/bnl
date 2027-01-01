@@ -1,0 +1,24 @@
+{
+  "name": "bnl",
+  "version": 2,
+  "tags": [
+    "fast",
+    "safe"
+  ],
+  "limits": {
+    "min": -5,
+    "max": 40,
+    "empty": [],
+    "none": null
+  },
+  "ok": true
+}
+nodes: 12, sum of numbers: 37
+limits.max = "max": 40
+no member `missing`
+[1, 2,]  -> error: unexpected character at 6
+{"a" 1}  -> error: unexpected character at 5
+"open  -> error: the string at 0 is not closed
+[1] x  -> error: extra text at 4
+[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]  -> error: nested too deeply
+tru  -> error: unexpected character at 0

@@ -1,0 +1,389 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Error messages: `error: ...`, the place (file:line:column) with its source line underlined,
+// then notes and help. `diag.error(..)` starts one; `label`, `note`, `help` and `mark` add to
+// it; `flush()` prints what is left. Between `hold()` and `release()`, messages come out in
+// source order. With `json` (for editors), each message is one line of JSON.
+
+import alloc.list { List }
+import core.text
+import app.basic.source { SourceMap }
+import app.basic.utf8 { displayWidth }
+
+public enum Level { Error, Warning, Note, Help }
+
+const RESET = "\u{1b}[0m"
+const BOLD = "\u{1b}[1m"
+const RED = "\u{1b}[1;31m"
+const YELLOW = "\u{1b}[1;33m"
+const BLUE = "\u{1b}[1;34m"
+const CYAN = "\u{1b}[1;36m"
+
+function levelName(l: Level): &str {
+    return match l {
+        Level.Error => "error",
+        Level.Warning => "warning",
+        Level.Note => "note",
+        Level.Help => "help",
+    }
+}
+
+function levelColor(l: Level): &str {
+    return match l {
+        Level.Error => RED,
+        Level.Warning => YELLOW,
+        Level.Note | Level.Help => CYAN,
+    }
+}
+
+struct Note {
+    level: Level
+    text: string
+}
+
+// Another place a message points at (in the same file as the message).
+struct Mark {
+    lo: u32
+    hi: u32
+    text: string
+}
+
+struct Diagnostic {
+    level: Level
+    message: string
+    hasSpan: bool
+    lo: u32
+    hi: u32
+    label: string // the text next to the ^^^ marker
+    marks: List[Mark]
+    notes: List[Note]
+
+}
+
+public struct Diagnostics {
+    public sources: SourceMap // the files read (their text, for showing lines)
+    color: bool
+    pending: List[Diagnostic] // started but not printed yet (at most one)
+    held: List[Diagnostic]    // finished while holding
+    holding: bool
+    public errors: u32
+    public warnings: u32
+    public json: bool // one line of JSON per message (for editors)
+    public libraryFolder: string // set: library files are shown as files of this folder
+
+    public function new(color: bool): Diagnostics {
+        return Diagnostics {
+            sources: SourceMap.new(), color, pending: List.new(), held: List.new(), holding: false, errors: 0, warnings: 0, json: false,
+            libraryFolder: string.new(),
+        }
+    }
+
+    // A file's name as shown: "<bnl>/library/std/fs.bnl" (app.resolve.load's LIBRARY_PREFIX),
+    // or that file in libraryFolder.
+    function shownName(self, file: usize): string {
+        let name = self.sources.files.items()[file].name.text()
+        let prefix = "<bnl>/library/"
+        if !self.libraryFolder.isEmpty() && text.startsWith(name, prefix) {
+            return string.from("{self.libraryFolder.text()}/{&name[prefix.len()..]}")
+        }
+        return string.from(name)
+    }
+
+    public function error(mut self, lo: u32, hi: u32, message: &str) {
+        self.start(Level.Error, true, lo, hi, message)
+    }
+
+    public function warning(mut self, lo: u32, hi: u32, message: &str) {
+        self.start(Level.Warning, true, lo, hi, message)
+    }
+
+    // An error that is not about a place in the source.
+    public function errorHere(mut self, message: &str) {
+        self.start(Level.Error, false, 0, 0, message)
+    }
+
+    public function label(mut self, text: &str) {
+        let n = self.pending.len()
+        if n == 0 { return }
+        let d = &mut self.pending.itemsMut()[n - 1]
+        d.label.clear()
+        d.label.push(text)
+    }
+
+    // Underlines another place (`---`) with a text, under the message started last.
+    public function mark(mut self, lo: u32, hi: u32, text: &str) {
+        let n = self.pending.len()
+        if n == 0 { return }
+        let d = &mut self.pending.itemsMut()[n - 1]
+        d.marks.push(Mark { lo, hi, text: string.from(text) })
+    }
+
+    public function note(mut self, text: &str) { self.addNote(Level.Note, text) }
+    public function help(mut self, text: &str) { self.addNote(Level.Help, text) }
+
+    // Prints the messages that are not printed yet (keeps them while holding).
+    public function flush(mut self) {
+        while self.pending.len() > 0 {
+            var d = self.pending.remove(0)
+            if self.holding {
+                self.held.push(d)
+                continue
+            }
+            self.print(&d)
+        }
+    }
+
+    // Keeps the next messages until `release()`.
+    public function hold(mut self) {
+        self.flush()
+        self.holding = true
+    }
+
+    // Prints the kept messages sorted by position (those without one last; the same
+    // position: in the order found).
+    public function release(mut self) {
+        self.flush()
+        self.holding = false
+        var order: List[usize] = List.new()
+        for i in 0..self.held.len() {
+            var at = order.len()
+            while at > 0 && self.before(i, order.at(at - 1)) { at -= 1 }
+            order.insert(at, i)
+        }
+        for i in order { self.print(&self.held.items()[i]) }
+        self.held.clear()
+    }
+
+    function before(self, a: usize, b: usize): bool {
+        let x = &self.held.items()[a]
+        let y = &self.held.items()[b]
+        if x.hasSpan != y.hasSpan { return x.hasSpan }
+        return x.hasSpan && x.lo < y.lo
+    }
+
+    // Prints what is still kept or pending (at the end of a command).
+    public function finish(mut self) {
+        if self.holding { self.release() }
+        self.flush()
+    }
+
+    function start(mut self, level: Level, hasSpan: bool, lo: u32, hi: u32, message: &str) {
+        self.flush()
+        if level == Level.Error { self.errors += 1 }
+        if level == Level.Warning { self.warnings += 1 }
+        self.pending.push(Diagnostic {
+            level, message: string.from(message), hasSpan, lo, hi, label: string.new(), marks: List.new(), notes: List.new(),
+        })
+    }
+
+    function addNote(mut self, level: Level, text: &str) {
+        let n = self.pending.len()
+        if n == 0 { return }
+        let d = &mut self.pending.itemsMut()[n - 1]
+        d.notes.push(Note { level, text: string.from(text) })
+    }
+
+    function paint(self, out: &mut string, code: &str) {
+        if self.color { out.push(code) }
+    }
+
+    function print(self, d: &Diagnostic) {
+        if self.json {
+            self.printJson(d)
+            return
+        }
+        var out = string.new()
+        self.paint(&mut out, levelColor(d.level))
+        out.push(levelName(d.level))
+        self.paint(&mut out, RESET)
+        self.paint(&mut out, BOLD)
+        out.push(": ")
+        out.push(d.message.text())
+        self.paint(&mut out, RESET)
+        out.push("\n")
+
+        var pad: usize = 2
+        if d.hasSpan {
+            if let lc = self.sources.lookup(d.lo) {
+                var widest = lc.line
+                for m in d.marks {
+                    if let mc = self.sources.lookup(m.lo) {
+                        if mc.line > widest { widest = mc.line }
+                    }
+                }
+                let lineNo = "{widest}"
+                pad = lineNo.len() + 1
+
+                spaces(&mut out, pad - 1)
+                self.paint(&mut out, BLUE)
+                out.push("--> ")
+                self.paint(&mut out, RESET)
+                out.push("{self.shownName(lc.file).text()}:{lc.line}:{lc.col}\n")
+
+                spaces(&mut out, pad)
+                self.paint(&mut out, BLUE)
+                out.push("|")
+                self.paint(&mut out, RESET)
+                out.push("\n")
+
+                // The lines, in source order: the message's place (^^^) and its marks (---).
+                var order: List[usize] = List.new() // 0: the message's place; k: mark k - 1
+                for k in 0..d.marks.len() + 1 {
+                    let lo = if k == 0 { d.lo } else { d.marks.items()[k - 1].lo }
+                    var at = order.len()
+                    while at > 0 {
+                        let o = order.at(at - 1)
+                        let olo = if o == 0 { d.lo } else { d.marks.items()[o - 1].lo }
+                        if olo <= lo { break }
+                        at -= 1
+                    }
+                    order.insert(at, k)
+                }
+                for k in order {
+                    if k == 0 {
+                        self.snippet(&mut out, pad, d.lo, d.hi, "^", levelColor(d.level), d.label.text())
+                    } else {
+                        let m = &d.marks.items()[k - 1]
+                        self.snippet(&mut out, pad, m.lo, m.hi, "-", BLUE, m.text.text())
+                    }
+                }
+            }
+        }
+
+        for n in d.notes {
+            spaces(&mut out, pad)
+            self.paint(&mut out, BLUE)
+            out.push("= ")
+            self.paint(&mut out, RESET)
+            self.paint(&mut out, BOLD)
+            out.push(levelName(n.level))
+            self.paint(&mut out, RESET)
+            out.push(": ")
+            out.push(n.text.text())
+            out.push("\n")
+        }
+        out.push("\n")
+        eprint(out.text())
+    }
+
+    function printJson(self, d: &Diagnostic) {
+        var out = string.new()
+        out.push("{{\"level\":\"{levelName(d.level)}\",\"message\":")
+        jsonText(&mut out, d.message.text())
+        if d.hasSpan {
+            if let lc = self.sources.lookup(d.lo) {
+                out.push(",\"file\":")
+                jsonText(&mut out, self.shownName(lc.file).text())
+                self.jsonPlace(&mut out, d.lo, d.hi)
+            }
+        }
+        if !d.label.isEmpty() {
+            out.push(",\"label\":")
+            jsonText(&mut out, d.label.text())
+        }
+        out.push(",\"notes\":[")
+        for i, n in d.notes.items() {
+            if i > 0 { out.push(",") }
+            var t = "{levelName(n.level)}: {n.text}"
+            jsonText(&mut out, t.text())
+        }
+        out.push("],\"marks\":[")
+        for i, m in d.marks.items() {
+            if i > 0 { out.push(",") }
+            out.push("{{\"text\":")
+            jsonText(&mut out, m.text.text())
+            self.jsonPlace(&mut out, m.lo, m.hi)
+            out.push("}}")
+        }
+        out.push("]}}\n")
+        eprint(out.text())
+    }
+
+    // ,"line":..,"column":..,"endLine":..,"endColumn":.. (1-based, in UTF-16 units; the end
+    // is just after)
+    function jsonPlace(self, out: &mut string, lo: u32, hi: u32) {
+        if let a = self.sources.lookup(lo) {
+            var b = a
+            if hi > lo {
+                if let e = self.sources.lookup(hi) { b = e }
+            }
+            let col = self.sources.utf16Column(lo) // as editors count
+            let end = if hi > lo { self.sources.utf16Column(hi) } else { col }
+            let endCol = if b.line == a.line && end <= col { col + 1 } else { end }
+            out.push(",\"line\":{a.line},\"column\":{col},\"endLine\":{b.line},\"endColumn\":{endCol}")
+        }
+    }
+
+    // One source line, then a line underlining lo..hi with `marker` and the label.
+    function snippet(self, out: &mut string, pad: usize, lo0: u32, hi0: u32, marker: &str, color: &str, label: &str) {
+        if let lc = self.sources.lookup(lo0) {
+            let f = &self.sources.files.items()[lc.file]
+            let line = self.sources.lineText(lc.file, lc.line)
+            let lineNo = "{lc.line}"
+            spaces(out, pad - lineNo.len() - 1)
+            self.paint(out, BLUE)
+            out.push("{lineNo.text()} |")
+            self.paint(out, RESET)
+            if line.len() > 0 {
+                out.push(" ")
+                for b in line {
+                    if b == '\t' as u8 { out.push("    ") } else { out.pushByte(b) }
+                }
+            }
+            out.push("\n")
+
+            // Underline from the span start to its end, or to the end of the first line.
+            let lineStart = f.lineStarts.at((lc.line + f.hiddenLines) as usize - 1) as usize
+            var lo = (lo0 - f.base) as usize - lineStart
+            var hi = (hi0 - f.base) as usize - lineStart
+            if hi > line.len() { hi = line.len() }
+            if lo > line.len() { lo = line.len() }
+            let indent = displayWidth(&line[0..lo])
+            var width: usize = if hi > lo { displayWidth(&line[lo..hi]) } else { 0 }
+            if width == 0 { width = 1 }
+
+            spaces(out, pad)
+            self.paint(out, BLUE)
+            out.push("|")
+            self.paint(out, RESET)
+            out.push(" ")
+            spaces(out, indent)
+            self.paint(out, color)
+            for i in 0..width { out.push(marker) }
+            if label.len() > 0 {
+                out.push(" ")
+                out.push(label)
+            }
+            self.paint(out, RESET)
+            out.push("\n")
+        }
+    }
+}
+
+function spaces(out: &mut string, n: usize) {
+    for i in 0..n { out.push(" ") }
+}
+
+// `text` as a JSON string, quoted.
+function jsonText(out: &mut string, text: &str) {
+    out.push("\"")
+    for b in text.bytes() {
+        if b == '"' as u8 {
+            out.push("\\\"")
+        } else if b == '\\' as u8 {
+            out.push("\\\\")
+        } else if b == '\n' as u8 {
+            out.push("\\n")
+        } else if b == '\t' as u8 {
+            out.push("\\t")
+        } else if b < 0x20 {
+            out.push("\\u00{hexDigit(b >> 4)}{hexDigit(b & 15)}")
+        } else {
+            out.pushByte(b)
+        }
+    }
+    out.push("\"")
+}
+
+function hexDigit(n: u8): &str { return &"0123456789abcdef"[n as usize..n as usize + 1] }

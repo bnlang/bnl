@@ -1,0 +1,406 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Reading what the user types (standard input). Writing is `print` / `println` (prelude).
+//
+//     import std.io
+//     print("your name: ")
+//     if let name = io.readLine() { println("hello {name.text()}") }
+//     while let line = io.readLine() { ... }        // every line, until the input ends
+//
+// Text typed in the Windows console comes as UTF-8 too (Bangla included).
+//
+// The console as streams (core.io Reader / Writer), for code written for any stream:
+//
+//     var input = BufferedReader.new(io.stdin())
+//     var output = io.stdout()
+//     io.writeText(&mut output, "hello\n")?
+//
+// Reader, Writer, BufferedReader, BufferedWriter, readExact, readText, writeAll, writeText
+// and copy (core.io) can be used from here too: `io.writeText(...)`. (`io.readAll()` here is
+// all of standard input; core.io's readAll reads any Reader.)
+
+public import core.io { Reader, Writer, BufferedReader, BufferedWriter, readExact, readText, writeAll, writeText, copy }
+import alloc.list { List }
+import std.utf16 { pushUtf16 }
+import std.libc
+import std.linux
+import std.wasi
+
+// The next line of input, without its line break ("\n" or "\r\n"); null when the input has
+// ended (Ctrl+Z then Enter on Windows, Ctrl+D on Linux, or the end of a piped file).
+@alias("লাইনপড়ুন")
+public function readLine(): string? {
+    flush() // a question printed before shows first
+    return systemReadLine()
+}
+
+// All the rest of the input, its lines ending with "\n".
+public function readAll(): string {
+    var out = string.new()
+    while let line = readLine() {
+        out.push(line.text())
+        out.push("\n")
+    }
+    return out
+}
+
+// Standard input as a Reader (bytes as they come; the Windows console gives them as UTF-8).
+public function stdin(): Stdin { return Stdin { pending: List.new(), start: 0, ended: false } }
+
+// Standard output / standard error as Writers.
+public function stdout(): Stdout { return Stdout { stream: 1 } }
+public function stderr(): Stdout { return Stdout { stream: 2 } }
+
+public struct Stdin {
+    pending: List[u8] // read from the system, not given out yet: start..
+    start: usize
+    ended: bool
+}
+
+implement Reader for Stdin {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if buffer.len() == 0 { return 0 }
+        if self.start == self.pending.len() {
+            self.pending.clear()
+            self.start = 0
+            flush() // a question printed before shows first
+            if self.ended || !systemReadSome(&mut self.pending) {
+                self.ended = true
+                return 0
+            }
+        }
+        let have = self.pending.len() - self.start
+        let n = if have < buffer.len() { have } else { buffer.len() }
+        for i in 0..n { buffer[i] = self.pending.at(self.start + i) }
+        self.start += n
+        return n
+    }
+}
+
+public struct Stdout {
+    stream: u32
+}
+
+implement Writer for Stdout {
+    function write(mut self, data: &[]u8): usize! {
+        if data.len() == 0 { return 0 }
+        flush() // after what print kept
+        let n = systemWriteSome(self.stream, data)
+        if n <= 0 { return error(Error.of(ErrorKind.BrokenPipe, "cannot write to the console")) }
+        return n as usize
+    }
+
+    function flush(mut self): ! {} // not buffered
+}
+
+// Asks: prints `question`, then reads the answer (a line; "" if the input has ended).
+public function ask(question: &str): string {
+    print(question)
+    if let answer = readLine() { return answer }
+    return string.new()
+}
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetStdHandle(which: u32): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetConsoleMode(console: *mut u8, mode: *mut u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function ReadConsoleW(console: *mut u8, buffer: *mut u16, count: u32, read: *mut u32,
+                                 control: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function ReadFile(file: *mut u8, data: *mut u8, length: u32, read: *mut u32,
+                             overlapped: *mut u8): i32
+
+@os("windows")
+function systemReadLine(): string? {
+    var input = 0 as *mut u8
+    var mode: u32 = 0
+    var console = false
+    unsafe {
+        input = GetStdHandle(4294967286) // STD_INPUT_HANDLE, (u32)-10
+        console = GetConsoleMode(input, &mut mode as *mut u32) != 0
+    }
+    if console { return consoleLine(input) }
+    var bytes: List[u8] = List.new()
+    var any = false
+    for {
+        var b: u8 = 0
+        var n: u32 = 0
+        var ok = false
+        unsafe { ok = ReadFile(input, &mut b as *mut u8, 1, &mut n as *mut u32, 0 as *mut u8) != 0 }
+        if !ok || n == 0 { break }
+        any = true
+        if b == '\n' as u8 { break }
+        bytes.push(b)
+    }
+    if !any { return null }
+    if bytes.len() > 0 && bytes.items()[bytes.len() - 1] == '\r' as u8 { bytes.pop() }
+    if let text = string.fromBytes(bytes) { return text }
+    return string.new() // not UTF-8
+}
+
+// The console gives UTF-16: read one unit at a time up to the line break.
+@os("windows")
+function consoleLine(input: *mut u8): string? {
+    var units: List[u16] = List.new()
+    var any = false
+    for {
+        var u: u16 = 0
+        var n: u32 = 0
+        var ok = false
+        unsafe { ok = ReadConsoleW(input, &mut u as *mut u16, 1, &mut n as *mut u32, 0 as *mut u8) != 0 }
+        if !ok || n == 0 { break }
+        if u == 26 && units.len() == 0 { // Ctrl+Z at the start of a line: the end
+            discardLine(input)
+            if !any { return null }
+            break
+        }
+        any = true
+        if u == 10 { break }
+        units.push(u)
+    }
+    if !any { return null }
+    if units.len() > 0 && units.items()[units.len() - 1] == 13 { units.pop() }
+    var out = string.new()
+    pushUtf16(&mut out, units.items())
+    return out
+}
+
+// Some input added to `out`; false at the end.
+@os("windows")
+function systemReadSome(out: &mut List[u8]): bool {
+    var input = 0 as *mut u8
+    var mode: u32 = 0
+    var console = false
+    unsafe {
+        input = GetStdHandle(4294967286) // STD_INPUT_HANDLE
+        console = GetConsoleMode(input, &mut mode as *mut u32) != 0
+    }
+    if console { // a line at a time, as UTF-8
+        if let line = consoleLine(input) {
+            out.pushAll(line.bytes())
+            out.push('\n' as u8)
+            return true
+        }
+        return false
+    }
+    var chunk: [4096]u8 = [0; 4096]
+    var n: u32 = 0
+    var ok = false
+    unsafe { ok = ReadFile(input, chunk.ptr() as *mut u8, 4096, &mut n as *mut u32, 0 as *mut u8) != 0 }
+    if !ok || n == 0 { return false } // the end (or a closed pipe)
+    out.pushAll(&chunk[0..n as usize])
+    return true
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteFile(file: *mut u8, data: *const u8, length: u32, written: *mut u32,
+                              overlapped: *mut u8): i32
+
+@os("windows")
+function systemWriteSome(stream: u32, data: &[]u8): isize {
+    let which: u32 = if stream == 2 { 4294967284 } else { 4294967285 } // STD_ERROR / STD_OUTPUT
+    let size: u32 = if data.len() > 1073741824 { 1073741824 } else { data.len() as u32 }
+    var written: u32 = 0
+    unsafe {
+        let handle = GetStdHandle(which)
+        if writeConsole(handle, &data[0..size as usize]) { return size as isize }
+        if WriteFile(handle, data.ptr(), size, &mut written as *mut u32, 0 as *mut u8) == 0 { return -1 }
+    }
+    return written as isize
+}
+
+
+@os("windows")
+@link("kernel32")
+extern "C" function MultiByteToWideChar(codePage: u32, flags: u32, text: *const u8, length: i32,
+                                        wide: *mut u16, wideLength: i32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteConsoleW(console: *mut u8, text: *const u16, length: u32,
+                                  written: *mut u32, reserved: *mut u8): i32
+
+// Writes UTF-8 text to a console window as UTF-16: a console would show UTF-8 bytes in its
+// own code page ("রহিম" as "αª░αª╣..."). False if `handle` is not a console (a file, a pipe:
+// those get the bytes as they are).
+@os("windows")
+function writeConsole(handle: *mut u8, bytes: &[]u8): bool {
+    var mode: u32 = 0
+    unsafe { if GetConsoleMode(handle, &mut mode as *mut u32) == 0 { return false } }
+    var wide: [4096]u16 = [0; 4096]
+    var at: usize = 0
+    while at < bytes.len() {
+        var end = if bytes.len() - at > 4096 { at + 4096 } else { bytes.len() }
+        if end < bytes.len() {
+            while end > at && (bytes[end] & 0xC0) == 0x80 { end -= 1 } // not inside a character
+            if end == at { end = at + 1 }
+        }
+        let part = &bytes[at..end]
+        var written: u32 = 0
+        unsafe {
+            let n = MultiByteToWideChar(65001, 0, part.ptr(), part.len() as i32, wide.ptr() as *mut u16, 4096)
+            if n > 0 { WriteConsoleW(handle, wide.ptr(), n as u32, &mut written as *mut u32, 0 as *mut u8) }
+        }
+        at = end
+    }
+    return true
+}
+
+@os("windows")
+function discardLine(input: *mut u8) {
+    for {
+        var u: u16 = 0
+        var n: u32 = 0
+        var ok = false
+        unsafe { ok = ReadConsoleW(input, &mut u as *mut u16, 1, &mut n as *mut u32, 0 as *mut u8) != 0 }
+        if !ok || n == 0 || u == 10 { return }
+    }
+}
+
+// ---- Linux --------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+function systemReadLine(): string? {
+    var bytes: List[u8] = List.new()
+    var any = false
+    for {
+        var b: u8 = 0
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.READ, 0, &mut b as *mut u8 as isize, 1) } // read(0, &b, 1)
+        if n == -4 { continue } // interrupted
+        if n <= 0 { break }
+        any = true
+        if b == '\n' as u8 { break }
+        bytes.push(b)
+    }
+    if !any { return null }
+    if bytes.len() > 0 && bytes.items()[bytes.len() - 1] == '\r' as u8 { bytes.pop() }
+    if let text = string.fromBytes(bytes) { return text }
+    return string.new()
+}
+
+@os("linux")
+function systemReadSome(out: &mut List[u8]): bool {
+    var chunk: [4096]u8 = [0; 4096]
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.READ, 0, chunk.ptr() as isize, 4096) }
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        out.pushAll(&chunk[0..n as usize])
+        return true
+    }
+}
+
+@os("linux")
+function systemWriteSome(stream: u32, data: &[]u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.WRITE, stream as isize, data.ptr() as isize, data.len() as isize) }
+        if n != -4 { return n }
+    }
+}
+
+// ---- macOS --------------------------------------------------------------------
+
+@os("macos")
+function systemReadSome(out: &mut List[u8]): bool {
+    var chunk: [4096]u8 = [0; 4096]
+    for {
+        var n: isize = 0
+        unsafe { n = libc.read(0, chunk.ptr() as *mut u8, 4096) }
+        if n < 0 {
+            var interrupted = false
+            unsafe { interrupted = *libc.errnoAddress() == 4 }
+            if interrupted { continue }
+            return false
+        }
+        if n == 0 { return false }
+        out.pushAll(&chunk[0..n as usize])
+        return true
+    }
+}
+
+@os("macos")
+function systemWriteSome(stream: u32, data: &[]u8): isize {
+    unsafe { return libc.write(stream as i32, data.ptr(), data.len()) }
+}
+
+@os("macos")
+function systemReadLine(): string? {
+    var bytes: List[u8] = List.new()
+    var any = false
+    for {
+        var b: u8 = 0
+        var n: isize = 0
+        unsafe { n = libc.read(0, &mut b as *mut u8, 1) }
+        if n < 0 {
+            var interrupted = false
+            unsafe { interrupted = *libc.errnoAddress() == 4 } // EINTR
+            if interrupted { continue }
+            break
+        }
+        if n == 0 { break }
+        any = true
+        if b == '\n' as u8 { break }
+        bytes.push(b)
+    }
+    if !any { return null }
+    if bytes.len() > 0 && bytes.items()[bytes.len() - 1] == '\r' as u8 { bytes.pop() }
+    if let text = string.fromBytes(bytes) { return text }
+    return string.new()
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+
+@os("wasi")
+function systemReadSome(out: &mut List[u8]): bool {
+    var chunk: [4096]u8 = [0; 4096]
+    let piece: [2]usize = [chunk.ptr() as usize, 4096]
+    var n: usize = 0
+    if unsafe { wasi.fd_read(0, piece.ptr(), 1, &mut n) } != 0 || n == 0 { return false }
+    out.pushAll(&chunk[0..n])
+    return true
+}
+
+@os("wasi")
+function systemWriteSome(stream: u32, data: &[]u8): isize {
+    let piece: [2]usize = [data.ptr() as usize, data.len()]
+    var n: usize = 0
+    if unsafe { wasi.fd_write(stream, piece.ptr(), 1, &mut n) } != 0 { return -1 }
+    return n as isize
+}
+
+@os("wasi")
+function systemReadLine(): string? {
+    var bytes: List[u8] = List.new()
+    var any = false
+    for {
+        var b: u8 = 0
+        let piece: [2]usize = [&mut b as *mut u8 as usize, 1]
+        var n: usize = 0
+        if unsafe { wasi.fd_read(0, piece.ptr(), 1, &mut n) } != 0 || n == 0 { break }
+        any = true
+        if b == '\n' as u8 { break }
+        bytes.push(b)
+    }
+    if !any { return null }
+    if bytes.len() > 0 && bytes.items()[bytes.len() - 1] == '\r' as u8 { bytes.pop() }
+    if let text = string.fromBytes(bytes) { return text }
+    return string.new()
+}

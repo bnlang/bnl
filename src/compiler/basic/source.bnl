@@ -1,0 +1,131 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Source files and positions. All files of a program share one range of positions: a
+// position (u32) says both the file and the byte in it, so a span is just two numbers.
+
+import alloc.list { List }
+import app.basic.utf8 { decode }
+
+public struct SourceFile {
+    public name: string
+    public text: List[u8]
+    public base: u32             // the position of the first byte
+    public lineStarts: List[u32] // byte offsets of the line starts (the first is 0)
+    public hiddenLines: u32      // lines at the start bnl added (`bnl run -e`): not counted
+
+    public function bytes(self): &[]u8 { return self.text.items() }
+}
+
+public struct LineCol {
+    public file: usize // index in SourceMap.files
+    public line: u32   // 1-based
+    public col: u32    // 1-based, in code points
+}
+
+public struct SourceMap {
+    public files: List[SourceFile]
+    nextBase: u32
+
+    public function new(): SourceMap {
+        return SourceMap { files: List.new(), nextBase: 0 }
+    }
+
+    // Adds a file (and takes its bytes); returns its index. A UTF-8 byte order mark is dropped.
+    public function add(mut self, name: &str, text: List[u8]): usize {
+        var t = text
+        let b = t.items()
+        if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+            for i in 0..3 { t.remove(0) }
+        }
+        var starts: List[u32] = List.new()
+        starts.push(0)
+        for i, c in t {
+            if c == '\n' as u8 { starts.push((i + 1) as u32) }
+        }
+        let base = self.nextBase
+        // +1 so that the end-of-file position of one file is not the start of the next.
+        self.nextBase += t.len() as u32 + 1
+        self.files.push(SourceFile { name: string.from(name), text: t, base, lineStarts: starts, hiddenLines: 0 })
+        return self.files.len() - 1
+    }
+
+    // The first `n` lines of file `index` were added by bnl: messages count from the next one.
+    public function hideLines(mut self, index: usize, n: u32) {
+        self.files.itemsMut()[index].hiddenLines = n
+    }
+
+    // The file that holds position `pos` (its end counts too), or null.
+    public function fileFor(self, pos: u32): usize? {
+        let fs = self.files.items()
+        // the last file whose base is <= pos
+        var lo: usize = 0
+        var hi = fs.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if pos < fs[mid].base { hi = mid } else { lo = mid + 1 }
+        }
+        if lo == 0 { return null }
+        let f = &fs[lo - 1]
+        if pos > f.base + f.text.len() as u32 { return null }
+        return lo - 1
+    }
+
+    public function lookup(self, pos: u32): LineCol? {
+        var index: usize = 0
+        if let i = self.fileFor(pos) { index = i } else { return null }
+        let f = &self.files.items()[index]
+        let off = pos - f.base
+        let starts = f.lineStarts.items()
+        // the last line start <= off
+        var lo: usize = 0
+        var hi = starts.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if off < starts[mid] { hi = mid } else { lo = mid + 1 }
+        }
+        let line = lo - 1
+        var col: u32 = 1
+        let text = f.text.items()
+        var i = starts[line] as usize
+        while i < off as usize {
+            i += decode(text, i).len
+            col += 1
+        }
+        let shown = if line as u32 >= f.hiddenLines { line as u32 - f.hiddenLines } else { 0 }
+        return LineCol { file: index, line: shown + 1, col }
+    }
+
+    // The column of `pos` in UTF-16 units, from 1 (as editors count: a character past
+    // U+FFFF is 2), or 0 if it is in no file.
+    public function utf16Column(self, pos: u32): u32 {
+        var index: usize = 0
+        if let i = self.fileFor(pos) { index = i } else { return 0 }
+        let f = &self.files.items()[index]
+        let off = (pos - f.base) as usize
+        let text = f.text.items()
+        var i = off
+        while i > 0 && text[i - 1] != '\n' as u8 { i -= 1 }
+        var col: u32 = 1
+        while i < off {
+            let d = decode(text, i)
+            i += d.len
+            col += if d.cp > 0xFFFF { 2 } else { 1 }
+        }
+        return col
+    }
+
+    // The text of a line (1-based, as `lookup` counts), without its line break.
+    public function lineText(self, file: usize, shown: u32): &[]u8 {
+        let f = &self.files.items()[file]
+        let line = shown + f.hiddenLines
+        let starts = f.lineStarts.items()
+        let text = f.text.items()
+        if line == 0 || line as usize > starts.len() { return &text[0..0] }
+        let start = starts[line as usize - 1] as usize
+        var end = if (line as usize) < starts.len() { starts[line as usize] as usize } else { text.len() }
+        while end > start && (text[end - 1] == '\n' as u8 || text[end - 1] == '\r' as u8) { end -= 1 }
+        return &text[start..end]
+    }
+
+}

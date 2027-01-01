@@ -1,0 +1,17 @@
+// @test functions take nothing and return nothing or `!`.
+
+@test
+function withParameter(x: i32) {}
+
+@test
+function withResult(): i32 { return 1 }
+
+@test("name")
+function withArgument() {}
+
+struct S {
+    @test
+    function method(self) {}
+}
+
+function main() {}

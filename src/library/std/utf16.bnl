@@ -1,0 +1,54 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// UTF-16, the text form of Windows system calls: conversion to and from UTF-8.
+
+import alloc.list { List }
+
+// `text` as UTF-16, ending with a 0 (as Windows wants file names). Free the list.
+public function toUtf16(text: &str): List[u16] {
+    let b = text.bytes()
+    var out: List[u16] = List.withCapacity(b.len() + 1)
+    var i: usize = 0
+    while i < b.len() {
+        let c = b[i] as u32
+        var code: u32 = c
+        var size: usize = 1
+        if c >= 0xF0 {
+            code = ((c & 0x07) << 18) | ((b[i + 1] as u32 & 0x3F) << 12) |
+                   ((b[i + 2] as u32 & 0x3F) << 6) | (b[i + 3] as u32 & 0x3F)
+            size = 4
+        } else if c >= 0xE0 {
+            code = ((c & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F)
+            size = 3
+        } else if c >= 0xC0 {
+            code = ((c & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F)
+            size = 2
+        }
+        if code >= 0x10000 { // a surrogate pair
+            let rest = code - 0x10000
+            out.push((0xD800 + (rest >> 10)) as u16)
+            out.push((0xDC00 + (rest & 0x3FF)) as u16)
+        } else {
+            out.push(code as u16)
+        }
+        i += size
+    }
+    out.push(0)
+    return out
+}
+
+// Adds the UTF-16 text `units` to `out` as UTF-8. A lone surrogate becomes U+FFFD.
+public function pushUtf16(out: &mut string, units: &[]u16) {
+    var i: usize = 0
+    while i < units.len() {
+        var code = units[i] as u32
+        i += 1
+        if code >= 0xD800 && code <= 0xDBFF && i < units.len() &&
+           units[i] as u32 >= 0xDC00 && units[i] as u32 <= 0xDFFF {
+            code = 0x10000 + ((code - 0xD800) << 10) + (units[i] as u32 - 0xDC00)
+            i += 1
+        }
+        out.pushCodePoint(code) // a lone surrogate becomes U+FFFD
+    }
+}

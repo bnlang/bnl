@@ -1,0 +1,105 @@
+error: `?` passes `null` on to the caller, but `plain` does not return an optional value
+  --> tests/ui/error_handling_errors.bnl:18:13
+   |
+18 |     let a = maybe()?
+   |             ^^^^^^^^ this is `i32?`
+   = help: handle null here with `or { ... }`, or make `plain` return an optional (`T?`)
+
+error: `?` passes the error on to the caller, but `plain` cannot fail
+  --> tests/ui/error_handling_errors.bnl:19:13
+   |
+19 |     let b = fallible()?
+   |             ^^^^^^^^^^^ this is `i32!`
+   = help: handle the error here with `or err { ... }`, or add `!` to the return type of `plain`
+
+error: `error(...)` can only be used in a function that can fail
+  --> tests/ui/error_handling_errors.bnl:20:12
+   |
+20 |     return error("no")
+   |            ^^^^^^^^^^^
+   = help: add `!` to the return type of `plain`: `: i32!`
+
+error: `?` would pass on `ParseError` errors, but `wrongError` returns `Error` errors
+  --> tests/ui/error_handling_errors.bnl:24:13
+   |
+24 |     let n = parse()?
+   |             ^^^^^^^^
+   = help: handle it with `or err { ... }`, and `return error(...)` of type `Error` there
+
+error: `null` can only be used where an optional value (`T?`) is expected
+  --> tests/ui/error_handling_errors.bnl:29:13
+   |
+29 |     let a = null
+   |             ^^^^
+   = help: write the type, e.g. `let x: i32? = null`
+
+error: `null` can only be used where an optional value (`T?`) is expected
+  --> tests/ui/error_handling_errors.bnl:30:18
+   |
+30 |     let b: i32 = null
+   |                  ^^^^
+   = note: `i32` is expected here, which can never be null
+   = help: make the type optional: `i32?`
+
+error: `i32!` cannot be `null`
+  --> tests/ui/error_handling_errors.bnl:31:19
+   |
+31 |     let c: i32! = null
+   |                   ^^^^
+   = help: it holds a value or an error: return a value, or `return error(...)`
+
+error: `?` needs a value that may be null (`T?`) or fail (`T!`), but this is an integer
+  --> tests/ui/error_handling_errors.bnl:32:13
+   |
+32 |     let d = 5?
+   |             ^^
+   = help: remove the `?`
+
+error: an integer has no method `or`
+  --> tests/ui/error_handling_errors.bnl:33:15
+   |
+33 |     let e = 5.or(0)
+   |               ^^
+   = help: `.or(...)` is for a value that may be null (`T?`) or fail (`T!`)
+
+error: `null` has no error to name
+  --> tests/ui/error_handling_errors.bnl:34:24
+   |
+34 |     let f = maybe() or err { 0 }
+   |                        ^^^
+   = help: write `or { ... }` without a name
+
+error: mismatched types: expected `i32`, found `&str`
+  --> tests/ui/error_handling_errors.bnl:35:27
+   |
+35 |     let g = fallible().or("text")
+   |                           ^^^^^^ this is `&str`, but `or` must give a value of the same type
+
+error: `if let` needs an optional (`T?`) or a result (`T!`), but this is an integer
+  --> tests/ui/error_handling_errors.bnl:36:16
+   |
+36 |     if let x = 5 {
+   |                ^
+   = help: use a plain `if` with a condition
+
+error: `==` cannot compare two optional values
+  --> tests/ui/error_handling_errors.bnl:38:13
+   |
+38 |     let h = maybe() == maybe()
+   |             ^^^^^^^^^^^^^^^^^^
+   = help: compare with `null`, or unwrap them first with `if let`
+
+error: mismatched types: `i32?` + `i32`
+  --> tests/ui/error_handling_errors.bnl:39:13
+   |
+39 |     let i = maybe() + 1
+   |             ^^^^^^^^^^^
+   = help: the left side may be null or an error: get its value first with `?`, `.or(...)` or `if let`
+
+error: mismatched types: expected `ParseError`, found `&str`
+  --> tests/ui/error_handling_errors.bnl:44:18
+   |
+44 |     return error("not a ParseError")
+   |                  ^^^^^^^^^^^^^^^^^^ this is `&str`, but the function's errors are a different type
+
+bnl0: 15 errors

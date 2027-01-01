@@ -1,0 +1,387 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Types of values. A type is an id (u32) into `Types.list`. Built from parts (`&T`, `[N]T`,
+// `T?`, `Pair[i32, f64]`, ...), each type is made once, so two types are the same exactly
+// when their ids are equal. Type variables (numbers whose type is not known yet, inferred
+// type arguments) are linked to what they are found to be.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.ast.ast { NONE, Range }
+
+public enum Kind {
+    Error,    // already reported; suppresses follow-up errors
+    Unit,     // () — no value
+    Never,    // the type of `return`, `break`, ... — never produces a value
+    Bool,
+    Int,
+    Float,
+    Char,     // a Unicode code point (32 bits)
+    Struct,
+    Enum,     // one of several variants
+    Ref,      // &T or &mut T
+    Ptr,      // *const T or *mut T
+    Array,    // [N]T
+    Slice,    // []T (only behind a reference)
+    Str,      // str (only behind a reference)
+    Optional, // T?
+    Result,   // T!E (T is Unit for `!E`)
+    Param,    // a type parameter: T in `function max[T: Ord](a: T, b: T)`
+    TypeVar,  // any type, not known yet (a type argument being inferred)
+    IntVar,   // an integer whose exact type is not known yet (`40`)
+    FloatVar, // a float whose exact type is not known yet (`1.5`)
+    Fn,       // function(A, B): R — a function or closure value (args: A, B; pointee: R)
+    CFn,      // extern "C" function(A, B): R — the address of a function called the C way
+}
+
+public struct Type {
+    public kind: Kind
+    public bits: u32       // Int: 8 .. 128; Float: 32, 64
+    public isSigned: bool  // Int
+    public name: string    // as written in Bnlang: "i32", "&mut Point", "Pair[i32, f64]"
+    public link: u32       // a variable: what it was found to be (NONE: still open)
+    // Ref, Ptr: the T in &T; Array, Slice: the element; Optional, Result: the value
+    public pointee: u32
+    public isMut: bool     // Ref, Ptr
+    public length: u64     // Array
+    public errorType: u32  // Result: E
+    // Struct, Enum: Ast.structs; Param: Ast.genericParams (NONE: `Self` of an interface)
+    public decl: u32
+    // Struct, Enum of a generic decl: the type arguments (of `argIds`); Fn: the parameter types
+    public args: Range
+}
+
+// A type's plain parts (a copy: it stays right while types are added).
+public struct TypeShape {
+    public kind: Kind
+    public bits: u32
+    public isSigned: bool
+    public pointee: u32
+    public isMut: bool
+    public length: u64
+    public errorType: u32
+    public decl: u32
+}
+
+// Fixed ids of the built-in types.
+public const ERROR: u32 = 0
+public const UNIT: u32 = 1
+public const NEVER: u32 = 2
+public const BOOL: u32 = 3
+public const I8: u32 = 4
+public const I16: u32 = 5
+public const I32: u32 = 6
+public const I64: u32 = 7
+public const I128: u32 = 8
+public const U8: u32 = 9
+public const U16: u32 = 10
+public const U32: u32 = 11
+public const U64: u32 = 12
+public const U128: u32 = 13
+public const F32: u32 = 14
+public const F64: u32 = 15
+public const CHAR: u32 = 16
+public const STR: u32 = 17
+public const ISIZE: u32 = 18
+public const USIZE: u32 = 19
+// The type of what the checker cannot type: an error type that also asks those who see it
+// not to report what they cannot know.
+public const SKIPPED: u32 = 20
+
+public struct Types {
+    public list: List[Type]
+    public argIds: List[u32]
+    keys: Map[&str, u32]  // made types by their parts; the keys point into `keyTexts`
+    keyTexts: List[string]
+
+    public function new(pointerBits: u32): Types {
+        var t = Types { list: List.new(), argIds: List.new(), keys: Map.new(), keyTexts: List.new() }
+        t.basic(Kind.Error, 0, false, "{{error}}")
+        t.basic(Kind.Unit, 0, false, "()")
+        t.basic(Kind.Never, 0, false, "never")
+        t.basic(Kind.Bool, 1, false, "bool")
+        t.basic(Kind.Int, 8, true, "i8")
+        t.basic(Kind.Int, 16, true, "i16")
+        t.basic(Kind.Int, 32, true, "i32")
+        t.basic(Kind.Int, 64, true, "i64")
+        t.basic(Kind.Int, 128, true, "i128")
+        t.basic(Kind.Int, 8, false, "u8")
+        t.basic(Kind.Int, 16, false, "u16")
+        t.basic(Kind.Int, 32, false, "u32")
+        t.basic(Kind.Int, 64, false, "u64")
+        t.basic(Kind.Int, 128, false, "u128")
+        t.basic(Kind.Float, 32, true, "f32")
+        t.basic(Kind.Float, 64, true, "f64")
+        t.basic(Kind.Char, 32, false, "char")
+        t.basic(Kind.Str, 0, false, "str")
+        t.basic(Kind.Int, pointerBits, true, "isize")
+        t.basic(Kind.Int, pointerBits, false, "usize")
+        t.basic(Kind.Error, 0, false, "{{error}}")
+        return t
+    }
+
+    function basic(mut self, kind: Kind, bits: u32, isSigned: bool, name: &str): u32 {
+        return self.add(Type {
+            kind, bits, isSigned, name: string.from(name), link: NONE, pointee: NONE, isMut: false,
+            length: 0, errorType: NONE, decl: NONE, args: Range { start: 0, count: 0 },
+        })
+    }
+
+    function add(mut self, t: Type): u32 {
+        self.list.push(t)
+        return self.list.len() as u32 - 1
+    }
+
+    public function get(self, id: u32): &Type { return &self.list.items()[id as usize] }
+    public function shape(self, id: u32): TypeShape {
+        let t = &self.list.items()[id as usize]
+        return TypeShape { kind: t.kind, bits: t.bits, isSigned: t.isSigned, pointee: t.pointee, isMut: t.isMut,
+                           length: t.length, errorType: t.errorType, decl: t.decl }
+    }
+    public function kind(self, id: u32): Kind { return self.list.items()[id as usize].kind }
+    public function name(self, id: u32): &str { return self.list.items()[id as usize].name.text() }
+    public function pointee(self, id: u32): u32 { return self.list.items()[id as usize].pointee }
+    public function args(self, id: u32): &[]u32 {
+        let r = self.list.items()[id as usize].args
+        return &self.argIds.items()[r.start as usize..(r.start + r.count) as usize]
+    }
+
+    // Resolves a type name: i32, int, byte, bool, ... NONE if unknown.
+    public function lookup(self, n: &str): u32 {
+        if n == "i8" { return I8 }
+        if n == "i16" { return I16 }
+        if n == "i32" { return I32 }
+        if n == "i64" { return I64 }
+        if n == "i128" { return I128 }
+        if n == "isize" || n == "int" { return ISIZE }
+        if n == "u8" || n == "byte" { return U8 }
+        if n == "u16" { return U16 }
+        if n == "u32" { return U32 }
+        if n == "u64" { return U64 }
+        if n == "u128" { return U128 }
+        if n == "usize" || n == "uint" { return USIZE }
+        if n == "f32" { return F32 }
+        if n == "f64" || n == "float" { return F64 }
+        if n == "char" { return CHAR }
+        if n == "str" { return STR }
+        if n == "bool" { return BOOL }
+        if n == "never" { return NEVER }
+        return NONE
+    }
+
+    // ---- questions -------------------------------------------------------------------------
+
+    public function isInt(self, t: u32): bool { let k = self.kind(t); return k == Kind.Int || k == Kind.IntVar }
+    public function isFloat(self, t: u32): bool { let k = self.kind(t); return k == Kind.Float || k == Kind.FloatVar }
+    public function isNumeric(self, t: u32): bool { return self.isInt(t) || self.isFloat(t) }
+    public function isVar(self, t: u32): bool {
+        let k = self.kind(t)
+        return k == Kind.IntVar || k == Kind.FloatVar || k == Kind.TypeVar
+    }
+    public function isUnsized(self, t: u32): bool { let k = self.kind(t); return k == Kind.Slice || k == Kind.Str }
+    public function isFatRef(self, t: u32): bool { return self.kind(t) == Kind.Ref && self.isUnsized(self.pointee(t)) }
+    public function isError(self, t: u32): bool { return self.kind(t) == Kind.Error }
+    public function isNever(self, t: u32): bool { return self.kind(t) == Kind.Never }
+
+    // ---- made types ------------------------------------------------------------------------
+
+    // The type made from `key`, else NONE.
+    function known(self, key: &str): u32 {
+        if let id = self.keys.get(key) { return id }
+        return NONE
+    }
+
+    function remember(mut self, key: string, id: u32) {
+        self.keyTexts.push(key)
+        self.keys.set(self.keyTexts.items()[self.keyTexts.len() - 1].text(), id)
+    }
+
+    function make(mut self, kind: Kind, name: string, pointee: u32): u32 {
+        return self.add(Type {
+            kind, bits: 0, isSigned: false, name, link: NONE, pointee, isMut: false, length: 0,
+            errorType: NONE, decl: NONE, args: Range { start: 0, count: 0 },
+        })
+    }
+
+    // A struct or enum without type parameters (`isEnum`: an enum).
+    public function makeStruct(mut self, name: &str, decl: u32, isEnum: bool): u32 {
+        let id = self.make(if isEnum { Kind.Enum } else { Kind.Struct }, string.from(name), NONE)
+        self.list.itemsMut()[id as usize].decl = decl
+        return id
+    }
+
+    public function ref(mut self, pointee: u32, isMut: bool): u32 {
+        let key = "r{pointee}{if isMut { "m" } else { "" }}"
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        let id = self.make(Kind.Ref, "{if isMut { "&mut " } else { "&" }}{self.name(pointee)}", pointee)
+        self.list.itemsMut()[id as usize].isMut = isMut
+        self.remember(key, id)
+        return id
+    }
+
+    public function ptr(mut self, pointee: u32, isMut: bool): u32 {
+        let key = "p{pointee}{if isMut { "m" } else { "" }}"
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        let id = self.make(Kind.Ptr, "{if isMut { "*mut " } else { "*const " }}{self.name(pointee)}", pointee)
+        self.list.itemsMut()[id as usize].isMut = isMut
+        self.list.itemsMut()[id as usize].bits = self.list.items()[ISIZE as usize].bits
+        self.remember(key, id)
+        return id
+    }
+
+    public function array(mut self, elem: u32, length: u64): u32 {
+        let key = "a{elem}:{length}"
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        let id = self.make(Kind.Array, "[{length}]{self.name(elem)}", elem)
+        self.list.itemsMut()[id as usize].length = length
+        self.remember(key, id)
+        return id
+    }
+
+    public function slice(mut self, elem: u32): u32 {
+        let key = "s{elem}"
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        let id = self.make(Kind.Slice, "[]{self.name(elem)}", elem)
+        self.remember(key, id)
+        return id
+    }
+
+    public function optional(mut self, value: u32): u32 {
+        let key = "o{value}"
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        let id = self.make(Kind.Optional, "{self.name(value)}?", value)
+        self.remember(key, id)
+        return id
+    }
+
+    // `i32!` for the standard `Error`, `i32!ParseError` otherwise; `!` when there is no value.
+    public function result(mut self, value: u32, err: u32): u32 {
+        let key = "e{value}:{err}"
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        var name = if self.kind(value) == Kind.Unit { string.new() } else { string.from(self.name(value)) }
+        name.push("!")
+        if self.name(err) != "Error" { name.push(self.name(err)) }
+        let id = self.make(Kind.Result, name, value)
+        self.list.itemsMut()[id as usize].errorType = err
+        self.remember(key, id)
+        return id
+    }
+
+    // IntVar / FloatVar / TypeVar.
+    public function makeVar(mut self, kind: Kind): u32 {
+        let name = if kind == Kind.IntVar { "{{integer}}" } else if kind == Kind.FloatVar { "{{float}}" } else { "{{unknown}}" }
+        return self.make(kind, string.from(name), NONE)
+    }
+
+    // A type argument being inferred: shown as its parameter's name (`T`) until known.
+    public function makeTypeVar(mut self, name: &str): u32 {
+        return self.make(Kind.TypeVar, string.from(name), NONE)
+    }
+
+    // A new type parameter (`decl`: its Ast.genericParams id, NONE for `Self`).
+    public function param(mut self, name: &str, decl: u32): u32 {
+        let id = self.make(Kind.Param, string.from(name), NONE)
+        self.list.itemsMut()[id as usize].decl = decl
+        return id
+    }
+
+    public function setLink(mut self, v: u32, to: u32) { self.list.itemsMut()[v as usize].link = to }
+    public function link(self, v: u32): u32 { return self.list.items()[v as usize].link }
+
+    // `function(A, B): R`: a function value (R is UNIT when it returns nothing). With `send`,
+    // `function(A, B): R + Send`: it may go to another thread (it owns everything it uses,
+    // and all of that is Send). Kept in `isMut`.
+    public function fn(mut self, params: &[]u32, ret: u32, send: bool): u32 {
+        var key = if send { "fs{ret}" } else { "f{ret}" }
+        for a in params { key.push(":{a}") }
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        var name = string.from("function(")
+        for i, a in params {
+            if i > 0 { name.push(", ") }
+            name.push(self.name(a))
+        }
+        name.push(")")
+        if ret != UNIT {
+            name.push(": ")
+            name.push(self.name(ret))
+        }
+        if send { name.push(" + Send") }
+        let start = self.argIds.len() as u32
+        self.argIds.pushAll(params)
+        let id = self.make(Kind.Fn, name, ret)
+        self.list.itemsMut()[id as usize].args = Range { start, count: params.len() as u32 }
+        self.list.itemsMut()[id as usize].isMut = send
+        self.remember(key, id)
+        return id
+    }
+
+    // `extern "C" function(A, B): R`: the address of a function with C's calling rules.
+    public function cfn(mut self, params: &[]u32, ret: u32): u32 {
+        var key = string.from("c{ret}")
+        for a in params { key.push(":{a}") }
+        let found = self.known(key.text())
+        if found != NONE { return found }
+        var name = string.from("extern \"C\" function(")
+        for i, a in params {
+            if i > 0 { name.push(", ") }
+            name.push(self.name(a))
+        }
+        name.push(")")
+        if ret != UNIT {
+            name.push(": ")
+            name.push(self.name(ret))
+        }
+        let start = self.argIds.len() as u32
+        self.argIds.pushAll(params)
+        let id = self.make(Kind.CFn, name, ret)
+        self.list.itemsMut()[id as usize].args = Range { start, count: params.len() as u32 }
+        self.remember(key, id)
+        return id
+    }
+
+    // `Pair[i32, f64]`: decl (named `base`) with type arguments, made once per arguments.
+    public function instance(mut self, decl: u32, isEnum: bool, base: &str, args: &[]u32): u32 {
+        var key = string.from("i{decl}")
+        for a in args { key.push(":{a}") }
+        let found = self.known(key.text())
+        if found != NONE {
+            return found
+        }
+        var name = string.from(base)
+        name.push("[")
+        for i, a in args {
+            if i > 0 { name.push(", ") }
+            name.push(self.name(a))
+        }
+        name.push("]")
+        let start = self.argIds.len() as u32
+        self.argIds.pushAll(args)
+        let id = self.make(if isEnum { Kind.Enum } else { Kind.Struct }, name, NONE)
+        self.list.itemsMut()[id as usize].decl = decl
+        self.list.itemsMut()[id as usize].args = Range { start, count: args.len() as u32 }
+        self.remember(key, id)
+        return id
+    }
+}

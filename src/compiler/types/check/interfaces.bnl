@@ -1,0 +1,1153 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (app.types.check): the functions of Checker for Send, generics and
+// interfaces, Copy, Drop.
+
+import alloc.list { List }
+import core.text
+import app.basic.take { replace }
+import app.ast.ast { NONE, Span, Range, SelfKind, UnaryOp }
+import app.hir.hir { ItemKind, builtinTypeName }
+import app.resolve.load { LIBRARY_PREFIX }
+import app.types.types { Kind, ERROR, BOOL, F64, CHAR, ISIZE }
+import app.types.check { Checker, CAPTURE_MOVE, CAPTURE_MUT, CAPTURE_REF, CopyNeed, ImplEntry, PendingArg, Subst, TypeName, needParam }
+
+implement Checker {
+    // ---- Send --------------------------------------------------------------------------------
+    // A value may go to another thread if nothing in it is a reference (it could outlive what it
+    // points to) or a type marked `@notSend` (like `shared`: its count is not atomic). Raw
+    // pointers count as what they point to. `function(...) + Send` is Send; other function
+    // values are not (they may hold references). `implement Send for T {}` makes T Send anyway.
+    public function isSend(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Ref { return false }
+        if k == Kind.Fn { return self.isMut(t) }
+        if k == Kind.CFn { return true } // only an address
+        if k == Kind.Ptr || k == Kind.Optional || k == Kind.Array || k == Kind.Slice { return self.isSend(self.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.types.get(t).errorType
+            return self.isSend(self.pointee(t)) && (e == NONE || self.isSend(e))
+        }
+        if k == Kind.Param {
+            var bs = self.boundsOf(t)
+            for b in bs {
+                if b == self.sendIface { return true }
+            }
+            return false
+        }
+        if k == Kind.Struct || k == Kind.Enum {
+            while self.sendCache.len() <= t as usize { self.sendCache.push(0) }
+            let c = self.sendCache.at(t as usize)
+            if c != 0 { return c == 1 }
+            self.sendCache.set(t as usize, 1) // while looking at its fields
+            let ok = self.structIsSend(t)
+            self.sendCache.set(t as usize, if ok { 1 } else { 2 })
+            return ok
+        }
+        return true // numbers, bool, char, text bytes, ()
+    }
+
+    function structIsSend(mut self, t: u32): bool {
+        let d = self.ast.structs.at(self.types.get(t).decl as usize)
+        for k in 0..d.attrs.count {
+            if self.ast.str(self.ast.attrs.at((d.attrs.start + k) as usize).name) == "notSend" { return false }
+        }
+        if self.sendIface != NONE && self.hasImpl(t, self.sendIface) { return true }
+        for k in 0..d.fields.count {
+            if !self.isSend(self.fieldTypeIn(t, d.fields.start + k)) { return false }
+        }
+        for v in 0..d.variants.count {
+            let vd = self.ast.variants.at((d.variants.start + v) as usize)
+            for k in 0..vd.fields.count {
+                if !self.isSend(self.fieldTypeIn(t, vd.fields.start + k)) { return false }
+            }
+        }
+        return true
+    }
+
+    // The type of capture i of closure f inside it: the variable's value (`move`), or a
+    // reference to it.
+    public function captureType(mut self, f: u32, i: u32): u32 {
+        let k = (self.hir.captures.at(f as usize).start + i) as usize
+        let v = self.hir.captureIds.at(k)
+        let t = self.resolve(self.localTypes.at(v as usize))
+        let mode = self.captureMode.at(k)
+        if mode == CAPTURE_MOVE { return t }
+        return self.types.ref(t, mode == CAPTURE_MUT)
+    }
+
+    // Variable v is changed: the closures being checked that use it from outside take it as `&mut`.
+    function noteMutCapture(mut self, v: u32) {
+        for j in 0..self.closureStack.len() {
+            let c = self.closureStack.at(j)
+            let caps = self.hir.captures.at(c as usize)
+            for i in 0..caps.count {
+                let k = (caps.start + i) as usize
+                if self.hir.captureIds.at(k) == v && self.captureMode.at(k) == CAPTURE_REF { self.captureMode.set(k, CAPTURE_MUT) }
+            }
+        }
+    }
+
+    // Whether the code being checked is in the library.
+    function inLibrary(self): bool {
+        if self.module == NONE { return false }
+        return text.startsWith(self.program.modules.items()[self.module as usize].path.text(), LIBRARY_PREFIX)
+    }
+
+    // A method marked `@needsCopy("T")` gives copies of values of its struct's type
+    // parameter T (`List.at`): T must be Copy, or both copies would be cleaned up. Checked
+    // once the function's types are known (in the library: not checked).
+    // A method marked `@needs("T: Ord")` (`List.sort`) can be called only when T is Ord.
+    function noteNeedsCopy(mut self, f: u32, map: &Subst, span: Span) {
+        let d = self.ast.functions.at(f as usize)
+        let owner = self.hir.fnOwner.at(f as usize)
+        if d.attrs.count == 0 || owner == NONE { return }
+        for k in 0..d.attrs.count {
+            let a = self.ast.attrs.at((d.attrs.start + k) as usize)
+            if self.ast.str(a.name) == "needs" {
+                let arg = self.ast.str(a.arg)
+                let param = needParam(arg)
+                let iface = self.needIface(arg)
+                let od = self.ast.structs.at(owner as usize)
+                for i in 0..od.typeParams.count {
+                    let p = od.typeParams.start + i
+                    let gp = self.ast.genericParams.at(p as usize)
+                    if self.ast.str(gp.name) != param || iface == NONE { continue }
+                    let at = self.subst(self.paramTypes.at(p as usize), map)
+                    self.pending.push(PendingArg {
+                        arg: at, param: self.paramTypes.at(p as usize), span,
+                        what: "`{self.ast.str(d.name)}`", paramName: gp.name, hint: string.new(), only: iface,
+                    })
+                }
+                continue
+            }
+            if self.ast.str(a.name) != "needsCopy" || self.inLibrary() { continue }
+            let od = self.ast.structs.at(owner as usize)
+            for i in 0..od.typeParams.count {
+                let p = od.typeParams.start + i
+                if self.ast.genericParams.at(p as usize).name == a.arg {
+                    let t = self.subst(self.paramTypes.at(p as usize), map)
+                    self.copyNeeds.push(CopyNeed { t, span, f })
+                }
+            }
+        }
+    }
+
+    // The intrinsics `Future` is built on (library/core/future.bnl).
+    public function isCoroIntrinsic(self, n: &str): bool {
+        return n == "coroResume" || n == "coroDone" || n == "coroDestroy" || n == "coroPromise"
+    }
+
+    public function isAtomicIntrinsic(self, n: &str): bool {
+        return n == "atomicLoad" || n == "atomicStore" || n == "atomicAdd" || n == "atomicSwap" || n == "atomicCompareSwap"
+    }
+
+    // `@intrinsic` functions that work on raw memory (calling them is unsafe).
+    function isUnsafeIntrinsic(self, f: u32): bool {
+        let n = self.intrinsicName(f)
+        if n != "sliceOf" && n != "sliceOfMut" && n != "copyBytes" && n != "fillBytes" && n != "textOf" &&
+           !self.isAtomicIntrinsic(n) && n != "functionAddress" && n != "volatileRead" && n != "volatileWrite" &&
+           !self.isCoroIntrinsic(n) { return false }
+        let m = self.hir.fnModule.at(f as usize)
+        return text.startsWith(self.program.modules.items()[m as usize].path.text(), LIBRARY_PREFIX)
+    }
+
+    // A call of a plain (not method) function `f`, by name or as `module.f`.
+    function checkFunctionCall(mut self, e: u32, calleeSpan: Span, f: u32, args: Range, explicit: &[]u32, hasExplicit0: bool): u32 {
+        let d = self.ast.functions.at(f as usize)
+        let n = self.ast.str(d.name)
+        var hasExplicit = hasExplicit0
+        self.callTarget.set(e as usize, f)
+        // (the page's functions are safe)
+        if d.isExtern && d.body == NONE && !d.isJs && self.unsafeDepth == 0 {
+            self.error(self.span(e), "calling the C function `{n}` is unsafe")
+            self.help("wrap the call in `unsafe {{ ... }}`, or call a safe Bnlang function that does")
+        }
+        if self.isUnsafeIntrinsic(f) && self.unsafeDepth == 0 {
+            self.error(self.span(e), "`{n}` works on raw memory, so calling it is unsafe")
+            self.help("wrap the call in `unsafe {{ ... }}`")
+        }
+        if self.intrinsicName(f) == "suspendNow" && (self.current == NONE || self.inConst || !self.ast.functions.at(self.current as usize).isAsync) {
+            self.error(self.span(e), "`suspendNow` can only be used in an `async function`")
+        }
+        if self.intrinsicName(f) == "functionAddress" && args.count == 1 {
+            let a = self.ast.ids.at(args.start as usize)
+            var ok = false
+            match self.hir.exprs.at(a as usize) {
+                .Function(g) => {
+                    let gd = self.ast.functions.at(g as usize)
+                    ok = gd.typeParams.count == 0 && self.ownerParams(g).count == 0 && self.hir.fnOwner.at(g as usize) == NONE && gd.closure == 0 && self.intrinsicName(g) == ""
+                }
+                _ => {}
+            }
+            if !ok { self.error(self.span(a), "`functionAddress` needs the name of a function (not generic, not a method)") }
+        }
+        if hasExplicit && d.typeParams.count == 0 {
+            self.error(calleeSpan, "`{n}` has no type parameters")
+            hasExplicit = false
+        }
+        if hasExplicit {
+            for a in explicit {
+                if self.types.isError(a) { hasExplicit = false }
+            }
+        }
+        var map = if d.typeParams.count > 0 { self.instantiate(e, calleeSpan, f, NONE, explicit, hasExplicit) } else { Subst.new() }
+        self.keepInst(e, &map)
+        self.checkArgs(e, f, args, 0, &map)
+        let ret = self.subst(self.fnRet.at(f as usize), &map)
+        return self.callResult(f, ret)
+    }
+
+    // The type arguments of a generic call, for code generation (they may be type variables:
+    // resolved when read).
+    function keepInst(mut self, e: u32, map: &Subst) {
+        if map.to.len() == 0 { return }
+        let start = self.instArgs.len() as u32
+        for a in map.to { self.instArgs.push(a) }
+        self.callInst.set(e as usize, Range { start, count: map.to.len() as u32 })
+    }
+
+    // The explicit arguments of a call against f's parameters, from `first` on (1 for
+    // methods called on a value, whose `self` is the receiver).
+    public function checkArgs(mut self, e: u32, f: u32, args: Range, first: u32, map: &Subst) {
+        let d = self.ast.functions.at(f as usize)
+        let want = d.params.count - first
+        if args.count != want {
+            self.error(self.span(e), "`{self.ast.str(d.name)}` takes {want} argument{if want == 1 { "" } else { "s" }} but {args.count} {if args.count == 1 { "was" } else { "were" }} given")
+        }
+        let printing = d.params.count == 1 && self.isPrintFunction(f)
+        for i, a in self.ast.idsOf(args) {
+            let p = i as u32 + first
+            let pt = if p < d.params.count { self.subst(self.localTypes.at(self.ast.params.at((d.params.start + p) as usize).local as usize), map) } else { NONE }
+            if printing && self.showArg(a, pt) { continue }
+            let saved = self.textArg
+            self.textArg = a
+            let at = self.check(a, pt, true)
+            self.textArg = saved
+            if pt != NONE { self.coerceExpr(a, at, pt, "") }
+        }
+    }
+
+    // `print`, `println`, `eprint`, `eprintln` (also by their Bangla names): they take any value.
+    function isPrintFunction(self, f: u32): bool {
+        let n = self.ast.str(self.ast.functions.at(f as usize).name)
+        if n != "print" && n != "println" && n != "eprint" && n != "eprintln" { return false }
+        return f == self.preludeFunction(n)
+    }
+
+    // `println(value)`: text is printed as it is; any other value as "{value}" shows it. False
+    // for a literal or "..." (checked as usual).
+    function showArg(mut self, a: u32, pt: u32): bool {
+        match self.ast.expr(a).node {
+            .StrLit(_) | .Interp(_) => return false,
+            _ => {}
+        }
+        var t = self.resolve(self.check(a, NONE, true))
+        if self.kind(t) == Kind.IntVar { t = self.unify(t, ISIZE, self.span(a), "") }
+        if self.kind(t) == Kind.FloatVar { t = self.unify(t, F64, self.span(a), "") }
+        if self.types.isError(t) { return true }
+        if self.kind(t) == Kind.Ref && self.kind(self.resolve(self.pointee(t))) == Kind.Str {
+            if pt != NONE { self.coerceExpr(a, t, pt, "") }
+            return true
+        }
+        self.shown.set(a as usize, true)
+        return true
+    }
+
+    // A function the prelude defines (or re-exports), else NONE.
+    public function preludeFunction(self, name: &str): u32 {
+        if let sym = self.ast.names.find(name) {
+            if let item = self.hir.itemOf(self.hir.prelude, sym) {
+                if item.kind == ItemKind.Function { return item.id }
+            }
+        }
+        return NONE
+    }
+
+    function checkMutableIndex(mut self, target: u32, base: u32, what: &str, note: &str): bool {
+        if self.listItems.at(target as usize) != NONE {
+            if self.listItemsMut.at(target as usize) == NONE {
+                self.report(target, what, "its items cannot be changed by position", note, "")
+                return false
+            }
+            self.listWrite.set(target as usize, 1)
+        }
+        let bt0 = self.exprTypes.at(base as usize)
+        if bt0 == NONE { return false }
+        let bt = self.resolve(bt0)
+        if self.types.isError(bt) { return false }
+        if self.kind(bt) == Kind.Ref {
+            if self.isMut(bt) { return true }
+            var p = self.placeText(base)
+            self.report(target, what, "`{p.text()}` is a `&` reference, which is read-only", note, "use a `&mut` reference to change it")
+            return false
+        }
+        if self.isPlace(base) { return self.checkMutablePlace(base, what, note) }
+        self.report(target, what, "this is a temporary value", note, "")
+        return false
+    }
+
+    // ---- generics and interfaces -------------------------------------------------------------
+
+    // The interfaces type parameter `t` is bound by (for `Self` of an interface: that one).
+    public function boundsOf(self, t: u32): List[u32] {
+        var out: List[u32] = List.new()
+        if self.kind(t) != Kind.Param { return out }
+        let p = self.types.get(t).decl
+        if p == NONE {
+            for i in 0..self.ifaceSelf.len() {
+                if self.ifaceSelf.at(i) == t { out.push(i as u32) }
+            }
+            return out
+        }
+        for b in self.ast.idsOf(self.ast.genericParams.at(p as usize).bounds) {
+            match self.hir.types.at(b as usize) {
+                .Interface(i) => out.push(i),
+                _ => {}
+            }
+        }
+        if self.current != NONE { // a method with `@needs("T: Ord")`: T is Ord in its body
+            let d = self.ast.functions.at(self.current as usize)
+            for k in 0..d.attrs.count {
+                let a = self.ast.attrs.at((d.attrs.start + k) as usize)
+                if self.ast.str(a.name) != "needs" { continue }
+                let arg = self.ast.str(a.arg)
+                let iface = self.needIface(arg)
+                if needParam(arg) == self.ast.str(self.ast.genericParams.at(p as usize).name) && iface != NONE { out.push(iface) }
+            }
+        }
+        return out
+    }
+
+    // `@needs("T: Ord")`: the type parameter's name and the interface.
+    function ownerName(self, st: u32, userType: bool): &str {
+        return if userType { self.ast.str(self.ast.structs.at(self.types.get(st).decl as usize).name) } else { self.types.name(st) }
+    }
+
+    // `@needs("T: Ord")`: the type parameter (`T`) and the interface.
+    function needIface(self, arg: &str): u32 {
+        let colon = text.find(arg, ":").or(arg.len())
+        return self.libraryInterface(if colon < arg.len() { text.trim(&arg[colon + 1..]) } else { "" })
+    }
+
+    // The library's interface `name` (`Ord`, `Hash`), or NONE.
+    public function libraryInterface(self, name: &str): u32 {
+        let iface = self.preludeInterface(name)
+        if iface != NONE { return iface }
+        for i in 0..self.ast.interfaces.len() {
+            if self.ast.str(self.ast.interfaces.at(i).name) != name { continue }
+            let m = self.hir.ifaceModule.at(i)
+            if m != NONE && text.startsWith(self.program.modules.items()[m as usize].path.text(), LIBRARY_PREFIX) { return i as u32 }
+        }
+        return NONE
+    }
+
+    public function ifaceName(self, i: u32): &str { return self.ast.str(self.ast.interfaces.at(i as usize).name) }
+
+    // `Eq`, `Ord` and `Num` of the prelude: the compiler gives them to numbers and `char`.
+    public function isBuiltinInterface(self, i: u32): bool {
+        if self.hir.ifaceModule.at(i as usize) != self.hir.prelude { return false }
+        let n = self.ifaceName(i)
+        return n == "Eq" || n == "Ord" || n == "Num"
+    }
+
+    public function hasImpl(mut self, t: u32, iface: u32): bool {
+        for i in 0..self.impls.len() {
+            let x = self.impls.at(i)
+            if x.iface != iface { continue }
+            var m = Subst.new()
+            if self.matchImpl(x, t, &mut m) { return true }
+        }
+        return false
+    }
+
+    // Whether `implement` block x is for type t; `out` gets its type parameters' types (in
+    // order). A generic block's parameters must meet their bounds.
+    public function matchImpl(mut self, x: ImplEntry, t0: u32, out: &mut Subst): bool {
+        let t = self.resolve(t0)
+        if x.params.count == 0 { return self.resolve(x.target) == t }
+        var found: List[u32] = List.new()
+        for k in 0..x.params.count { found.push(NONE) }
+        if !self.bindImpl(x.params, x.target, t, &mut found) { return false }
+        for k in 0..x.params.count {
+            let a = found.at(k as usize)
+            if a == NONE { return false }
+            let pt = self.paramTypes.at((x.params.start + k) as usize)
+            var bs = self.boundsOf(pt)
+            for b in bs {
+                if !self.satisfies(a, b) { return false }
+            }
+            out.add(pt, a)
+        }
+        return true
+    }
+
+    // When a generic `implement` block would be for t but its bounds are not met: says so.
+    function genericImplNote(mut self, t: u32, iface: u32): bool {
+        for i in 0..self.impls.len() {
+            let x = self.impls.at(i)
+            if x.iface != iface || x.params.count == 0 { continue }
+            var found: List[u32] = List.new()
+            for k in 0..x.params.count { found.push(NONE) }
+            if !self.bindImpl(x.params, x.target, t, &mut found) { continue }
+            var need = string.new()
+            for k in 0..x.params.count {
+                let p = x.params.start + k
+                var bs = self.boundsOf(self.paramTypes.at(p as usize))
+                for b in bs {
+                    let a = found.at(k as usize)
+                    if a == NONE || self.satisfies(a, b) { continue }
+                    if need.len() > 0 { need.push(", ") }
+                    var q = self.quote(a)
+                    need.push("{q.text()} does not implement `{self.ifaceName(b)}`")
+                }
+            }
+            self.note("`{self.ifaceName(iface)}` is implemented for `{self.types.name(x.target)}` only where its type parameters meet their bounds: {need.text()}")
+            return true
+        }
+        return false
+    }
+
+    // Matches the target of a generic block (with its parameters) against type t.
+    function bindImpl(mut self, params: Range, pat0: u32, t0: u32, found: &mut List[u32]): bool {
+        let pat = self.resolve(pat0)
+        let t = self.resolve(t0)
+        if pat == t { return true }
+        let pk = self.kind(pat)
+        if pk == Kind.Param {
+            let d = self.types.get(pat).decl
+            if d != NONE && d >= params.start && d < params.start + params.count {
+                let k = (d - params.start) as usize
+                if found.at(k) == NONE {
+                    found.set(k, t)
+                    return true
+                }
+                return found.at(k) == t
+            }
+            return false
+        }
+        if pk != self.kind(t) { return false }
+        let a = self.types.get(pat)
+        let ap = a.pointee
+        let am = a.isMut
+        let al = a.length
+        let ae = a.errorType
+        let ad = a.decl
+        let aa = a.args
+        let b = self.types.get(t)
+        let bp = b.pointee
+        let bm = b.isMut
+        let bl = b.length
+        let be = b.errorType
+        let bd = b.decl
+        let ba = b.args
+        match pk {
+            .Ref | .Ptr => return am == bm && self.bindImpl(params, ap, bp, found),
+            .Array => return al == bl && self.bindImpl(params, ap, bp, found),
+            .Slice | .Optional => return self.bindImpl(params, ap, bp, found),
+            .Result => return self.bindImpl(params, ap, bp, found) && self.bindImpl(params, ae, be, found),
+            .Struct | .Enum | .Fn | .CFn => {
+                if pk != Kind.Fn && pk != Kind.CFn && ad != bd { return false }
+                if aa.count != ba.count { return false }
+                for i in 0..aa.count {
+                    let x = self.types.argIds.at((aa.start + i) as usize)
+                    let y = self.types.argIds.at((ba.start + i) as usize)
+                    if !self.bindImpl(params, x, y, found) { return false }
+                }
+                if pk == Kind.Fn || pk == Kind.CFn { return self.bindImpl(params, ap, bp, found) }
+                return true
+            }
+            _ => return false,
+        }
+    }
+
+    public function satisfies(mut self, t0: u32, iface: u32): bool {
+        let t = self.resolve(t0)
+        if self.types.isError(t) || self.types.isNever(t) { return true }
+        // Every type has `Display`: a type without `implement Display` is shown by the one the
+        // compiler makes (its fields, variant, items; see mir/build.bnl `buildShow`).
+        if iface == self.displayIface { return true }
+        let k = self.kind(t)
+        if k == Kind.Param {
+            var bs = self.boundsOf(t)
+            var ok = false
+            for b in bs {
+                if b == iface { ok = true }
+                // Ord includes Eq: everything that can be ordered can be compared.
+                if self.isBuiltinInterface(b) && self.isBuiltinInterface(iface) && self.ifaceName(b) == "Ord" &&
+                   self.ifaceName(iface) == "Eq" {
+                    ok = true
+                }
+            }
+            return ok
+        }
+        if iface == self.copyIface { return self.isCopy(t) }
+        if iface == self.sendIface { return self.isSend(t) }
+        let isText = k == Kind.Ref && self.kind(self.resolve(self.pointee(t))) == Kind.Str
+        if self.isBuiltinInterface(iface) {
+            let n = self.ifaceName(iface)
+            // `&str` and `string` have `==` and `<`
+            if isText || self.isString(t) { return n != "Num" }
+            if n == "Eq" && (k == Kind.Enum || k == Kind.Struct || k == Kind.Array) { return self.isEqType(t) }
+            let number = k == Kind.Int || k == Kind.Float
+            if n == "Num" { return number }
+            if n == "Ord" { return number || k == Kind.Char }
+            return number || k == Kind.Char || k == Kind.Bool
+        }
+        // `implement I for str`
+        if isText { return self.hasImpl(self.resolve(self.pointee(t)), iface) }
+        if self.hasImpl(t, iface) { return true }
+        return (k == Kind.Struct || k == Kind.Enum || k == Kind.Array) && iface == self.hashIface && self.isHashType(t)
+    }
+
+    // Whether a struct, enum or array without its own `implement Hash` gets the one the
+    // compiler makes (mir/build.bnl `buildHash`): every part has `Hash`, and no part is a raw
+    // pointer (such a type owns memory, as `List` does).
+    function isHashType(mut self, t: u32): bool {
+        let k = self.kind(t)
+        if k == Kind.Array || k == Kind.Optional {
+            let inner = self.resolve(self.pointee(t))
+            return self.kind(inner) != Kind.Ptr && (self.kind(inner) == Kind.Optional || self.satisfies(inner, self.hashIface))
+        }
+        let d = self.ast.structs.at(self.types.get(t).decl as usize)
+        var fields: List[u32] = List.new()
+        if k == Kind.Struct {
+            for i in 0..d.fields.count { fields.push(d.fields.start + i) }
+        } else {
+            for v in 0..d.variants.count {
+                let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                for i in 0..vd.fields.count { fields.push(vd.fields.start + i) }
+            }
+        }
+        for fd in fields {
+            let ft = self.resolve(self.fieldTypeIn(t, fd))
+            let fk = self.kind(ft)
+            if fk == Kind.Ptr { return false }
+            if fk == Kind.Optional { if !self.isHashType(ft) { return false } } else if !self.satisfies(ft, self.hashIface) { return false }
+        }
+        return true
+    }
+
+    // ---- Copy --------------------------------------------------------------------------------
+    // Using a value of a Copy type copies it; using any other value moves it (the old place
+    // cannot be used until it gets a new value).
+    //   numbers, bool, char, references, raw pointers: Copy
+    //   T?, T!E and [N]T: Copy if their parts are
+    //   a struct or enum: Copy if all its fields are, and none holds a raw pointer: such a type
+    //     usually owns memory (List, string). `implement Copy for T {}` makes it Copy anyway.
+    //   a type parameter: Copy if it has the bound `T: Copy`
+
+    function preludeInterface(self, name: &str): u32 {
+        if let sym = self.ast.names.find(name) {
+            if let item = self.hir.itemOf(self.hir.prelude, sym) {
+                if item.kind == ItemKind.Interface { return item.id }
+            }
+        }
+        return NONE
+    }
+
+    public function isCopy(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Struct || k == Kind.Enum {
+            while self.copyCache.len() <= t as usize { self.copyCache.push(0) }
+            let c = self.copyCache.at(t as usize)
+            if c != 0 { return c == 1 }
+            self.copyCache.set(t as usize, 1) // while looking at its fields
+            let ok = !self.needsDrop(t) &&
+                     ((self.copyIface != NONE && self.hasImpl(t, self.copyIface)) || self.notCopyField(t) == NONE)
+            self.copyCache.set(t as usize, if ok { 1 } else { 2 })
+            return ok
+        }
+        if k == Kind.Optional || k == Kind.Array { return self.isCopy(self.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.types.get(t).errorType
+            return self.isCopy(self.pointee(t)) && (e == NONE || self.isCopy(e))
+        }
+        if k == Kind.Param {
+            var bs = self.boundsOf(t)
+            var ok = false
+            for b in bs {
+                // Num is only had by numbers (all Copy); Eq and Ord also by `string`, which is not
+                if b == self.copyIface || (self.isBuiltinInterface(b) && self.ifaceName(b) == "Num") { ok = true }
+            }
+            return ok
+        }
+        // a function value may own what it captured
+        return k != Kind.Slice && k != Kind.Str && k != Kind.Fn
+    }
+
+    // A field may make its struct Copy: a Copy type that is not (and does not hold) a raw pointer.
+    function fieldAllowsCopy(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Ptr { return false }
+        if k == Kind.Optional || k == Kind.Array { return self.fieldAllowsCopy(self.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.types.get(t).errorType
+            return self.fieldAllowsCopy(self.pointee(t)) && (e == NONE || self.fieldAllowsCopy(e))
+        }
+        return self.isCopy(t)
+    }
+
+    // The type of field `fd` (Ast.fieldDecls) in struct or enum type `t` (with its type arguments).
+    public function fieldTypeIn(mut self, t: u32, fd: u32): u32 {
+        let declared = self.fieldTypes.at(fd as usize)
+        if self.types.get(t).args.count == 0 { return self.resolve(declared) }
+        var m = self.substOf(t)
+        let out = self.resolve(self.subst(declared, &m))
+        return out
+    }
+
+    // The first field (Ast.fieldDecls) that keeps struct or enum `t` from being Copy, or NONE.
+    public function notCopyField(mut self, t: u32): u32 {
+        let d = self.ast.structs.at(self.types.get(t).decl as usize)
+        for k in 0..d.fields.count {
+            if !self.fieldAllowsCopy(self.fieldTypeIn(t, d.fields.start + k)) { return d.fields.start + k }
+        }
+        for v in 0..d.variants.count {
+            let vd = self.ast.variants.at((d.variants.start + v) as usize)
+            for k in 0..vd.fields.count {
+                if !self.fieldAllowsCopy(self.fieldTypeIn(t, vd.fields.start + k)) { return vd.fields.start + k }
+            }
+        }
+        return NONE
+    }
+
+    // ---- Drop --------------------------------------------------------------------------------
+    // `function drop(mut self)` in a struct or enum is its cleanup: it runs by itself once, when
+    // a value of the type goes away (the end of its variable's block, or a new value assigned
+    // over it), unless the value was moved. Then the fields are cleaned up too.
+
+    // The `drop` function of struct or enum type t, or NONE.
+    public function dropFunction(self, t: u32): u32 {
+        let k = self.kind(t)
+        if k != Kind.Struct && k != Kind.Enum { return NONE }
+        let d = self.ast.structs.at(self.types.get(t).decl as usize)
+        for f in self.ast.idsOf(d.methods) {
+            let fd = self.ast.functions.at(f as usize)
+            if self.ast.str(fd.name) == "drop" && fd.selfKind == SelfKind.MutRef && fd.params.count == 1 { return f }
+        }
+        return NONE
+    }
+
+    // Whether cleaning up a value of type t may use the references in it: some type in it
+    // has its own `drop` written outside the library. (The library's containers only clean
+    // up their items, and a reference has nothing to clean up.)
+    public function dropUsesRefs(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Struct || k == Kind.Enum {
+            while self.usesCache.len() <= t as usize { self.usesCache.push(0) }
+            let c = self.usesCache.at(t as usize)
+            if c != 0 { return c == 1 }
+            self.usesCache.set(t as usize, 2) // while looking at its parts
+            let f = self.dropFunction(t)
+            var yes = f != NONE && !text.startsWith(self.program.modules.items()[self.hir.fnModule.at(f as usize) as usize].path.text(), LIBRARY_PREFIX)
+            let args = self.types.get(t).args
+            for i in 0..args.count {
+                if !yes && self.dropUsesRefs(self.types.argIds.at((args.start + i) as usize)) { yes = true }
+            }
+            let d = self.ast.structs.at(self.types.get(t).decl as usize)
+            for i in 0..d.fields.count {
+                if !yes && self.dropUsesRefs(self.fieldTypeIn(t, d.fields.start + i)) { yes = true }
+            }
+            for v in 0..d.variants.count {
+                let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                for i in 0..vd.fields.count {
+                    if !yes && self.dropUsesRefs(self.fieldTypeIn(t, vd.fields.start + i)) { yes = true }
+                }
+            }
+            self.usesCache.set(t as usize, if yes { 1 } else { 2 })
+            return yes
+        }
+        if k == Kind.Optional || k == Kind.Array { return self.dropUsesRefs(self.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.types.get(t).errorType
+            return self.dropUsesRefs(self.pointee(t)) || (e != NONE && self.dropUsesRefs(e))
+        }
+        if k == Kind.Param { return !self.isCopy(t) }
+        return k == Kind.TypeVar
+    }
+
+    // Values of type t need cleanup: it, or a part of it, has a `drop` function. A type
+    // parameter may (it depends on the type it stands for).
+    public function needsDrop(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.Struct || k == Kind.Enum {
+            while self.dropCache.len() <= t as usize { self.dropCache.push(0) }
+            let c = self.dropCache.at(t as usize)
+            if c != 0 { return c == 1 }
+            self.dropCache.set(t as usize, 2) // while looking at its fields
+            var yes = self.dropFunction(t) != NONE
+            let d = self.ast.structs.at(self.types.get(t).decl as usize)
+            for i in 0..d.fields.count {
+                if !yes && self.needsDrop(self.fieldTypeIn(t, d.fields.start + i)) { yes = true }
+            }
+            for v in 0..d.variants.count {
+                let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                for i in 0..vd.fields.count {
+                    if !yes && self.needsDrop(self.fieldTypeIn(t, vd.fields.start + i)) { yes = true }
+                }
+            }
+            self.dropCache.set(t as usize, if yes { 1 } else { 2 })
+            return yes
+        }
+        if k == Kind.Optional || k == Kind.Array { return self.needsDrop(self.pointee(t)) }
+        if k == Kind.Result {
+            let e = self.types.get(t).errorType
+            return self.needsDrop(self.pointee(t)) || (e != NONE && self.needsDrop(e))
+        }
+        if k == Kind.Param { return !self.isCopy(t) } // `T: Copy` never needs cleanup
+        return k == Kind.TypeVar || k == Kind.Fn // a closure's variables are given back
+    }
+
+    // A function named `drop` in a struct or enum must be `function drop(mut self)`.
+    function checkDropFunctions(mut self) {
+        for m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) {
+                    let fd = self.ast.functions.at(f as usize)
+                    if self.ast.str(fd.name) != "drop" { continue }
+                    if fd.selfKind != SelfKind.MutRef || fd.params.count != 1 || fd.retExpr != NONE || fd.typeParams.count > 0 {
+                        self.error(fd.nameSpan, "a cleanup function must be `function drop(mut self)`")
+                        self.note("`drop` runs by itself when a value goes away; it takes no other parameters and returns nothing")
+                    }
+                }
+            }
+        }
+    }
+
+    // `implement Copy for T {}`: every field of T must be Copy (raw pointers are allowed).
+    function checkCopyImpls(mut self) {
+        if self.copyIface == NONE { return }
+        for xi in 0..self.impls.len() {
+            let x = self.impls.at(xi)
+            if x.iface != self.copyIface { continue }
+            let k = self.kind(x.target)
+            if k != Kind.Struct && k != Kind.Enum { continue }
+            let d = self.ast.structs.at(self.types.get(x.target).decl as usize)
+            if self.needsDrop(x.target) {
+                var q = self.quote(x.target)
+                self.error(self.ast.impls.at(x.block as usize).span, "{q.text()} cannot be Copy: it, or a part of it, has a cleanup (`drop`), which must run exactly once")
+                continue
+            }
+            var bad = NONE
+            for i in 0..d.fields.count {
+                if bad == NONE && !self.isCopy(self.fieldTypeIn(x.target, d.fields.start + i)) { bad = d.fields.start + i }
+            }
+            for v in 0..d.variants.count {
+                let vd = self.ast.variants.at((d.variants.start + v) as usize)
+                for i in 0..vd.fields.count {
+                    if bad == NONE && !self.isCopy(self.fieldTypeIn(x.target, vd.fields.start + i)) { bad = vd.fields.start + i }
+                }
+            }
+            if bad != NONE {
+                let fd = self.ast.fieldDecls.at(bad as usize)
+                var q = self.quote(x.target)
+                var ft = self.quote(self.fieldTypeIn(x.target, bad))
+                self.error(self.ast.impls.at(x.block as usize).span, "{q.text()} cannot be Copy: its field `{self.ast.str(fd.name)}` has type {ft.text()}, which is not Copy")
+            }
+        }
+    }
+
+    // An enum some of whose variants carry data.
+    public function hasData(self, en: u32): bool {
+        let d = self.ast.structs.at(en as usize)
+        for k in 0..d.variants.count {
+            if self.ast.variants.at((d.variants.start + k) as usize).fields.count > 0 { return true }
+        }
+        return false
+    }
+
+    // Whether `==` compares values of type t: numbers, `char`, `bool`, text, pointers, and
+    // structs, enums, arrays and T? made of such parts (part by part: mir/build.bnl
+    // `buildEquals`). Not a struct holding a raw pointer: such a type owns memory (`List`).
+    public function isEqType(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if self.types.isNumeric(t) || t == CHAR || t == BOOL || k == Kind.Ptr || self.isString(t) { return true }
+        if k == Kind.Ref { return self.kind(self.resolve(self.pointee(t))) == Kind.Str }
+        if k == Kind.Param { return self.paramBound(t, "Eq") }
+        if k == Kind.Array || k == Kind.Optional { return self.isEqType(self.pointee(t)) }
+        if k != Kind.Struct && k != Kind.Enum { return false }
+        let d = self.ast.structs.at(self.types.get(t).decl as usize)
+        if k == Kind.Struct {
+            for i in 0..d.fields.count {
+                let ft = self.resolve(self.fieldTypeIn(t, d.fields.start + i))
+                if self.kind(ft) == Kind.Ptr || !self.isEqType(ft) { return false }
+            }
+            return true
+        }
+        for v in 0..d.variants.count {
+            let vd = self.ast.variants.at((d.variants.start + v) as usize)
+            for i in 0..vd.fields.count {
+                let ft = self.resolve(self.fieldTypeIn(t, vd.fields.start + i))
+                if self.kind(ft) == Kind.Ptr || !self.isEqType(ft) { return false }
+            }
+        }
+        return true
+    }
+
+    // Type parameter `t` has the built-in bound `builtin` (Ord includes Eq).
+    public function paramBound(self, t: u32, builtin: &str): bool {
+        if self.kind(t) != Kind.Param { return false }
+        var bs = self.boundsOf(t)
+        var ok = false
+        for b in bs {
+            if !self.isBuiltinInterface(b) { continue }
+            let n = self.ifaceName(b)
+            if n == builtin || (n == "Ord" && builtin == "Eq") { ok = true }
+        }
+        return ok
+    }
+
+    public function substOf(mut self, inst: u32): Subst {
+        var map = Subst.new()
+        let ty = self.types.get(inst)
+        let k = ty.kind
+        let decl = ty.decl
+        let args = ty.args
+        if (k != Kind.Struct && k != Kind.Enum) || args.count == 0 { return map }
+        let params = self.ast.structs.at(decl as usize).typeParams
+        for i in 0..args.count {
+            if i < params.count {
+                map.add(self.paramTypes.at((params.start + i) as usize), self.types.argIds.at((args.start + i) as usize))
+            }
+        }
+        return map
+    }
+
+    // `t` with the type parameters replaced as `map` says.
+    public function subst(mut self, t0: u32, map: &Subst): u32 {
+        if t0 == NONE || map.from.len() == 0 { return t0 }
+        var t = t0
+        while self.types.isVar(t) && self.types.link(t) != NONE { t = self.types.link(t) }
+        let ty = self.types.get(t)
+        let k = ty.kind
+        let p = ty.pointee
+        let m = ty.isMut
+        let len = ty.length
+        let err = ty.errorType
+        let decl = ty.decl
+        let args = ty.args
+        match k {
+            .Param => {
+                let r = map.get(t)
+                return if r == NONE { t } else { r }
+            }
+            .Ref => {
+                let s = self.subst(p, map)
+                return self.types.ref(s, m)
+            }
+            .Ptr => {
+                let s = self.subst(p, map)
+                return self.types.ptr(s, m)
+            }
+            .Array => {
+                let s = self.subst(p, map)
+                return self.types.array(s, len)
+            }
+            .Slice => {
+                let s = self.subst(p, map)
+                return self.types.slice(s)
+            }
+            .Optional => {
+                let s = self.subst(p, map)
+                return self.types.optional(s)
+            }
+            .Fn => {
+                var ps: List[u32] = List.new()
+                for i in 0..args.count { ps.push(self.subst(self.types.argIds.at((args.start + i) as usize), map)) }
+                let r = self.subst(p, map)
+                let out = self.types.fn(ps.items(), r, m)
+                return out
+            }
+            .CFn => {
+                var ps: List[u32] = List.new()
+                for i in 0..args.count { ps.push(self.subst(self.types.argIds.at((args.start + i) as usize), map)) }
+                let r = self.subst(p, map)
+                return self.types.cfn(ps.items(), r)
+            }
+            .Result => {
+                let v = self.subst(p, map)
+                let e = self.subst(err, map)
+                return self.types.result(v, e)
+            }
+            .Struct | .Enum => {
+                if args.count == 0 { return t }
+                var list: List[u32] = List.new()
+                var changed = false
+                for i in 0..args.count {
+                    let a = self.types.argIds.at((args.start + i) as usize)
+                    let s = self.subst(a, map)
+                    if s != a { changed = true }
+                    list.push(s)
+                }
+                let out = if changed { self.instance(decl, list.items()) } else { t }
+                return out
+            }
+            _ => return t,
+        }
+    }
+
+    public function containsTypeVar(mut self, t0: u32): bool {
+        let t = self.resolve(t0)
+        if t == NONE { return false }
+        let ty = self.types.get(t)
+        if ty.kind == Kind.TypeVar { return true }
+        let p = ty.pointee
+        let e = ty.errorType
+        let args = ty.args
+        if p != NONE && self.containsTypeVar(p) { return true }
+        if e != NONE && self.containsTypeVar(e) { return true }
+        for i in 0..args.count {
+            if self.containsTypeVar(self.types.argIds.at((args.start + i) as usize)) { return true }
+        }
+        return false
+    }
+
+    // A type argument to infer for generic parameter `p` (checked after the function).
+    function freshTypeArg(mut self, p: u32, span: Span, what: &str, hint: &str): u32 {
+        let gp = self.ast.genericParams.at(p as usize)
+        let v = self.types.makeTypeVar(self.ast.str(gp.name))
+        self.pending.push(PendingArg {
+            arg: v, param: self.paramTypes.at(p as usize), span, what: string.from(what), paramName: gp.name,
+            hint: string.from(hint), only: NONE,
+        })
+        return v
+    }
+
+    // Type arguments for calling `f`: the owner struct's (from `ownerInst`, or new ones to
+    // infer) then f's own (written in `explicit` if `hasExplicit`, or new ones to infer).
+    function instantiate(mut self, e: u32, calleeSpan: Span, f: u32, ownerInst: u32, explicit: &[]u32, hasExplicit: bool): Subst {
+        var map = Subst.new()
+        let d = self.ast.functions.at(f as usize)
+        let fname = self.ast.str(d.name)
+        let owner = self.hir.fnOwner.at(f as usize)
+        if owner != NONE {
+            let od = self.ast.structs.at(owner as usize)
+            let on = self.ast.str(od.name)
+            let given = if ownerInst != NONE { self.types.get(ownerInst).args } else { Range { start: 0, count: 0 } }
+            for i in 0..od.typeParams.count {
+                let p = od.typeParams.start + i
+                var a = NONE
+                if i < given.count {
+                    a = self.types.argIds.at((given.start + i) as usize)
+                    self.pending.push(PendingArg {
+                        arg: a, param: self.paramTypes.at(p as usize), span: self.span(e), what: "`{on}`",
+                        paramName: self.ast.genericParams.at(p as usize).name, hint: string.new(), only: NONE,
+                    })
+                } else {
+                    let what = "`{on}`"
+                    let hint = "write the types: `{on}[...].{fname}(...)`"
+                    a = self.freshTypeArg(p, self.span(e), what.text(), hint.text())
+                }
+                map.add(self.paramTypes.at(p as usize), a)
+            }
+        }
+        var useExplicit = hasExplicit
+        let want = d.typeParams.count
+        if hasExplicit && explicit.len() != want as usize {
+            self.error(calleeSpan, "`{fname}` takes {want} type argument{if want == 1 { "" } else { "s" }}, but {explicit.len()} were given")
+            useExplicit = false
+        }
+        for i in 0..want {
+            let p = d.typeParams.start + i
+            var a = NONE
+            if useExplicit {
+                a = explicit[i as usize]
+                self.pending.push(PendingArg {
+                    arg: a, param: self.paramTypes.at(p as usize), span: self.span(e), what: "`{fname}`",
+                    paramName: self.ast.genericParams.at(p as usize).name, hint: string.new(), only: NONE,
+                })
+            } else {
+                let what = "`{fname}`"
+                let hint = "write the types: `{fname}[...](...)`"
+                a = self.freshTypeArg(p, self.span(e), what.text(), hint.text())
+            }
+            map.add(self.paramTypes.at(p as usize), a)
+        }
+        return map
+    }
+
+    // After a function: every type argument must be known and meet its bounds.
+    function finishGenerics(mut self) {
+        var pending = replace(&mut self.pending, List.new()) // taken out while reporting
+        for p in pending {
+            let t = self.resolve(p.arg)
+            if self.containsTypeVar(t) {
+                self.error(p.span, "cannot work out the type `{self.ast.str(p.paramName)}` for {p.what.text()}")
+                if p.hint.len() > 0 { self.help(p.hint.text()) }
+                continue
+            }
+            var bs = self.boundsOf(p.param)
+            if p.only != NONE {
+                bs.clear()
+                bs.push(p.only)
+            }
+            for b in bs {
+                if self.satisfies(t, b) { continue }
+                var q = self.quote(t)
+                let message = "{q.text()} does not implement `{self.ifaceName(b)}`, which `{self.ast.str(p.paramName)}` needs in {p.what.text()}"
+                self.reportBound(p.span, t, b, message.text())
+            }
+        }
+        pending.clear()
+        self.pending = pending // the memory, for reuse
+        self.reportedBounds.clear()
+        for i in 0..self.copyNeeds.len() {
+            let c = self.copyNeeds.at(i)
+            let t = self.resolve(c.t)
+            if self.containsTypeVar(t) || self.types.isError(t) || self.isCopy(t) { continue }
+            let d = self.ast.functions.at(c.f as usize)
+            let n = self.ast.str(d.name)
+            let owner = self.ast.str(self.ast.structs.at(self.hir.fnOwner.at(c.f as usize) as usize).name)
+            var q = self.quote(t)
+            self.error(c.span, "`{n}` gives a copy, but {q.text()} is not Copy")
+            self.label("both copies would be cleaned up")
+            if owner == "List" && n == "pushAll" {
+                self.help("add copies one by one: `for x in items {{ list.push(x.copy()) }}`")
+            } else if owner == "List" {
+                self.help("borrow the item instead: `&list.items()[i]` (or take it out with `remove` or `pop`)")
+            } else if owner == "Map" {
+                self.help("keep values that are not Copy in a `List`, and their positions in the map")
+            }
+        }
+        self.copyNeeds.clear()
+    }
+
+    function reportBound(mut self, span: Span, t: u32, iface: u32, message: &str) {
+        let k = ((t as u64) << 32) | (iface as u64)
+        for x in self.reportedBounds {
+            if x == k { return }
+        }
+        self.reportedBounds.push(k)
+        self.error(span, message)
+        let iname = self.ast.str(self.ast.interfaces.at(iface as usize).name)
+        if self.kind(t) == Kind.Param {
+            self.help("add the bound to the type parameter: `{self.types.name(t)}: {iname}`")
+        } else if iface == self.sendIface && iface != NONE {
+            self.sendNote(t)
+        } else if self.genericImplNote(t, iface) {
+            // explained
+        } else if !self.isBuiltinInterface(iface) {
+            self.help("add `implement {iname} for {self.types.name(t)} {{ ... }}`")
+        } else if iname == "Eq" {
+            self.note("`==` works on numbers, `char`, `bool`, text, and structs, enums and arrays made of them (not of a type that owns memory, as `List`)")
+        }
+    }
+
+    // The function `name` from an `implement` block for `t`, or NONE.
+    function findImplMethod(mut self, t: u32, name: u32, span: Span, out: &mut Subst): u32 {
+        var found = NONE
+        for i in 0..self.impls.len() {
+            let x = self.impls.at(i)
+            var m = Subst.new()
+            if !self.matchImpl(x, t, &mut m) { continue }
+            for f in self.ast.idsOf(self.ast.impls.at(x.block as usize).methods) {
+                if self.ast.functions.at(f as usize).name != name { continue }
+                if found != NONE {
+                    var q = self.quote(t)
+                    self.error(span, "`{self.ast.str(name)}` is in more than one interface implemented for {q.text()}")
+                    return found
+                }
+                found = f
+                for k in 0..m.from.len() { out.add(m.from.at(k), m.to.at(k)) }
+            }
+        }
+        return found
+    }
+
+    function signatureText(mut self, f: u32, map: &Subst): string {
+        let d = self.ast.functions.at(f as usize)
+        var out = "function {self.ast.str(d.name)}("
+        for i in 0..d.params.count {
+            if i > 0 { out.push(", ") }
+            if i == 0 && d.selfKind != SelfKind.None {
+                out.push(if d.selfKind == SelfKind.MutRef { "mut self" } else if d.selfKind == SelfKind.Move { "move self" } else { "self" })
+                continue
+            }
+            let pv = self.ast.params.at((d.params.start + i) as usize).local
+            let pt = self.subst(self.localTypes.at(pv as usize), map)
+            out.push(self.ast.str(self.ast.local(pv).name))
+            out.push(": ")
+            out.push(self.types.name(pt))
+        }
+        out.push(")")
+        let r = self.subst(self.fnRet.at(f as usize), map)
+        if r != NONE && self.kind(r) != Kind.Unit {
+            out.push(": ")
+            out.push(self.types.name(r))
+        }
+        return out
+    }
+
+    // `T` in `max[T](...)` written as an expression: a name, `&T` or `&mut T` (names were
+    // resolved before; errors were reported then).
+    function exprAsType(mut self, e: u32): u32 {
+        match self.ast.expr(e).node {
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Builtin(b) => return self.types.lookup(builtinTypeName(b)),
+                    .Struct(s) => return self.structTypes.at(s as usize),
+                    .TypeParam(p) => {
+                        let pt = self.paramTypes.at(p as usize)
+                        return if pt == NONE { ERROR } else { pt }
+                    }
+                    .SelfType => {
+                        if self.currentSelf != NONE { return self.currentSelf }
+                        if self.currentStruct != NONE { return self.structTypes.at(self.currentStruct as usize) }
+                        return ERROR
+                    }
+                    _ => return ERROR,
+                }
+            }
+            .Unary(op, operand) => {
+                if op != UnaryOp.Ref && op != UnaryOp.RefMut { return ERROR }
+                let inner = self.exprAsType(operand)
+                return if self.types.isError(inner) { inner } else { self.types.ref(inner, op == UnaryOp.RefMut) }
+            }
+            .Index(_, _, _, _, _, _, _) => { // `Pair[i32, f64]`
+                let name = self.typeNameOf(e)
+                return if name.inst == NONE { ERROR } else { name.inst }
+            }
+            _ => return ERROR,
+        }
+    }
+
+    // The struct `e` names if it is a type name (`User` in `User.new()`), with its type
+    // arguments if written (`Pair[i32, f64].new()`: `inst`).
+    function typeNameOf(mut self, e: u32): TypeName {
+        match self.hir.exprs.at(e as usize) {
+            .Struct(s) => return TypeName { s, inst: NONE },
+            _ => {}
+        }
+        match self.ast.expr(e).node {
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                if index == NONE || lo != NONE || hi != NONE { return TypeName { s: NONE, inst: NONE } }
+                match self.hir.exprs.at(base as usize) {
+                    .Struct(s) => {
+                        let tp = self.ast.structs.at(s as usize).typeParams
+                        if tp.count == 0 { return TypeName { s: NONE, inst: NONE } }
+                        var args: List[u32] = List.new()
+                        args.push(self.exprAsType(index))
+                        for m in self.ast.idsOf(more) { args.push(self.exprAsType(m)) }
+                        var bad = args.len() != tp.count as usize
+                        for a in args {
+                            if self.types.isError(a) { bad = true }
+                        }
+                        let inst = if bad { NONE } else { self.instance(s, args.items()) }
+                        return TypeName { s, inst }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return TypeName { s: NONE, inst: NONE }
+    }
+}

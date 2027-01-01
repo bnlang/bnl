@@ -1,0 +1,130 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// AES-GCM (NIST SP 800-38D): encryption with a tag that shows the message was not changed
+// (an AEAD). TLS 1.3's TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384.
+//
+//     import core.crypto.gcm { AesGcm }
+//     let cipher = AesGcm.new(key)?                 // 16 or 32 bytes
+//     var sealed: List[u8] = List.new()
+//     cipher.seal(nonce, aad, message, &mut sealed)?  // 12-byte nonce, never twice with a key
+//     var opened: List[u8] = List.new()
+//     cipher.open(nonce, aad, sealed.items(), &mut opened)?   // fails if anything was changed
+//
+// Constant time: AES as core.crypto.aes; GHASH multiplies bit by bit with masks, no tables.
+
+import alloc.list { List }
+import core.bytes
+import core.crypto.aes { Aes }
+
+public struct AesGcm {
+    aes: Aes
+    hHigh: u64 // H = AES(key, 0): the GHASH key, as two big-endian halves
+    hLow: u64
+
+    public function new(key: &[]u8): AesGcm! {
+        let aes = Aes.new(key)?
+        let zero: [16]u8 = [0; 16]
+        let h = aes.encryptBlock(&zero)
+        return AesGcm { aes: aes, hHigh: bytes.u64Be(&h, 0), hLow: bytes.u64Be(&h, 8) }
+    }
+
+    // Encrypts `message`, adding the ciphertext and the 16-byte tag to `out`. `aad` is
+    // checked by the tag but not encrypted (headers, ...).
+    public function seal(self, nonce: &[]u8, aad: &[]u8, message: &[]u8, out: &mut List[u8]): ! {
+        if nonce.len() != 12 { return error(Error.of(ErrorKind.InvalidInput, "an AES-GCM nonce is 12 bytes")) }
+        let start = out.len()
+        self.counterMode(nonce, message, out)
+        let tag = self.tag(nonce, aad, &out.items()[start..])
+        out.pushAll(&tag)
+    }
+
+    // Checks and decrypts what `seal` made, adding the message to `out`. Fails (InvalidData)
+    // if the tag does not fit: the data was changed, or the key or nonce is wrong; then
+    // nothing is added.
+    public function open(self, nonce: &[]u8, aad: &[]u8, sealed: &[]u8, out: &mut List[u8]): ! {
+        if nonce.len() != 12 { return error(Error.of(ErrorKind.InvalidInput, "an AES-GCM nonce is 12 bytes")) }
+        if sealed.len() < 16 { return error(Error.of(ErrorKind.InvalidData, "the sealed message is too short")) }
+        let body = &sealed[0..sealed.len() - 16]
+        let tag = self.tag(nonce, aad, body)
+        if !bytes.equalSecret(&tag, &sealed[sealed.len() - 16..]) {
+            return error(Error.of(ErrorKind.InvalidData, "the message was changed, or the key is wrong"))
+        }
+        self.counterMode(nonce, body, out)
+    }
+
+    // XORs `data` with AES of counter blocks nonce || 2, 3, ... (1 is for the tag).
+    function counterMode(self, nonce: &[]u8, data: &[]u8, out: &mut List[u8]) {
+        var counter: [16]u8 = [0; 16]
+        for i in 0..12 { counter[i] = nonce[i] }
+        var n: u32 = 2
+        var i: usize = 0
+        while i < data.len() {
+            bytes.putU32Be(&mut counter, 12, n)
+            let stream = self.aes.encryptBlock(&counter)
+            var k: usize = 0
+            while k < 16 && i < data.len() {
+                out.push(data[i] ^ stream[k])
+                i += 1
+                k += 1
+            }
+            n = n.wrappingAdd(1)
+        }
+    }
+
+    function tag(self, nonce: &[]u8, aad: &[]u8, ciphertext: &[]u8): [16]u8 {
+        var y: [2]u64 = [0, 0]
+        self.absorb(&mut y, aad)
+        self.absorb(&mut y, ciphertext)
+        y[0] = y[0] ^ (aad.len() as u64 * 8)
+        y[1] = y[1] ^ (ciphertext.len() as u64 * 8)
+        y = self.times(y)
+        var j0: [16]u8 = [0; 16]
+        for i in 0..12 { j0[i] = nonce[i] }
+        j0[15] = 1
+        let mask = self.aes.encryptBlock(&j0)
+        var out: [16]u8 = [0; 16]
+        bytes.putU64Be(&mut out, 0, y[0])
+        bytes.putU64Be(&mut out, 8, y[1])
+        for i in 0..16 { out[i] = out[i] ^ mask[i] }
+        return out
+    }
+
+    // GHASH over `data` (padded with zeros to 16 bytes).
+    function absorb(self, y: &mut [2]u64, data: &[]u8) {
+        var i: usize = 0
+        while i < data.len() {
+            var block: [16]u8 = [0; 16]
+            var k: usize = 0
+            while k < 16 && i + k < data.len() {
+                block[k] = data[i + k]
+                k += 1
+            }
+            y[0] = y[0] ^ bytes.u64Be(&block, 0)
+            y[1] = y[1] ^ bytes.u64Be(&block, 8)
+            let product = self.times(*y)
+            y[0] = product[0]
+            y[1] = product[1]
+            i += 16
+        }
+    }
+
+    // x times H in GF(2^128), with GCM's bit order: bit by bit, with masks (no branches).
+    function times(self, x: [2]u64): [2]u64 {
+        var zHigh: u64 = 0
+        var zLow: u64 = 0
+        var vHigh = self.hHigh
+        var vLow = self.hLow
+        for i in 0..128 {
+            let word = if i < 64 { x[0] } else { x[1] }
+            let bit = (word >> (63 - (i % 64)) as u64) & 1
+            let take = 0u64.wrappingSub(bit)
+            zHigh = zHigh ^ (vHigh & take)
+            zLow = zLow ^ (vLow & take)
+            let carry = 0u64.wrappingSub(vLow & 1)
+            vLow = (vLow >> 1) | (vHigh << 63)
+            vHigh = (vHigh >> 1) ^ (0xE100000000000000 & carry)
+        }
+        return [zHigh, zLow]
+    }
+}

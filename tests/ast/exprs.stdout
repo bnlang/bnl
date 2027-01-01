@@ -1,0 +1,194 @@
+Function main()
+  Block
+    Let a
+      Binary -
+        Binary +
+          Int 1
+          Binary *
+            Int 2
+            Int 3
+        Binary %
+          Binary /
+            Int 4
+            Int 2
+          Int 3
+    Let b
+      Binary ||
+        Binary &&
+          Binary <
+            Name x
+            Name y
+          Binary <=
+            Name y
+            Name z
+        Unary !
+          Name done
+    Let c
+      Binary |
+        Binary &
+          Name a
+          Name b
+        Binary ^
+          Name c
+          Binary >>
+            Binary <<
+              Name d
+              Int 2
+            Int 1
+    Let d
+      Binary +
+        Cast as u8
+          Unary -
+            Name x
+        Cast as i64
+          Name y
+    Var e
+      Unary &mut
+        Name v
+    Assign =
+      Name e
+      Unary *
+        Name p
+    Assign +=
+      Name total
+      Int 1000u32
+    Assign <<=
+      Name bits
+      Int 2
+    Let f
+      Binary +
+        Binary +
+          Binary +
+            Binary +
+              Binary +
+                Float 1.5e3f32
+                Int 42
+              Int 0xff
+            Char U+0995
+          Char U+000A
+        Bool true
+    Let p
+      StructLit Point
+        x:
+          Int 1
+        y:
+          Name y
+    Let q
+      StructLit geometry.Point
+        x:
+          Int 0
+        y:
+          Int 0
+    Let s
+      StructLit Self
+        x:
+          Int 1
+    Let r
+      Binary +
+        Binary +
+          Binary +
+            Binary +
+              Index
+                Name items
+                Int 0
+              IndexRange ..
+                Name items
+                Int 1
+                (end)
+            IndexRange ..
+              Name items
+              (start)
+              Name n
+          IndexRange ..=
+            Name items
+            Name a
+            Name b
+        IndexRange ..
+          Name items
+          (start)
+          (end)
+    Let g
+      Call
+        Index
+          Name max
+          Name i32
+        Int 1
+        Int 2
+    Let arr
+      Array
+        Int 1
+        Int 2
+        Int 3
+    Let zeros
+      ArrayRepeat
+        Int 0
+        Int 16
+    Let none
+      Null
+    Let t
+      Str "plain \"quoted\" \\ \n"
+    Let raw
+      Str "raw {not a value}"
+    Let msg
+      Interp
+        Str "x = "
+        Name x
+        Str ", sum = "
+        Binary +
+          Name a
+          Name b
+        Str ", {literal} অ "
+        Interp
+          Str "inner "
+          Name y
+    Let color
+      Field .Red
+    Let v
+      OrElse err
+        Try
+          Call
+            Name read
+        Block
+          Return
+            Int 1
+    Let w
+      Call
+        Field .or
+          Call
+            Name parse
+            Name text
+        Int 0
+    UnsafeBlock
+      Assign =
+        Unary *
+          Name ptr
+        Int 1
+    Return
+      Call
+        Name error
+        Str "bad"
+    Return
+      Match
+        Name shape
+        Arm .Circle(r)
+          If
+            Binary >
+              Name r
+              Float 1.0
+          Name r
+        Arm Shape.Rect(w, _) | .Empty
+          Int 0
+        Arm Self.Empty
+          Int 1
+        Arm 1..=9 | -5..0
+          Int 2
+        Arm char 97
+          Int 3
+        Arm "text"
+          Int 4
+        Arm LIMIT
+          Int 5
+        Arm name
+          Int 6
+        Arm _
+          Int 7

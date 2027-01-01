@@ -1,0 +1,358 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for places, operands and
+// values.
+
+import alloc.list { List }
+import app.llvm.llvm { c }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, BinaryOp }
+import app.types.types { Kind, U8 }
+import app.mir.mir { Proj, Constant, Rvalue }
+import std.fs
+import app.codegen.codegen { Codegen, PlaceVal }
+
+implement Codegen {
+    // ---- places and operands -----------------------------------------------------------------
+
+    function placeType(mut self, p: u32): u32 {
+        let pl = self.bd().places.at(p as usize)
+        var t = if pl.local != NONE { self.conc(self.bd().locals.at(pl.local as usize).ty) } else { self.ck.resolve(self.ck.constTypes.at(pl.constant as usize)) }
+        for k in 0..pl.proj.count {
+            let pr = self.bd().projs.at((pl.proj.start + k) as usize)
+            t = self.projType(t, pr)
+        }
+        return t
+    }
+
+    function projType(mut self, t: u32, pr: Proj): u32 {
+        match pr {
+            .Deref => return self.ck.resolve(self.pointee(t)),
+            .Field(i) => return self.fieldType(t, self.ast.structs.at(self.ck.types.get(t).decl as usize).fields.start + i),
+            .Index(_) => return if self.kind(t) == Kind.Str { U8 } else { self.ck.resolve(self.pointee(t)) },
+            .Slice(_, _, _) => {
+                if self.kind(t) == Kind.Str { return t }
+                let item = self.ck.resolve(self.pointee(t))
+                return self.ck.types.slice(item)
+            }
+            .VariantField(v, i) => {
+                let d = self.ck.types.get(t).decl
+                let vd = self.ast.variants.at((self.ast.structs.at(d as usize).variants.start + v) as usize)
+                return self.fieldType(t, vd.fields.start + i)
+            }
+            .Value => return self.ck.resolve(self.pointee(t)),
+            .Error => return self.ck.resolve(self.ck.types.get(t).errorType),
+            .Capture(i) => return self.conc(self.ck.captureType(self.bd().fn, i)),
+        }
+    }
+
+    function placeVal(mut self, p: u32): PlaceVal {
+        let pl = self.bd().places.at(p as usize)
+        var out = PlaceVal { addr: 0 as *mut u8, len: 0 as *mut u8, ty: NONE }
+        if pl.local != NONE {
+            out.addr = self.slots.at(pl.local as usize)
+            out.ty = self.conc(self.bd().locals.at(pl.local as usize).ty)
+        } else {
+            out.addr = self.constantArray(pl.constant)
+            out.ty = self.ck.resolve(self.ck.constTypes.at(pl.constant as usize))
+        }
+        for k in 0..pl.proj.count {
+            let pr = self.bd().projs.at((pl.proj.start + k) as usize)
+            self.indexAt = self.bd().spans.at(p as usize)
+            out = self.project(out, pr)
+        }
+        return out
+    }
+
+    function project(mut self, pv: PlaceVal, pr: Proj): PlaceVal {
+        let t = pv.ty
+        let next = self.projType(t, pr)
+        unsafe {
+            match pr {
+                .Deref => {
+                    let v = ll.LLVMBuildLoad2(self.b, self.lt(t), pv.addr, "".ptr())
+                    if self.isUnsized(next) {
+                        return PlaceVal {
+                            addr: ll.LLVMBuildExtractValue(self.b, v, 0, "".ptr()),
+                            len: ll.LLVMBuildExtractValue(self.b, v, 1, "".ptr()), ty: next,
+                        }
+                    }
+                    return PlaceVal { addr: v, len: 0 as *mut u8, ty: next }
+                }
+                .Field(i) => {
+                    return PlaceVal { addr: ll.LLVMBuildStructGEP2(self.b, self.lt(t), pv.addr, i, "".ptr()), len: 0 as *mut u8, ty: next }
+                }
+                .Index(l) => {
+                    let at = self.indexAt
+                    let i = self.position(l)
+                    let len = self.lengthOf(pv)
+                    // negative positions are huge here
+                    self.checkOrTrap(ll.LLVMBuildICmp(self.b, 35, i, len, "".ptr()), "index out of bounds", at)
+                    var idx: [1]*mut u8 = [i]
+                    return PlaceVal { addr: ll.LLVMBuildGEP2(self.b, self.lt(next), pv.addr, idx.ptr(), 1, "".ptr()), len: 0 as *mut u8, ty: next }
+                }
+                .Slice(lo, hi, inclusive) => {
+                    let at = self.indexAt
+                    let len = self.lengthOf(pv)
+                    let elem = if self.kind(t) == Kind.Str { U8 } else { self.ck.resolve(self.pointee(t)) }
+                    let start = if lo != NONE { self.position(lo) } else { ll.LLVMConstInt(self.usizeType(), 0, 0) }
+                    var end = len
+                    var bad = ll.LLVMConstInt(ll.LLVMInt1TypeInContext(self.ctx), 0, 0)
+                    if hi != NONE {
+                        let h = self.position(hi)
+                        if inclusive { // hi < len, so hi + 1 cannot overflow
+                            bad = ll.LLVMBuildICmp(self.b, 35, h, len, "".ptr())
+                            end = ll.LLVMBuildAdd(self.b, h, ll.LLVMConstInt(self.usizeType(), 1, 0), "".ptr())
+                        } else {
+                            bad = ll.LLVMBuildICmp(self.b, 34, h, len, "".ptr())
+                            end = h
+                        }
+                    }
+                    self.checkOrTrap(ll.LLVMBuildOr(self.b, bad, ll.LLVMBuildICmp(self.b, 34, start, end, "".ptr()), "".ptr()), "range out of bounds", at)
+                    if self.kind(t) == Kind.Str { // text stays UTF-8: both ends between characters
+                        if lo != NONE { self.checkCharStart(pv.addr, start, len, at) }
+                        if hi != NONE { self.checkCharStart(pv.addr, end, len, at) }
+                    }
+                    var idx: [1]*mut u8 = [start]
+                    return PlaceVal {
+                        addr: ll.LLVMBuildGEP2(self.b, self.lt(elem), pv.addr, idx.ptr(), 1, "".ptr()),
+                        len: ll.LLVMBuildSub(self.b, end, start, "".ptr()), ty: next,
+                    }
+                }
+                .VariantField(v, i) => {
+                    let data = ll.LLVMBuildStructGEP2(self.b, self.lt(t), pv.addr, 1, "".ptr())
+                    return PlaceVal { addr: ll.LLVMBuildStructGEP2(self.b, self.variantType(t, v), data, i, "".ptr()), len: 0 as *mut u8, ty: next }
+                }
+                .Value | .Error => {
+                    // `()?`: no data field
+                    if !self.hasValue(next) { return PlaceVal { addr: pv.addr, len: 0 as *mut u8, ty: next } }
+                    return PlaceVal { addr: ll.LLVMBuildStructGEP2(self.b, self.lt(t), pv.addr, 1, "".ptr()), len: 0 as *mut u8, ty: next }
+                }
+                .Capture(i) => { // pv: the closure's first parameter
+                    let env = ll.LLVMBuildLoad2(self.b, self.ptrType(), pv.addr, "".ptr())
+                    let et = self.envType(self.bd().fn)
+                    return PlaceVal { addr: ll.LLVMBuildStructGEP2(self.b, et, env, i + 1, "".ptr()), len: 0 as *mut u8, ty: next }
+                }
+            }
+        }
+    }
+
+    // A position (in local l, any integer type) as a usize.
+    function position(mut self, l: u32): *mut u8 {
+        let t = self.conc(self.bd().locals.at(l as usize).ty)
+        unsafe {
+            let v = ll.LLVMBuildLoad2(self.b, self.lt(t), self.slots.at(l as usize), "".ptr())
+            return ll.LLVMBuildIntCast2(self.b, v, self.usizeType(), if self.ck.types.get(t).isSigned { 1 } else { 0 }, "".ptr())
+        }
+    }
+
+    function lengthOf(mut self, pv: PlaceVal): *mut u8 {
+        if pv.len != 0 as *mut u8 { return pv.len }
+        unsafe { return ll.LLVMConstInt(self.usizeType(), self.ck.types.get(pv.ty).length, 0) }
+    }
+
+    function opType(mut self, op: u32): u32 {
+        return match self.bd().operands.at(op as usize) {
+            .Copy(p) => self.placeType(p),
+            .Const(k) => self.conc(self.bd().consts.at(k as usize).ty),
+        }
+    }
+
+    // The value of an operand (null if its type has no value).
+    function operand(mut self, op: u32): *mut u8 {
+        match self.bd().operands.at(op as usize) {
+            .Copy(p) => {
+                let pv = self.placeVal(p)
+                if !self.hasValue(pv.ty) { return 0 as *mut u8 }
+                var v = 0 as *mut u8
+                unsafe { v = ll.LLVMBuildLoad2(self.b, self.lt(pv.ty), pv.addr, "".ptr()) }
+                if self.dpaths.len() > 0 { self.moved(p) }
+                return v
+            }
+            .Const(k) => return self.constant(self.bd().consts.at(k as usize)),
+        }
+    }
+
+    function constant(mut self, k: Constant): *mut u8 {
+        let t = self.conc(k.ty)
+        unsafe {
+            match k.kind {
+                .Int => return ll.LLVMConstInt(self.lt(t), k.bits, if k.sext { 1 } else { 0 }),
+                .Float => return ll.LLVMConstReal(self.lt(t), k.f),
+                .Bool | .Char => return ll.LLVMConstInt(self.lt(t), k.bits, 0),
+                .Str => {
+                    if k.sym == NONE { return self.text(self.bd().texts.items()[k.bits as usize].text()) }
+                    return self.text(self.ast.str(k.sym))
+                }
+                .Zero => return if self.hasValue(t) { ll.LLVMConstNull(self.lt(t)) } else { 0 as *mut u8 },
+                .Item => return self.aggregateConst(k.sym),
+            }
+        }
+    }
+
+    // A text constant: stored with a trailing 0 byte, so it can also be passed to C functions.
+    function text(mut self, s: &str): *mut u8 {
+        unsafe {
+            let init = ll.LLVMConstStringInContext2(self.ctx, s.ptr(), s.len(), 0)
+            let g = ll.LLVMAddGlobal(self.module, ll.LLVMTypeOf(init), "str".ptr())
+            ll.LLVMSetInitializer(g, init)
+            ll.LLVMSetGlobalConstant(g, 1)
+            ll.LLVMSetLinkage(g, 9) // private
+            ll.LLVMSetUnnamedAddress(g, 2)
+            ll.LLVMSetAlignment(g, 1)
+            var parts: [2]*mut u8 = [g, ll.LLVMConstInt(self.usizeType(), s.len() as u64, 0)]
+            return ll.LLVMConstStructInContext(self.ctx, parts.ptr(), 2, 0)
+        }
+    }
+
+    // The value of an array or text constant (made once).
+    function aggregateConst(mut self, c: u32): *mut u8 {
+        if let v = self.aggConsts.get(c as u64) { return v }
+        let v = self.constInit(self.ast.consts.at(c as usize).init)
+        self.aggConsts.set(c as u64, v)
+        return v
+    }
+
+    // An array constant lives in read-only memory: indexing it reads from there. A static
+    // lives in memory the program can change, starting with its value.
+    function constantArray(mut self, k: u32): *mut u8 {
+        if let g = self.constArrays.get(k as u64) { return g }
+        let d = self.ast.consts.at(k as usize)
+        let v = if d.isStatic { self.constInit(d.init) } else { self.aggregateConst(k) }
+        var g = 0 as *mut u8
+        unsafe {
+            var nameC = if d.isStatic { c("bn.static.{self.ast.str(d.name)}") } else { c(self.ast.str(d.name)) }
+            g = ll.LLVMAddGlobal(self.module, ll.LLVMTypeOf(v), nameC.items().ptr())
+            ll.LLVMSetInitializer(g, v)
+            if d.isStatic {
+                ll.LLVMSetLinkage(g, 8) // internal
+                ll.LLVMSetAlignment(g, ll.LLVMABIAlignmentOfType(self.layout, ll.LLVMTypeOf(v)))
+            } else {
+                ll.LLVMSetGlobalConstant(g, 1)
+                ll.LLVMSetLinkage(g, 9)
+                ll.LLVMSetUnnamedAddress(g, 2)
+            }
+        }
+        self.constArrays.set(k as u64, g)
+        return g
+    }
+
+    // A constant's value from its expression.
+    function constInit(mut self, e: u32): *mut u8 {
+        let t = self.ck.resolve(self.ck.exprTypes.at(e as usize))
+        match self.ast.expr(e).node {
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                let elem = self.ck.resolve(self.pointee(t))
+                var xs: List[*mut u8] = List.new()
+                if repeatValue != NONE {
+                    let x = self.constInit(repeatValue)
+                    for i in 0..self.ck.types.get(t).length { xs.push(x) }
+                } else {
+                    for x in self.ast.idsOf(elems) { xs.push(self.constInit(x)) }
+                }
+                var out = 0 as *mut u8
+                unsafe { out = ll.LLVMConstArray2(self.lt(elem), xs.items().ptr(), xs.len() as u64) }
+                return out
+            }
+            .StrLit(value) => return self.text(self.ast.str(value)),
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Const(c) => {
+                        let ct = self.ck.resolve(self.ck.constTypes.at(c as usize))
+                        if self.kind(ct) == Kind.Array || self.kind(ct) == Kind.Ref { return self.aggregateConst(c) }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let v = self.ck.evalConst(e)
+        unsafe {
+            if self.kind(t) == Kind.Float { return ll.LLVMConstReal(self.lt(t), v.f) }
+            let signed = self.kind(t) == Kind.Int && self.ck.types.get(t).isSigned
+            return ll.LLVMConstInt(self.lt(t), v.bits, if signed { 1 } else { 0 })
+        }
+    }
+
+    // ---- values ------------------------------------------------------------------------------
+
+    function rvalue(mut self, rv: Rvalue): *mut u8 {
+        unsafe {
+            match rv {
+                .Use(op) => return self.operand(op),
+                .Ref(p) => {
+                    let pv = self.placeVal(p)
+                    if pv.len != 0 as *mut u8 { return self.makeFat(pv.addr, pv.len) }
+                    return pv.addr
+                }
+                .Binary(op, a, b) => return self.binary(op, a, b),
+                .Neg(a) => return ll.LLVMBuildFNeg(self.b, self.operand(a), "".ptr()),
+                .Not(a) => return ll.LLVMBuildNot(self.b, self.operand(a), "".ptr()),
+                .Cast(a, to) => return self.cast(a, self.conc(to)),
+                .Aggregate(ty, args) => {
+                    let t = self.conc(ty)
+                    var agg = ll.LLVMGetPoison(self.lt(t))
+                    for i in 0..args.count {
+                        let v = self.operand(self.idAt(args, i))
+                        if v != 0 as *mut u8 { agg = ll.LLVMBuildInsertValue(self.b, agg, v, i, "".ptr()) }
+                    }
+                    return agg
+                }
+                .Repeat(ty, a) => return self.repeat(self.conc(ty), a),
+                .Variant(ty, v, args) => return self.variant(self.conc(ty), v, args),
+                .Tagged(ty, tag, a) => {
+                    // a `()` inside has no data field
+                    let data = if a != NONE && self.hasValue(self.opType(a)) { self.operand(a) } else { 0 as *mut u8 }
+                    return self.makeTagged(self.conc(ty), tag, data)
+                }
+                .Fat(ty, a, b) => return self.makeFat(self.operand(a), self.operand(b)),
+                .Len(p) => {
+                    let pv = self.placeVal(p)
+                    return self.lengthOf(pv)
+                }
+                .Addr(p) => return self.placeVal(p).addr,
+                .Tag(p) => {
+                    let pv = self.placeVal(p)
+                    let tagT = if self.kind(pv.ty) == Kind.Enum { self.tagType(pv.ty) } else { ll.LLVMInt8TypeInContext(self.ctx) }
+                    let tag = ll.LLVMBuildLoad2(self.b, tagT, ll.LLVMBuildStructGEP2(self.b, self.lt(pv.ty), pv.addr, 0, "".ptr()), "".ptr())
+                    return ll.LLVMBuildIntCast2(self.b, tag, ll.LLVMInt32TypeInContext(self.ctx), 0, "".ptr())
+                }
+                .PtrAdd(a, b) => {
+                    let pt = self.opType(a)
+                    let p = self.operand(a)
+                    var idx: [1]*mut u8 = [self.operand(b)]
+                    return ll.LLVMBuildGEP2(self.b, self.lt(self.ck.resolve(self.pointee(pt))), p, idx.ptr(), 1, "".ptr())
+                }
+                .Wrapping(op, a, b) => {
+                    let x = self.operand(a)
+                    let y = self.operand(b)
+                    if op == BinaryOp.Add { return ll.LLVMBuildAdd(self.b, x, y, "".ptr()) }
+                    if op == BinaryOp.Sub { return ll.LLVMBuildSub(self.b, x, y, "".ptr()) }
+                    return ll.LLVMBuildMul(self.b, x, y, "".ptr())
+                }
+                .SizeOf(ty) => return ll.LLVMConstInt(self.usizeType(), self.sizeOf(self.conc(ty)), 0),
+                .Closure(f, inst, args) => return self.makeClosure(f, inst, args),
+                .FnRef(f) => {
+                    if self.ck.isCFunction(f) { // its address, called the C way
+                        let d = self.ast.functions.at(f as usize)
+                        return if d.body == NONE { self.instance(f, &[]) } else { self.cThunk(f) }
+                    }
+                    var fs: [2]*mut u8 = [self.thunk(f), ll.LLVMConstNull(self.ptrType())]
+                    return ll.LLVMConstStructInContext(self.ctx, fs.ptr(), 2, 0)
+                }
+                .FnRefWrapped(f, ty, tag) => {
+                    var fs: [2]*mut u8 = [self.wrappingThunk(f, self.conc(ty), tag), ll.LLVMConstNull(self.ptrType())]
+                    return ll.LLVMConstStructInContext(self.ctx, fs.ptr(), 2, 0)
+                }
+                .FnAddr(f) => return self.instance(f, &[]),
+                .Atomic(op, a, x, y) => return self.atomic(op, a, x, y),
+                .AlignOf(ty) => {
+                    let t = self.conc(ty)
+                    let n = if self.hasValue(t) { ll.LLVMABIAlignmentOfType(self.layout, self.lt(t)) as u64 } else { 1 }
+                    return ll.LLVMConstInt(self.usizeType(), n, 0)
+                }
+            }
+        }
+    }
+}

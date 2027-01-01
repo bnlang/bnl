@@ -1,0 +1,101 @@
+// exit: 0
+// `T?` (may be null) and `T!` (may fail): null, `?`, `or err`, `return error`, `if let`.
+
+struct User {
+    id: i32
+    age: i32
+}
+
+function findUser(id: i32): User? {
+    if id <= 0 {
+        return null
+    }
+    return User { id, age: id * 10 }      // wrapped into User? automatically
+}
+
+function ageOf(id: i32): i32? {
+    let user = findUser(id)?           // null goes back to the caller
+    return user.age
+}
+
+function parseDigit(c: char): i32! {
+    if c < '0' || c > '9' {
+        return error("not a digit")
+    }
+    return (c as u8 - '0' as u8) as i32
+}
+
+function parseNumber(text: &str): i32! {
+    let bytes = text.bytes()
+    if bytes.len() == 0 {
+        return error("empty text")
+    }
+    var n = 0
+    for i in 0..bytes.len() {
+        n = n * 10 + parseDigit(bytes[i] as char)?
+    }
+    return n
+}
+
+function check(n: i32): ! {               // returns nothing, but may fail
+    if n > 100 {
+        return error("too big")
+    }
+}
+
+function show(text: &str) {
+    let n = parseNumber(text) or err {
+        print("error: ")
+        println(err.message.text())
+        return
+    }
+    printInt(n as i64)
+    println("")
+}
+
+function main(): i32 {
+    if let u = findUser(4) {
+        printInt(u.age as i64)
+        println("")
+    }
+    if let u = findUser(0) {
+        println("not printed")
+    } else {
+        println("no user 0")
+    }
+    let missing = findUser(-1)
+    if missing == null {
+        println("missing is null")
+    }
+    printInt((ageOf(7).or(-1)) as i64)
+    println("")
+    printInt((ageOf(0).or(-1)) as i64)
+    println("")
+
+    show("1234")
+    show("12x4")
+    show("")
+
+    check(5) or err {
+        println(err.message.text())
+    }
+    check(500) or err {
+        println(err.message.text())
+    }
+
+    made(9) or err {
+        var filler = string.from("memory used again after the message's text")
+        println(err.message.text())
+    }
+
+    let maybe: i32? = if missing == null { 7 } else { null }
+    printInt((maybe.or(0)) as i64)
+    println("")
+    return 0
+}
+
+// An error message made where it is thrown (the Error keeps its own copy).
+function made(n: i32): i32! {
+    if n > 2 { return error("too big: {n} > 2") }
+    return n
+}

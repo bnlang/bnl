@@ -1,0 +1,14 @@
+docs/notes.tar.gz | notes.tar.gz | gz | notes.tar | docs
+/ | C:\ | [] | b | []
+a,b,c,
+C:\abs
+slept ok true
+unix ok true
+var হ্যালো
+missing true
+isDir true false
+size 5
+moved true false
+cd true
+removeDir non-empty: cannot delete the folder build/tmp_std_test/a (is it empty?)
+gone false

@@ -1,0 +1,15 @@
+// `match` on a T? must handle null and every value inside; `null` has an arm of its own.
+function main() {
+    let x: i32? = 5
+    match x {
+        n => println("{n}"),
+    }
+    match x {
+        null => println("none"),
+        1 => println("one"),
+    }
+    match x {
+        null | 1 => println("none or one"),
+        _ => println("other"),
+    }
+}

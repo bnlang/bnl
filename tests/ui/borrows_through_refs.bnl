@@ -1,0 +1,68 @@
+// A `&mut` variable (`self` too) given to a call lets it change everything the variable
+// reaches: a borrow made through the variable, or returned by a method of it, may not be in
+// use then. A `&` it is given to only must not meet a `&mut` borrow.
+struct Table {
+    list: List[i32]
+    function get(self, i: usize): &i32 { return &self.list.items()[i] }
+    function getMut(mut self, i: usize): &mut i32 { return &mut self.list.itemsMut()[i] }
+    function grow(mut self) { self.list.push(1) }
+    function size(self): usize { return self.list.len() }
+}
+
+function grow(t: &mut Table) { t.grow() }
+
+function methodResult(t: &mut Table) {
+    let r = t.get(0)
+    t.grow()
+    println(*r)
+}
+
+function givenOn(t: &mut Table) {
+    let r = t.get(0)
+    grow(t)
+    println(*r)
+}
+
+function fieldBorrow(t: &mut Table) {
+    let r = &t.list
+    t.grow()
+    println(r.len())
+}
+
+function readWhileMut(t: &mut Table) {
+    let m = t.getMut(0)
+    println(t.size())
+    *m = 1
+}
+
+struct Owner {
+    t: Table
+    function run(mut self) {
+        let r = self.t.get(0)
+        self.again()
+        println(*r)
+    }
+    function again(mut self) { self.t.grow() }
+}
+
+// allowed: shared borrows together, a borrow no longer used, the same in a loop
+function fine(t: &mut Table): i32 {
+    let a = t.get(0)
+    let b = t.get(1)
+    var n = *a + *b + t.size() as i32
+    let c = t.get(0)
+    n += *c
+    t.grow()
+    let m = t.getMut(0)
+    *m = 5
+    t.grow()
+    for i in 0..2 {
+        let x = t.get(i)
+        n += *x
+        t.grow()
+    }
+    grow(t)
+    return n
+}
+
+function main() {}

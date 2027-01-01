@@ -1,0 +1,41 @@
+// Laid out badly on purpose: `bnl fmt` must give layout.formatted.
+import std.fs { readFile }
+
+struct Point{x:i32,y:i32}
+
+  function   main(){
+let x=5   // five, comment kept where it was
+    var names:List[&str]=List.new()
+  if x>3&&x<10{println("big {x}")}else{println("small")}
+
+
+
+        names.push( "a" ) ;
+    let y = -x*2+ half(-1,x)
+    let p = Point { x: 1, y:2 }
+    let s = &names[0..1]
+    let t = readFile("a.txt") or err { string.from("") }
+    let m: Map[&str, u32] = [:]
+    for i in 0..names.len() { if !names.isEmpty() { break } }
+    let raw = r#"kept
+      as   it is"#
+    /* a block comment
+         over lines, kept */
+    match x {
+    5 => println("five"),
+        _ => {},
+    }
+    let total = half(1,
+                     2) +
+                half(3, 4)
+    let text = if x > 1 {
+                   "many"
+    } else { "none" }
+    let size = if x > 9 { "big" }
+               else if x > 3 { "medium" }
+               else { "small" }
+}
+
+function half(a:i32,b:i32):i32{return (a+b)/2}
+
+function check(a: [2]*mut u8, b: &[]&str): ! {}

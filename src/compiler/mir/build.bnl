@@ -1,0 +1,177 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Building MIR from the type-checked Ast (THIR), one body per function. Sugar (`for`, `if let`,
+// `?`, `or err`, `&&`, interpolation, `match`) becomes blocks, branches and calls. The
+// Builder's functions are in build/: generated, values, control, calls.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.basic.take { replace }
+import app.resolve.load { LIBRARY_PREFIX }
+import core.text
+import app.ast.ast { Ast, FORMAT_PRECISION, FORMAT_WIDTH, FORMAT_ZERO, FORMAT_RIGHT, FORMAT_LEFT, NONE, Range, BinaryOp, UnaryOp, ExprNode, StmtNode, PatternKind, SelfKind, Span, CLOSURE_NONE, CLOSURE_ARROW }
+import app.hir.hir { Hir, Res, Item, ItemKind }
+import app.types.types { Kind, UNIT, NEVER, BOOL, CHAR, USIZE, U8, U32, U64, I64, I128, F64, ISIZE, STR }
+import app.types.check { Checker, WRAP_NONE, WRAP_SOME, WRAP_OK_SOME, WRAP_FN_OK, WRAP_FN_SOME, CAPTURE_MOVE }
+import app.mir.mir {
+    Body, Place, Proj, Operand, ConstKind, Constant, Rvalue, StatementKind, Callee, Terminator,
+    ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_SWAP, ATOMIC_COMPARE_SWAP, VOLATILE_LOAD, VOLATILE_STORE,
+    CORO_RESUME, CORO_DONE, CORO_DESTROY, CORO_PROMISE,
+}
+import app.mir.build.generated
+import app.mir.build.values
+import app.mir.build.control
+import app.mir.build.calls
+
+struct LoopTargets {
+    continueTo: u32
+    breakTo: u32
+    scoped: usize // Builder.scoped.len() when the loop starts: break / continue end the rest
+}
+
+public struct Builder {
+    ck: &mut Checker
+    ast: &Ast
+    hir: &Hir
+    public body: Body
+    block: u32                // the block being filled
+    locals: Map[u64, u32]     // Ast local -> MIR local
+    loops: List[LoopTargets]
+    frees: List[u32]          // strings made for a call's `&str` arguments: freed after the call
+    scoped: List[u32]         // locals needing cleanup, in the open blocks (inner ones last)
+    scopes: List[usize]       // per open block: scoped.len() when it started
+    stringType: u32           // the prelude's `string` (for interpolation), or NONE
+    stringNew: u32
+    stringPush: u32
+    stringText: u32
+    stringFree: u32
+    stringFrom: u32
+    format: u32               // Display.format
+    hash: u32                 // Hash.hash (core.hash), or NONE
+    // in a closure: the local holding the address of what it holds; else NONE
+    env: u32
+
+    public function new(ck: &mut Checker, ast: &Ast, hir: &Hir): Builder {
+        var b = Builder {
+            ck, ast, hir, body: Body.new(NONE, UNIT), block: 0, locals: Map.new(), loops: List.new(),
+            frees: List.new(), scoped: List.new(), scopes: List.new(), stringType: NONE, stringNew: NONE, stringPush: NONE, stringText: NONE,
+            stringFree: NONE, stringFrom: NONE, format: NONE, hash: NONE, env: NONE,
+        }
+        if let s = b.preludeItem("string") {
+            if s.kind == ItemKind.Struct {
+                b.stringType = b.ck.structTypes.at(s.id as usize)
+                b.stringNew = b.method(s.id, "new")
+                b.stringPush = b.method(s.id, "push")
+                b.stringText = b.method(s.id, "text")
+                b.stringFree = b.method(s.id, "free")
+                b.stringFrom = b.method(s.id, "from")
+            }
+        }
+        if let d = b.preludeItem("Display") {
+            if d.kind == ItemKind.Interface {
+                let ms = b.ast.interfaces.at(d.id as usize).methods
+                if ms.count > 0 { b.format = b.ast.ids.at(ms.start as usize) }
+            }
+        }
+        if b.ck.hashIface != NONE {
+            let ms = b.ast.interfaces.at(b.ck.hashIface as usize).methods
+            if ms.count > 0 { b.hash = b.ast.ids.at(ms.start as usize) }
+        }
+        return b
+    }
+
+    function preludeItem(self, name: &str): Item? {
+        if let sym = self.ast.names.find(name) { return self.hir.itemOf(self.hir.prelude, sym) }
+        return null
+    }
+
+    function method(self, s: u32, name: &str): u32 {
+        if let sym = self.ast.names.find(name) { return self.hir.findMethod(s, sym) }
+        return NONE
+    }
+
+    // ---- bodies ------------------------------------------------------------------------------
+
+    // The body of function f (it must have one). The builder keeps nothing of it.
+    public function build(mut self, f: u32): Body {
+        let d = self.ast.functions.at(f as usize)
+        let ret = self.ck.resolve(self.ck.fnRet.at(f as usize))
+        self.body = Body.new(f, ret)
+        self.locals.clear()
+        self.loops.clear()
+        self.frees.clear()
+        self.scoped.clear()
+        self.scopes.clear()
+        self.env = NONE
+        if d.closure != CLOSURE_NONE { // its first parameter: the address of what it holds
+            self.env = self.body.addLocal(self.ck.types.ptr(U8, true), NONE)
+        }
+        for p in self.ast.params.items()[d.params.start as usize..(d.params.start + d.params.count) as usize] {
+            self.localOf(p.local)
+        }
+        self.body.params = d.params.count + if self.env != NONE { 1 } else { 0 }
+        self.block = self.body.addBlock()
+        // nothing runs until it is first polled (dropped before: its parameters' cleanup)
+        if d.isAsync {
+            let start = self.body.addBlock()
+            self.suspend(start)
+        }
+        var ends = false // `(x) => { ... }` of a `!` function, without a value: as a function body
+        if d.closure == CLOSURE_ARROW && self.ty(d.body) == UNIT && self.kind(ret) == Kind.Result && self.pointee(ret) == UNIT {
+            match self.ast.expr(d.body).node {
+                .Block(stmts, close, isUnsafe) => { ends = true }
+                _ => {}
+            }
+        }
+        if d.closure == CLOSURE_ARROW && !ends { // `(x) => value`: the body is the value returned
+            let op = self.operand(d.body)
+            if self.open() { self.returnValue(op) }
+        } else {
+            self.intoRaw(NONE, d.body)
+        }
+        if self.open() {
+            if self.ck.types.kind(ret) == Kind.Result && self.ck.types.pointee(ret) == UNIT {
+                self.returnValue(self.tagged(ret, 0, NONE)) // a `!` function: success
+            } else if ret == UNIT {
+                self.dropDownTo(0)
+                self.terminate(Terminator.Return(NONE))
+            } else {
+                self.terminate(Terminator.Unreachable) // the type checker proved it is not reached
+            }
+        }
+        return replace(&mut self.body, Body.new(NONE, UNIT))
+    }
+
+    // ---- small helpers -------------------------------------------------------------------------
+
+    function ty(mut self, e: u32): u32 { return self.ck.resolve(self.ck.exprTypes.at(e as usize)) }
+    function kind(self, t: u32): Kind { return self.ck.types.kind(t) }
+    function pointee(self, t: u32): u32 { return self.ck.types.pointee(t) }
+    function hasValue(self, t: u32): bool {
+        let k = self.kind(t)
+        return k != Kind.Unit && k != Kind.Never && k != Kind.Error
+    }
+
+    // The type `e` has where it is used (after wrapping in T? / T!E, or &[N]T -> &[]T).
+    function usedType(mut self, e: u32): u32 {
+        let to = self.ck.coerceTo.at(e as usize)
+        return if to != NONE { self.ck.resolve(to) } else { self.ty(e) }
+    }
+
+    function localOf(mut self, v: u32): u32 {
+        if let l = self.locals.get(v as u64) { return l }
+        let t = self.ck.localTypes.at(v as usize)
+        let l = self.body.addLocal(if t == NONE { UNIT } else { self.ck.resolve(t) }, self.ast.local(v).name)
+        self.body.locals.itemsMut()[l as usize].span = self.ast.local(v).span
+        self.locals.set(v as u64, l)
+        self.scope(l)
+        return l
+    }
+
+    function temp(mut self, t: u32): u32 {
+        let l = self.body.addLocal(t, NONE)
+        self.scope(l)
+        return l
+    }
+}

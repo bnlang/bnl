@@ -1,0 +1,55 @@
+// arch: !wasm32 (needs threads: not in WebAssembly)
+// exit: 0
+// The heap from many threads at once: blocks of every size class (and some big ones) are
+// made, filled with a pattern of their own, checked and given back, in different orders. Two
+// threads given the same block would see each other's pattern.
+import alloc.list { List }
+import std.thread
+import std.thread { Thread }
+
+function work(seed: u32): u32 {
+    var bad: u32 = 0
+    var x = seed
+    var kept: List[List[u8]] = List.new()
+    for round in 0..20000 {
+        x = x.wrappingMul(1103515245).wrappingAdd(12345)
+        let size = ((x >> 8) % 2600) as usize + (if round % 97 == 0 { 9000 } else { 0 })
+        let mark = (x >> 24) as u8
+        var block: List[u8] = List.withCapacity(size)
+        for i in 0..size { block.push(mark ^ (i as u8)) }
+        kept.push(block)
+        if kept.len() > 40 || (x & 7) == 0 {
+            let at = ((x >> 4) as usize) % kept.len()
+            let b = kept.remove(at)
+            if b.len() > 0 {
+                let m = b.items()[0]
+                for i in 0..b.len() {
+                    if b.items()[i] != m ^ (i as u8) { bad += 1 }
+                }
+            }
+        }
+    }
+    for b in kept {
+        if b.len() > 0 {
+            let m = b.items()[0]
+            for i in 0..b.len() {
+                if b.items()[i] != m ^ (i as u8) { bad += 1 }
+            }
+        }
+    }
+    return bad
+}
+
+function main(): i32 {
+    var threads: List[Thread[u32]] = List.new()
+    for t in 0..8 {
+        let seed = (t * 7919 + 1) as u32
+        threads.push(thread.spawn(move () => work(seed)))
+    }
+    var bad: u32 = 0
+    while threads.len() > 0 {
+        if let t = threads.pop() { bad += t.join() }
+    }
+    println("{bad} damaged bytes")
+    return bad as i32
+}

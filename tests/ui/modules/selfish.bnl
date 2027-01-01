@@ -1,0 +1,3 @@
+// A module used by ../name_decl_errors.bnl: it imports itself.
+
+import "./selfish.bnl"

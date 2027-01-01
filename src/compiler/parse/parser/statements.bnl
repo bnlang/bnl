@@ -1,0 +1,510 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Parsing (app.parse.parser): the functions of Parser for closures and statements.
+
+import alloc.list { List }
+import app.lex.token { TokenKind, BANGLA, keywordIndex }
+import app.ast.ast {
+    Word, Span, Range, NONE, join, emptyRange, namedType, newLocal, TypeKind, ExprNode, Expr,
+    StmtNode, Stmt, Param, SelfKind, GenericParam, FunctionDecl, InterfaceDecl, ImplDecl,
+    CLOSURE_ARROW, CLOSURE_FULL,
+}
+import app.parse.parser { Parser, assignOp, spanOf, store }
+
+implement Parser {
+    // ---- closures ------------------------------------------------------------------------------
+
+    // Does `(` at the current token start the parameters of `(x, y) => ...`?
+    function arrowAhead(self): bool {
+        if self.noArrow { return false }
+        var depth = 0
+        var k: usize = 0
+        for {
+            let kd = self.kind(k)
+            if kd == TokenKind.Eof { return false }
+            if kd == TokenKind.LParen || kd == TokenKind.LBracket { depth += 1 }
+            if kd == TokenKind.RParen || kd == TokenKind.RBracket {
+                depth -= 1
+                if depth == 0 { return self.kind(k + 1) == TokenKind.FatArrow }
+            }
+            k += 1
+        }
+        return false
+    }
+
+    // The parameters of a closure, from `(` to `)`. Types may be left out in the short form.
+    function closureParams(mut self, needTypes: bool): Range {
+        var params: List[Param] = List.new()
+        self.expect(TokenKind.LParen, "`(`")
+        while !self.at(TokenKind.RParen) && !self.at(TokenKind.Eof) {
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a parameter name")
+                break
+            }
+            let vspan = self.peekSpan()
+            var v = newLocal(self.takeName(), vspan)
+            v.isParam = true
+            var p = Param { local: self.ast.addLocal(v), typeExpr: NONE }
+            if needTypes {
+                if self.expect(TokenKind.Colon, "`:` and a type after the parameter name") { p.typeExpr = self.parseType() }
+                if p.typeExpr == NONE { p.typeExpr = self.ast.addType(namedType(vspan, 0)) }
+            } else if self.eat(TokenKind.Colon) {
+                p.typeExpr = self.parseType()
+            }
+            params.push(p)
+            if !self.eat(TokenKind.Comma) { break }
+        }
+        self.expect(TokenKind.RParen, "`)`")
+        return store(&mut self.ast.params, params)
+    }
+
+    // `(x) => value`, `(x) => { ... }`, `function(x: i32): i32 { ... }`, each maybe after `move`.
+    function parseClosure(mut self): u32 {
+        let start = self.peekSpan()
+        let isMove = self.eat(TokenKind.KwMove)
+        let full = self.at(TokenKind.KwFunction)
+        if full { self.advance() }
+        var f = FunctionDecl {
+            span: start, name: self.ast.intern("closure"), nameSpan: start, isPublic: false,
+            selfKind: SelfKind.None, selfSpan: start, typeParams: self.outerTypeParams, attrs: emptyRange(),
+            isExtern: false, isJs: false, params: emptyRange(), retExpr: NONE, body: NONE,
+            closure: if full { CLOSURE_FULL } else { CLOSURE_ARROW }, isAsync: false,
+        }
+        if !self.at(TokenKind.LParen) {
+            self.errorExpected(if full { "`(` and the parameters" } else { "`(` and the parameters of a closure" })
+            return self.errorExpr(start)
+        }
+        let savedArrow = self.noArrow
+        self.noArrow = false
+        let saved = self.allowStruct()
+        f.params = self.closureParams(full)
+        f.nameSpan = join(start, self.prevSpan())
+        if full {
+            if self.eat(TokenKind.Colon) { f.retExpr = self.parseType() }
+            if !self.at(TokenKind.LBrace) {
+                self.errorExpected("`{{` to start the function body")
+                self.restore(saved)
+                self.noArrow = savedArrow
+                return self.errorExpr(start)
+            }
+            f.body = self.parseBlock()
+        } else {
+            self.expect(TokenKind.FatArrow, "`=>` after the parameters")
+            f.body = if self.at(TokenKind.LBrace) { self.parseBlock() } else { self.parseExpr() }
+        }
+        self.restore(saved)
+        self.noArrow = savedArrow
+        f.span = join(start, self.exprSpan(f.body))
+        let span = f.span
+        self.ast.functions.push(f)
+        let id = self.ast.functions.len() as u32 - 1
+        return self.ast.addExpr(span, ExprNode.Closure(id, isMove))
+    }
+
+    // A type, with `?` (may be null) and `!` / `!E` (may fail) after it. They apply to the
+    // whole type before them: `&str?` is an optional reference.
+    function parseType(mut self): u32 {
+        var t = self.parseTypeBase()
+        while t != NONE && (self.at(TokenKind.Question) || self.at(TokenKind.Bang)) {
+            let tspan = self.ast.typeExpr(t).span
+            var w = namedType(tspan, 0)
+            w.inner = t
+            if self.advance().kind == TokenKind.Question {
+                w.kind = TypeKind.Optional
+            } else {
+                w.kind = TypeKind.Result
+                if self.startsType() { w.error = self.parseTypeBase() }
+            }
+            w.span = join(tspan, self.prevSpan())
+            t = self.ast.addType(w)
+        }
+        return t
+    }
+
+    function startsType(self): bool {
+        return match self.kind(0) {
+            .Ident | .KwSelfType | .Amp | .LBracket | .KwFunction => true,
+            .KwExtern => self.kind(1) == TokenKind.StringLit,
+            .Star => self.kind(1) == TokenKind.KwConst || self.kind(1) == TokenKind.KwMut,
+            _ => false,
+        }
+    }
+
+    function parseTypeBase(mut self): u32 {
+        var isC = false
+        var cSpan = self.peekSpan()
+        // extern "C" function(A): R
+        if self.at(TokenKind.KwExtern) && self.kind(1) == TokenKind.StringLit {
+            cSpan = spanOf(self.advance())
+            if self.peek(0).value.text() != "C" { self.errorExpected("`\"C\"` after `extern` (only C functions are supported)") }
+            self.advance()
+            isC = true
+            if !self.at(TokenKind.KwFunction) {
+                self.errorExpected("`function(...)` after `extern \"C\"`")
+                return NONE
+            }
+        }
+        if self.at(TokenKind.KwFunction) { // function(A, B): R
+            var t = namedType(spanOf(self.advance()), 0)
+            t.kind = TypeKind.Fn
+            t.isC = isC
+            if isC { t.span = cSpan }
+            var args: List[u32] = List.new()
+            if self.expect(TokenKind.LParen, "`(` and the parameter types") {
+                while !self.at(TokenKind.RParen) && !self.at(TokenKind.Eof) {
+                    let a = self.parseType()
+                    if a == NONE { break }
+                    args.push(a)
+                    if !self.eat(TokenKind.Comma) { break }
+                }
+                self.expect(TokenKind.RParen, "`)` after the parameter types")
+            }
+            t.args = self.ast.list(args)
+            if self.eat(TokenKind.Colon) { t.inner = self.parseType() }
+            if self.at(TokenKind.Plus) && self.kind(1) == TokenKind.Ident { // `+ Send`
+                self.advance()
+                t.name = self.takeName()
+                t.isMut = true
+            }
+            t.span = join(t.span, self.prevSpan())
+            return self.ast.addType(t)
+        }
+        if self.at(TokenKind.LParen) && self.kind(1) == TokenKind.RParen { // ()
+            var t = namedType(spanOf(self.advance()), 0)
+            t.kind = TypeKind.Unit
+            t.span = join(t.span, spanOf(self.advance()))
+            return self.ast.addType(t)
+        }
+        if self.at(TokenKind.LParen) { // (T): grouping, e.g. [4](i32?)
+            self.advance()
+            let inner = self.parseType()
+            self.expect(TokenKind.RParen, "`)` after the type")
+            return inner
+        }
+        if self.at(TokenKind.Bang) { // `!` or `!E`: no value, but may fail
+            var t = namedType(spanOf(self.advance()), 0)
+            t.kind = TypeKind.Result
+            if self.startsType() {
+                t.error = self.parseTypeBase()
+                if t.error != NONE { t.span = join(t.span, self.ast.typeExpr(t.error).span) }
+            }
+            return self.ast.addType(t)
+        }
+        if self.at(TokenKind.Amp) { // &T, &mut T
+            var t = namedType(spanOf(self.advance()), 0)
+            t.kind = TypeKind.Ref
+            t.isMut = self.eat(TokenKind.KwMut)
+            t.inner = self.parseTypeBase()
+            if t.inner == NONE { return NONE }
+            t.span = join(t.span, self.ast.typeExpr(t.inner).span)
+            return self.ast.addType(t)
+        }
+        if self.at(TokenKind.Star) { // *const T, *mut T
+            var t = namedType(spanOf(self.advance()), 0)
+            t.kind = TypeKind.Ptr
+            if self.eat(TokenKind.KwMut) {
+                t.isMut = true
+            } else if !self.eat(TokenKind.KwConst) {
+                self.errorExpected("`const` or `mut` after `*` (a pointer type is `*const T` or `*mut T`)")
+            }
+            t.inner = self.parseTypeBase()
+            if t.inner == NONE { return NONE }
+            t.span = join(t.span, self.ast.typeExpr(t.inner).span)
+            return self.ast.addType(t)
+        }
+        if self.at(TokenKind.LBracket) { // []T, [N]T
+            var t = namedType(spanOf(self.advance()), 0)
+            if self.eat(TokenKind.RBracket) {
+                t.kind = TypeKind.Slice
+            } else {
+                let saved = self.allowStruct()
+                t.kind = TypeKind.Array
+                t.length = self.parseExpr()
+                self.expect(TokenKind.RBracket, "`]` after the array length")
+                self.restore(saved)
+            }
+            t.inner = self.parseTypeBase()
+            if t.inner == NONE { return NONE }
+            t.span = join(t.span, self.ast.typeExpr(t.inner).span)
+            return self.ast.addType(t)
+        }
+        if self.at(TokenKind.KwSelfType) {
+            var t = namedType(spanOf(self.advance()), 0)
+            t.kind = TypeKind.SelfType
+            return self.ast.addType(t)
+        }
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected("a type")
+            return NONE
+        }
+        let first = self.peekSpan()
+        var t = namedType(first, self.takeName())
+        if self.at(TokenKind.Dot) && self.kind(1) == TokenKind.Ident { // geometry.Point
+            self.advance()
+            t.module = t.name
+            t.moduleSpan = t.span
+            t.name = self.sym(self.peek(0))
+            t.span = join(t.span, spanOf(self.advance()))
+        }
+        if self.at(TokenKind.LBracket) { // Pair[i32, f64]
+            self.advance()
+            var args: List[u32] = List.new()
+            while !self.at(TokenKind.RBracket) && !self.at(TokenKind.Eof) && !self.at(TokenKind.Newline) {
+                let a = self.parseType()
+                if a == NONE { break }
+                args.push(a)
+                if !self.eat(TokenKind.Comma) { break }
+            }
+            self.expect(TokenKind.RBracket, "`]` after the type arguments")
+            t.args = self.ast.list(args)
+            t.span = join(t.span, self.prevSpan())
+        }
+        return self.ast.addType(t)
+    }
+
+    // [T, U: Ord + Copy]
+    function parseGenericParams(mut self): Range {
+        self.advance() // [
+        var params: List[GenericParam] = List.new()
+        while !self.at(TokenKind.RBracket) && !self.at(TokenKind.Eof) && !self.at(TokenKind.Newline) {
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a type parameter name, like `T`")
+                break
+            }
+            let span = self.peekSpan()
+            let name = self.takeName()
+            var bounds: List[u32] = List.new()
+            if self.eat(TokenKind.Colon) {
+                for {
+                    let b = self.parseTypeBase()
+                    if b != NONE { bounds.push(b) }
+                    if !self.eat(TokenKind.Plus) { break }
+                }
+            }
+            params.push(GenericParam { name, span, bounds: self.ast.list(bounds) })
+            if !self.eat(TokenKind.Comma) { break }
+        }
+        self.expect(TokenKind.RBracket, "`]` after the type parameters")
+        return store(&mut self.ast.genericParams, params)
+    }
+
+    // interface Name { function f(self): T ... }
+    function parseInterface(mut self, isPublic: bool, start: Span, attrs: Range): u32 {
+        self.advance() // interface
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected("an interface name")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let nameSpan = self.peekSpan()
+        let name = self.takeName()
+        if self.at(TokenKind.LBracket) {
+            self.error(self.peekSpan(), "generic interfaces are not supported yet")
+            self.parseGenericParams()
+        }
+        if !self.at(TokenKind.LBrace) {
+            self.errorExpected("`{{` to start the interface")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let open = spanOf(self.advance())
+        var methods: List[u32] = List.new()
+        for {
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Semi) || self.at(TokenKind.Comma) { self.advance() }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+            let mstart = self.peekSpan()
+            if self.at(TokenKind.KwFunction) {
+                let f = self.parseFunction(true, mstart, false, true, emptyRange())
+                if f != NONE { methods.push(f) }
+                continue
+            }
+            self.errorExpected("`function` (an interface lists functions)")
+            self.recoverToLineEnd()
+        }
+        let close = self.peekSpan()
+        if !self.eat(TokenKind.RBrace) {
+            self.error(open, "unclosed `{{`")
+            self.diag.label("this interface is never closed")
+            self.diag.help("add a `}}`")
+        }
+        let methodList = self.ast.list(methods)
+        self.ast.interfaces.push(InterfaceDecl {
+            span: join(start, close), name, nameSpan, isPublic, attrs, methods: methodList,
+        })
+        return self.ast.interfaces.len() as u32 - 1
+    }
+
+    // implement Interface for Type { functions }, or implement Type { functions }: more
+    // functions of a struct, in another file of its module (see app.resolve.load).
+    function parseImpl(mut self, start: Span, attrs: Range): u32 {
+        self.advance() // implement
+        let typeParams = if self.at(TokenKind.LBracket) { self.parseGenericParams() } else { emptyRange() }
+        let ifaceName = self.parseTypeBase()
+        if ifaceName == NONE {
+            self.recoverToLineEnd()
+            return NONE
+        }
+        if self.ast.recordWords && self.at(TokenKind.KwFor) {
+            let at = self.peekSpan()
+            self.ast.words.push(Word { lo: at.lo, hi: at.hi, index: keywordIndex(TokenKind.KwForImpl) as u32 })
+        }
+        let more = self.at(TokenKind.LBrace) // implement Type { ... }
+        if !more && !self.eat(TokenKind.KwFor) && !self.eat(TokenKind.KwForImpl) {
+            self.errorExpected("`for` and a type: `implement Interface for Type`, or `{{`: `implement Type {{ ... }}`")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let target = if more { ifaceName } else { self.parseType() }
+        if target == NONE {
+            self.recoverToLineEnd()
+            return NONE
+        }
+        if !self.at(TokenKind.LBrace) {
+            self.errorExpected("`{{` to start the implementation")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let open = spanOf(self.advance())
+        var methods: List[u32] = List.new()
+        for {
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Semi) || self.at(TokenKind.Comma) { self.advance() }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+            let mstart = self.peekSpan()
+            let pub = self.eat(TokenKind.KwPublic)
+            if self.at(TokenKind.KwFunction) || self.asyncFunction() {
+                let isAsync = self.eat(TokenKind.KwAsync)
+                let f = self.parseFunction(pub, mstart, false, false, emptyRange())
+                if f != NONE {
+                    if isAsync { self.ast.functions.itemsMut()[f as usize].isAsync = true }
+                    methods.push(f)
+                }
+                continue
+            }
+            self.errorExpected("`function`")
+            self.recoverToLineEnd()
+        }
+        let close = self.peekSpan()
+        if !self.eat(TokenKind.RBrace) {
+            self.error(open, "unclosed `{{`")
+            self.diag.label("this `implement` block is never closed")
+            self.diag.help("add a `}}`")
+        }
+        let methodList = self.ast.list(methods)
+        self.ast.impls.push(ImplDecl {
+            span: join(start, close), ifaceName: if more { NONE } else { ifaceName }, target, attrs, methods: methodList, typeParams,
+        })
+        return self.ast.impls.len() as u32 - 1
+    }
+
+    // ---- statements -------------------------------------------------------------------------
+
+    function parseBlock(mut self): u32 {
+        let saved = self.allowStruct()
+        let open = self.peekSpan()
+        self.expect(TokenKind.LBrace, "`{{`")
+
+        var stmts: List[u32] = List.new()
+        for {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+
+            let before = self.pos
+            let errorsBefore = self.diag.errors
+            let s = self.parseStmt()
+            if s != NONE { stmts.push(s) }
+
+            // A statement ends at a line break, `;`, or the closing `}`.
+            if !self.at(TokenKind.Newline) && !self.at(TokenKind.Semi) && !self.at(TokenKind.RBrace) &&
+               !self.at(TokenKind.Eof) {
+                // After an error in this statement, the rest of the line is usually noise.
+                if self.diag.errors == errorsBefore {
+                    if self.at(TokenKind.PlusPlus) || self.at(TokenKind.MinusMinus) {
+                        let plus = self.at(TokenKind.PlusPlus)
+                        let what = if plus { "++" } else { "--" }
+                        let op = if plus { "+=" } else { "-=" }
+                        self.error(self.peekSpan(), "`{what}` is not an operator")
+                        self.diag.help("write `i {op} 1` on its own line, then use `i`; to subtract a negative number, write `a - -b`")
+                    } else {
+                        self.errorExpected("a line break or `;` after the statement")
+                    }
+                }
+                self.recoverToLineEnd()
+            }
+            if self.pos == before { self.advance() } // guarantee progress
+        }
+
+        let close = self.peekSpan()
+        if !self.eat(TokenKind.RBrace) {
+            self.error(open, "unclosed `{{`")
+            self.diag.label("this block is never closed")
+            self.diag.help("add a `}}`")
+        }
+        let r = self.ast.list(stmts)
+        self.restore(saved)
+        return self.ast.addExpr(join(open, close), ExprNode.Block(r, close, false))
+    }
+
+    function parseStmt(mut self): u32 {
+        if self.at(TokenKind.KwLet) || self.at(TokenKind.KwVar) { return self.parseLet() }
+        if self.at(TokenKind.KwStatic) {
+            self.error(self.peekSpan(), "a `static` goes at the top of a file, outside functions")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        if self.at(TokenKind.KwConst) {
+            let c = self.parseConst(false, self.peekSpan(), emptyRange())
+            if c == NONE { return NONE }
+            return self.ast.addStmt(Stmt { span: self.ast.consts.at(c as usize).span, node: StmtNode.Const(c) })
+        }
+
+        var e = self.parseExpr()
+        if let op = assignOp(self.kind(0)) {
+            self.advance()
+            let value = self.parseExpr()
+            e = self.ast.addExpr(join(self.exprSpan(e), self.exprSpan(value)), ExprNode.Assign(op, e, value))
+        } else if self.at(TokenKind.PlusPlus) || self.at(TokenKind.MinusMinus) {
+            self.noIncDec()
+        }
+        return self.ast.addStmt(Stmt { span: self.exprSpan(e), node: StmtNode.Expr(e) })
+    }
+
+    // `i++` / `i--` after a statement: not an operator.
+    function noIncDec(mut self) {
+        let t = self.advance()
+        let plus = t.kind == TokenKind.PlusPlus
+        self.error(spanOf(t), if plus { "`++` is not an operator" } else { "`--` is not an operator" })
+        self.diag.help(if plus { "write `i += 1`" } else { "write `i -= 1`" })
+    }
+
+    function parseLet(mut self): u32 {
+        let start = self.peekSpan()
+        let bangla = (self.peek(0).flags & BANGLA) != 0
+        let isVar = self.advance().kind == TokenKind.KwVar
+        return self.parseLetAfter(start, isVar, bangla)
+    }
+
+    // `name [: T] = value`, after `let`/`var`.
+    function parseLetAfter(mut self, start: Span, isVar: bool, bangla: bool): u32 {
+
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected("a variable name")
+            self.recoverToLineEnd()
+            return NONE
+        }
+        let vspan = self.peekSpan()
+        var v = newLocal(self.takeName(), vspan)
+        v.isMutable = isVar
+        v.bangla = bangla
+        let local = self.ast.addLocal(v)
+        let typeExpr = if self.eat(TokenKind.Colon) { self.parseType() } else { NONE }
+        var init = NONE
+        if self.expect(TokenKind.Eq, "`=` and a starting value") {
+            init = self.parseExpr()
+        } else {
+            init = self.errorExpr(vspan)
+            self.recoverToLineEnd()
+        }
+        return self.ast.addStmt(Stmt { span: join(start, self.exprSpan(init)), node: StmtNode.Let(local, typeExpr, init) })
+    }
+}

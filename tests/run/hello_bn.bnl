@@ -1,0 +1,10 @@
+// exit: 0
+// hello.bnl in Bangla keywords.
+
+ফাংশন main(): i32 {
+    println("হ্যালো, বিশ্ব!")
+    print("১ + ২ = ")
+    printInt(1 + 2)
+    println("")
+    ফেরত 0
+}

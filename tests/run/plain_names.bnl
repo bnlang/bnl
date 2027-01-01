@@ -1,0 +1,9 @@
+// exit: 0
+// `try`, `catch` and `throw` are not keywords: they can be names.
+struct Attempt { try: i32, catch: bool }
+function throw(x: i32): i32 { return x * 2 }
+function main() {
+    let try = 3
+    let a = Attempt { try, catch: true }
+    println("{a.try} {a.catch} {throw(a.try)}")
+}

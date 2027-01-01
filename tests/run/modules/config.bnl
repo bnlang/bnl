@@ -1,0 +1,14 @@
+// A module that imports another one by file path (relative to this file).
+import "./geometry.bnl" as geo
+
+public const SIZE = 10
+
+public function start(): geo.Point {
+    return geo.Point.new(SIZE, helper())
+}
+
+// main.bnl has its own `helper`: each file has its own names.
+function helper(): i32 { return 2 }
+
+// A static other files can use (tests/run/statics_module.bnl).
+public static VISITS: u32 = 10

@@ -1,0 +1,13 @@
+// A module with items for some systems only (used by ../os_imports.bnl).
+
+@os("windows")
+public function name(): &str { return "windows" }
+
+@os("!windows")
+public function name(): &str { return "not windows" }
+
+@os("windows")
+public function onlyWindows(): i32 { return 1 }
+
+@os("!windows")
+public function notWindows(): i32 { return 2 }

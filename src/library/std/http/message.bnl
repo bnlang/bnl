@@ -1,0 +1,775 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// HTTP requests and responses, and reading and writing them as HTTP/1.1 messages. A part of
+// std.http (std/http.bnl names what it shares): `import std.http` to use it.
+
+import alloc.list { List }
+import core.io { Reader, BufferedReader }
+import core.io
+import core.bytes
+import core.text
+import std.net { SocketAddress }
+import std.url { Url }
+import std.url
+import std.time
+import std.fs
+import std.fs { File }
+import core.json
+import core.json { Value }
+import core.compress
+import core.future { Future }
+import std.http.headers { Headers }
+import std.http.stream { BodyWriter, EventWriter, Incoming }
+import std.http.server { AsyncConnection, Connection, contentTypeOf }
+
+// An HTTP request: what a client sends, what a server's handler gets.
+public struct Request {
+    public method: string        // "GET", "POST", ...
+    public url: Url              // on a server: http://HOST/path?query (HOST from the Host header)
+    public headers: Headers
+    public body: List[u8]
+    public remote: SocketAddress? // on a server: the client's address
+    http10: bool                  // on a server: asked with HTTP/1.0
+    params: Headers               // on a server: the {names} of the route that matched
+    locals: Headers               // on a server: what middleware noted for the handler
+    incoming: List[Incoming]      // on a server: the body still on the connection (Router.upload)
+    taken: usize                  // how much of `body` was read as a Reader
+
+    // A request with this method to this URL ("http://example.com/path").
+    public function new(method: &str, url: &str): Request! {
+        let u = Url.parse(url)?
+        return Request { method: string.from(method), url: u, headers: Headers.new(), body: List.new(), remote: null, http10: false, params: Headers.new(), locals: Headers.new(), incoming: List.new(), taken: 0 }
+    }
+
+    // On a server, the part of the path a Router's pattern named: for "/users/{id}",
+    // `req.param("id")` ("" if there is none).
+    public function param(self, name: &str): &str {
+        if let v = self.params.get(name) { return v }
+        return ""
+    }
+
+    // Whether the body comes as it is read (a Router.upload route): then `body` is empty,
+    // and the request is a Reader for it (`io.copy`, `saveBodyTo`).
+    public function isStreamed(self): bool { return self.incoming.len() > 0 }
+
+    // Writes the rest of the body to the file at `path` (made, or emptied); how many bytes.
+    public function saveBodyTo(mut self, path: &str): u64! {
+        var file = File.create(path)?
+        return io.copy(self, &mut file)?
+    }
+
+    // On a server, notes kept with the request while it is answered: middleware notes the
+    // user it found (`req.setLocal("user", id)`), the handler reads it (`req.local("user")`).
+    public function setLocal(mut self, name: &str, value: &str) { self.locals.set(name, value) }
+
+    public function local(self, name: &str): &str? { return self.locals.get(name) }
+
+    // The path asked for: "/search" (still percent-encoded).
+    public function path(self): &str { return self.url.path.text() }
+
+    // The value of `name` in the query string (decoded), or null: `req.query("page")`.
+    public function query(self, name: &str): string? { return url.queryValue(self.url.query.text(), name) }
+
+    // The body as text (it must be UTF-8).
+    public function text(self): string! { return bodyText(self.body.items())? }
+
+    // The body read as JSON (fails with InvalidData, saying where, if it is not JSON).
+    public function parseJson(self): Value! { return json.parse((self.text()?).text())? }
+
+    // Sets the body to this JSON value (application/json).
+    public function setJson(mut self, value: &Value) {
+        let t = value.toJson()
+        self.setBody("application/json", t.bytes())
+    }
+
+    // Whether the client takes gzip-compressed answers (Accept-Encoding).
+    public function acceptsGzip(self): bool {
+        for h in self.headers {
+            if !sameName(h.name.text(), "Accept-Encoding") { continue }
+            for part in text.split(h.value.text(), ",").iter() {
+                let p = text.trim(*part)
+                var name = p
+                var q = ""
+                if let semi = text.find(p, ";") {
+                    name = text.trim(&p[0..semi])
+                    q = text.trim(&p[semi + 1..])
+                }
+                if sameName(name, "gzip") || name == "*" {
+                    if q == "q=0" || q == "q=0.0" || q == "q=0.00" || q == "q=0.000" { return false }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Sets the body and its Content-Type.
+    public function setBody(mut self, contentType: &str, data: &[]u8) {
+        self.headers.set("Content-Type", contentType)
+        self.body.clear()
+        self.body.pushAll(data)
+    }
+
+    // Sets the body to text: `setText("text/plain", "hello")` (charset=utf-8 is added).
+    public function setText(mut self, contentType: &str, text: &str) {
+        self.setBody("{contentType}; charset=utf-8", text.bytes())
+    }
+}
+
+// An HTTP response: what a server's handler gives, what a client gets.
+public struct Response {
+    public status: u16       // 200, 404, ...
+    public reason: string    // "OK", "Not Found", ...
+    public headers: Headers
+    public body: List[u8]
+    bodyFile: string         // on a server: a file sent as the body, read as it is sent
+    bodyFileSize: u64
+    upgradeTo: List[function(Connection) + Send]                        // Response.upgrade
+    upgradeAsyncTo: List[function(AsyncConnection): Future[()] + Send]  // Response.upgradeAsync
+    streamTo: List[function(&mut BodyWriter): ! + Send]                 // Response.stream
+    plainStream: bool        // a stream to an HTTP/1.0 client: not chunked, ends with the connection
+
+    // A response with this status and no body.
+    public function new(status: u16): Response {
+        return Response {
+            status: status, reason: string.from(reasonPhrase(status)), headers: Headers.new(), body: List.new(),
+            bodyFile: string.new(), bodyFileSize: 0, upgradeTo: List.new(), upgradeAsyncTo: List.new(),
+            streamTo: List.new(), plainStream: false,
+        }
+    }
+
+    // A body written while it is sent, on a server with threads (serve, serveThreads): `write`
+    // gets a Writer; what it writes goes out at once (chunked), for output that is made bit
+    // by bit or never ends. An error from `write` ends the response early.
+    //
+    //     r.get("/count", (req) => Response.stream("text/plain", (out) => {
+    //         for i in 0..10 { io.writeText(out, "{i}\n")? }
+    //     }))
+    public function stream(contentType: &str, write: function(&mut BodyWriter): ! + Send): Response {
+        var r = Response.new(200)
+        r.headers.set("Content-Type", contentType)
+        r.headers.set("Cache-Control", "no-cache")
+        r.streamTo.push(write)
+        return r
+    }
+
+    // Server-sent events (text/event-stream): the page reads them with `new EventSource(url)`.
+    //
+    //     r.get("/ticks", (req) => Response.events((events) => {
+    //         for i in 0..5 {
+    //             events.send("tick", "{i}")?
+    //             time.sleep(1000)
+    //         }
+    //     }))
+    public function events(send: function(&mut EventWriter): ! + Send): Response {
+        var r = Response.stream("text/event-stream", move (out) => {
+            var events = EventWriter { out: out }
+            send(&mut events)?
+        })
+        return r
+    }
+
+    // Switches the connection to another protocol (WebSocket, ...), on a server with threads
+    // (serve, serveThreads): `101 Switching Protocols` with `Upgrade: protocol` is sent, then
+    // `then` gets the connection, on the connection's thread; the server is done with it.
+    //
+    //     r.get("/chat", (req) => Response.upgrade("websocket", (conn) => chat(conn)))
+    public function upgrade(protocol: &str, then: function(Connection) + Send): Response {
+        var r = Response.new(101)
+        r.headers.set("Upgrade", protocol)
+        r.upgradeTo.push(then)
+        return r
+    }
+
+    // The same on the async server (serveAsync): `then` runs as the connection's task.
+    public function upgradeAsync(protocol: &str, then: function(AsyncConnection): Future[()] + Send): Response {
+        var r = Response.new(101)
+        r.headers.set("Upgrade", protocol)
+        r.upgradeAsyncTo.push(then)
+        return r
+    }
+
+    // A file, sent as it is read (any size); its Content-Type from its extension. 404 if
+    // there is no such file.
+    public function file(path: &str): Response {
+        if !fs.isFile(path) { return Response.notFound() }
+        let size = fs.fileSize(path) or err { return Response.notFound() }
+        var r = Response.new(200)
+        r.headers.set("Content-Type", contentTypeOf(path))
+        r.bodyFile = string.from(path)
+        r.bodyFileSize = size
+        return r
+    }
+
+    // Plain text (text/plain; charset=utf-8).
+    public function plain(status: u16, text: &str): Response {
+        return Response.bytes(status, "text/plain; charset=utf-8", text.bytes())
+    }
+
+    // An HTML page.
+    public function html(status: u16, html: &str): Response {
+        return Response.bytes(status, "text/html; charset=utf-8", html.bytes())
+    }
+
+    // JSON text.
+    public function json(status: u16, json: &str): Response {
+        return Response.bytes(status, "application/json", json.bytes())
+    }
+
+    // A JSON value: `Response.jsonValue(200, &answer)`.
+    public function jsonValue(status: u16, value: &Value): Response {
+        let t = value.toJson()
+        return Response.bytes(status, "application/json", t.bytes())
+    }
+
+    // Any bytes, with their Content-Type.
+    public function bytes(status: u16, contentType: &str, data: &[]u8): Response {
+        var r = Response.new(status)
+        r.headers.set("Content-Type", contentType)
+        r.body.pushAll(data)
+        return r
+    }
+
+    // 404 Not Found.
+    public function notFound(): Response { return Response.plain(404, "not found\n") }
+
+    // A redirect (302 Found) to `location`.
+    public function redirect(location: &str): Response {
+        var r = Response.new(302)
+        r.headers.set("Location", location)
+        return r
+    }
+
+    // The body as text (it must be UTF-8).
+    public function text(self): string! { return bodyText(self.body.items())? }
+
+    // The body read as JSON.
+    public function parseJson(self): Value! { return json.parse((self.text()?).text())? }
+
+    // 200 to 299.
+    public function isSuccess(self): bool { return self.status >= 200 && self.status <= 299 }
+
+    // On a server: compresses the body with gzip when the client takes it, the body is over
+    // 1 KiB, it is not compressed already, and its type is text-like (text/*, JSON,
+    // scripts, XML, SVG). `return Response.html(200, page).compressFor(req)`.
+    public function compressFor(move self, request: &Request): Response {
+        var r = self
+        if r.bodyFile.len() > 0 || r.body.len() <= 1024 || r.headers.has("Content-Encoding") || !request.acceptsGzip() {
+            return r
+        }
+        var kind = ""
+        if let t = r.headers.get("Content-Type") { kind = t }
+        if !(text.startsWith(kind, "text/") || text.contains(kind, "json") || text.contains(kind, "javascript")
+             || text.contains(kind, "xml") || text.contains(kind, "svg")) {
+            return r
+        }
+        let packed = compress.gzip(r.body.items(), 6)
+        if packed.len() >= r.body.len() { return r }
+        r.body = packed
+        r.headers.set("Content-Encoding", "gzip")
+        r.headers.add("Vary", "Accept-Encoding")
+        return r
+    }
+}
+
+// For a redirect (301, 302, 303, 307, 308 with Location): changes `req` to go there (GET
+// for 303, and for 301 and 302 after a POST; credentials stay with their host); true.
+function followRedirect(req: &mut Request, s: u16, headers: &Headers): bool! {
+    if !(s == 301 || s == 302 || s == 303 || s == 307 || s == 308) { return false }
+    let location = headers.get("Location") or { return false }
+    let next = req.url.join(location)?
+    if s == 303 || ((s == 301 || s == 302) && req.method == "POST") {
+        if req.method != "HEAD" { req.method = string.from("GET") }
+        req.body.clear()
+        req.headers.remove("Content-Type")
+    }
+    if next.host != req.url.host || next.port != req.url.port || next.scheme != req.url.scheme {
+        req.headers.remove("Authorization")
+        req.headers.remove("Cookie")
+    }
+    req.headers.remove("Host")
+    req.url = next
+    return true
+}
+
+function bodyText(b: &[]u8): string! {
+    var copy: List[u8] = List.withCapacity(b.len())
+    copy.pushAll(b)
+    if let s = string.fromBytes(copy) { return s }
+    return error(Error.of(ErrorKind.InvalidData, "the body is not UTF-8 text"))
+}
+
+// The usual words for a status: 200 "OK", 404 "Not Found", ...
+public function reasonPhrase(status: u16): &str {
+    return match status {
+        100 => "Continue", 101 => "Switching Protocols",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified",
+        307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 410 => "Gone",
+        411 => "Length Required", 413 => "Content Too Large", 414 => "URI Too Long",
+        415 => "Unsupported Media Type", 417 => "Expectation Failed", 422 => "Unprocessable Content",
+        429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway",
+        503 => "Service Unavailable", 504 => "Gateway Timeout", 505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}
+
+// How big a request or response may be.
+public struct Limits {
+    public head: usize  // the request or status line and the headers
+    public body: usize
+}
+
+// No limit (a body read as it comes).
+const ANY_SIZE: usize = !(0 as usize) // the largest usize, on 32 and 64-bit systems
+
+// How the body of a message ends.
+enum Framing {
+    Empty,
+    Length(u64),
+    Chunked,
+    UntilClose,   // a response without length: the server closes the connection after it
+}
+
+// The head of a message: its first line and header lines, up to the empty line. False if
+// the input ended before any of it (a connection closed between requests).
+function readHead[R: Reader](input: &mut BufferedReader[R], first: &mut string, headers: &mut Headers, limit: usize): bool! {
+    var used: usize = 0
+    var lines: List[string] = List.new()
+    for {
+        var raw: List[u8] = List.new()
+        if used >= limit { return error(Error.of(ErrorKind.InvalidData, "the head of the message is too big")) }
+        let n = input.readUntil('\n' as u8, &mut raw, limit - used) or err {
+            if err.is(ErrorKind.InvalidData) { return error(Error.of(ErrorKind.InvalidData, "the head of the message is too big")) }
+            return error(err)
+        }
+        used += n
+        if n == 0 {
+            if lines.len() == 0 { return false }
+            return error(Error.of(ErrorKind.UnexpectedEnd, "the connection ended in the middle of the head"))
+        }
+        if raw.len() > 0 && raw.at(raw.len() - 1) == '\n' as u8 { raw.pop() }
+        if raw.len() > 0 && raw.at(raw.len() - 1) == '\r' as u8 { raw.pop() }
+        if raw.len() == 0 {
+            if lines.len() == 0 { continue } // empty lines before a request are allowed
+            break
+        }
+        if let line = string.fromBytes(raw) {
+            lines.push(line)
+        } else {
+            return error(Error.of(ErrorKind.InvalidData, "the head is not UTF-8 text"))
+        }
+    }
+    first.push(lines.items()[0].text())
+    for k in 1..lines.len() {
+        let line = lines.items()[k].bytes()
+        if line[0] == ' ' as u8 || line[0] == '\t' as u8 {
+            return error(Error.of(ErrorKind.InvalidData, "a header line goes on over two lines (not allowed)"))
+        }
+        var colon = line.len()
+        for i in 0..line.len() {
+            if line[i] == ':' as u8 && colon == line.len() { colon = i }
+        }
+        if colon == 0 || colon == line.len() || !isToken(&line[0..colon]) {
+            return error(Error.of(ErrorKind.InvalidData, "not a header: {lines.items()[k]}"))
+        }
+        var a = colon + 1
+        var b = line.len()
+        while a < b && (line[a] == ' ' as u8 || line[a] == '\t' as u8) { a += 1 }
+        while b > a && (line[b - 1] == ' ' as u8 || line[b - 1] == '\t' as u8) { b -= 1 }
+        let text = lines.items()[k].text()
+        headers.add(&text[0..colon], &text[a..b])
+    }
+    return true
+}
+
+// How the body of a request ends (Transfer-Encoding: chunked, or Content-Length, or none).
+function requestFraming(headers: &Headers): Framing! {
+    if headers.has("Transfer-Encoding") {
+        if headers.has("Content-Length") { return error(Error.of(ErrorKind.InvalidData, "both Transfer-Encoding and Content-Length")) }
+        if !onlyChunked(headers) { return error(Error.of(ErrorKind.Unsupported, "a Transfer-Encoding other than chunked")) }
+        return Framing.Chunked
+    }
+    var n: u64 = 0
+    if contentLength(headers, &mut n)? { return Framing.Length(n) }
+    return Framing.Empty
+}
+
+function responseFraming(headers: &Headers, method: &str, status: u16): Framing! {
+    if method == "HEAD" || (status >= 100 && status < 200) || status == 204 || status == 304 { return Framing.Empty }
+    if headers.has("Transfer-Encoding") {
+        if onlyChunked(headers) { return Framing.Chunked }
+        return Framing.UntilClose
+    }
+    var n: u64 = 0
+    if contentLength(headers, &mut n)? { return Framing.Length(n) }
+    return Framing.UntilClose
+}
+
+function onlyChunked(headers: &Headers): bool {
+    if let te = headers.get("Transfer-Encoding") { return sameName(trimText(te), "chunked") }
+    return false
+}
+
+// The Content-Length into `out`, if there is one (several equal ones count as one).
+function contentLength(headers: &Headers, out: &mut u64): bool! {
+    var found = false
+    var value: u64 = 0
+    for h in headers {
+        if !sameName(h.name.text(), "Content-Length") { continue }
+        let d = h.value.bytes()
+        if d.len() == 0 || d.len() > 18 { return error(Error.of(ErrorKind.InvalidData, "a bad Content-Length")) }
+        var n: u64 = 0
+        for c in d {
+            if c < '0' as u8 || c > '9' as u8 { return error(Error.of(ErrorKind.InvalidData, "a bad Content-Length")) }
+            n = n * 10 + (c - '0' as u8) as u64
+        }
+        if found && n != value { return error(Error.of(ErrorKind.InvalidData, "two different Content-Length headers")) }
+        found = true
+        value = n
+    }
+    *out = value
+    return found
+}
+
+// Reads the body framed as `framing` into `out`, failing (InvalidData) past `limit` bytes.
+function readBody[R: Reader](input: &mut BufferedReader[R], framing: Framing, out: &mut List[u8], limit: usize): ! {
+    match framing {
+        .Empty => {}
+        .Length(n) => {
+            if n > limit as u64 { return error(tooBig()) }
+            readSome(input, n as usize, out)?
+        }
+        .Chunked => {
+            for {
+                var line: List[u8] = List.new()
+                input.readUntil('\n' as u8, &mut line, 4096)?
+                let size = chunkSize(line.items())?
+                if size == 0 { break }
+                if out.len() as u64 + size > limit as u64 { return error(tooBig()) }
+                readSome(input, size as usize, out)?
+                var end: List[u8] = List.new()
+                input.readUntil('\n' as u8, &mut end, 2)?
+                if !(bytes.equal(end.items(), "\r\n".bytes()) || bytes.equal(end.items(), "\n".bytes())) {
+                    return error(Error.of(ErrorKind.InvalidData, "a chunk does not end with a line break"))
+                }
+            }
+            // trailer headers, up to an empty line (left out)
+            for {
+                var line: List[u8] = List.new()
+                let n = input.readUntil('\n' as u8, &mut line, 8192)?
+                if n == 0 || n <= 2 { break }
+            }
+        }
+        .UntilClose => {
+            for {
+                if input.fill()? == 0 { break }
+                let have = input.buffered().len()
+                if out.len() + have > limit { return error(tooBig()) }
+                out.pushAll(input.buffered())
+                input.consume(have)
+            }
+        }
+    }
+}
+
+function readSome[R: Reader](input: &mut BufferedReader[R], n: usize, out: &mut List[u8]): ! {
+    var left = n
+    while left > 0 {
+        if input.fill()? == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the connection ended in the middle of the body")) }
+        let have = input.buffered().len()
+        let take = if have < left { have } else { left }
+        out.pushAll(&input.buffered()[0..take])
+        input.consume(take)
+        left -= take
+    }
+}
+
+// "1a3;ext=x\r\n" -> 0x1a3.
+function chunkSize(line: &[]u8): u64! {
+    var n: u64 = 0
+    var digits = 0
+    for c in line {
+        var v: u64 = 99
+        if c >= '0' as u8 && c <= '9' as u8 { v = (c - '0' as u8) as u64 }
+        if c >= 'a' as u8 && c <= 'f' as u8 { v = (c - 'a' as u8 + 10) as u64 }
+        if c >= 'A' as u8 && c <= 'F' as u8 { v = (c - 'A' as u8 + 10) as u64 }
+        if v == 99 { break }
+        n = n * 16 + v
+        digits += 1
+        if digits > 15 { return error(Error.of(ErrorKind.InvalidData, "a chunk too big")) }
+    }
+    if digits == 0 { return error(Error.of(ErrorKind.InvalidData, "not a chunk size")) }
+    return n
+}
+
+function tooBig(): Error { return Error.of(ErrorKind.InvalidData, "the body is bigger than the limit") }
+
+// Reads a response (after 1xx ones, which are skipped) to a request with `method`.
+public function readResponse[R: Reader](input: &mut BufferedReader[R], method: &str, limits: Limits): Response! {
+    var res = Response.new(200)
+    let framing = readResponseHead(input, method, limits, &mut res)?
+    readBody(input, framing, &mut res.body, limits.body)?
+    return res
+}
+
+// Reads the status line and headers of a response (after 1xx ones) into `res`; how its body
+// ends.
+function readResponseHead[R: Reader](input: &mut BufferedReader[R], method: &str, limits: Limits, res: &mut Response): Framing! {
+    for {
+        var first = string.new()
+        var headers = Headers.new()
+        if !readHead(input, &mut first, &mut headers, limits.head)? {
+            return error(Error.of(ErrorKind.UnexpectedEnd, "the server closed the connection without an answer"))
+        }
+        let f = first.bytes()
+        if f.len() < 12 || !bytes.startsWith(f, "HTTP/1.".bytes()) || f[8] != ' ' as u8 {
+            return error(Error.of(ErrorKind.InvalidData, "not an HTTP response: {first}"))
+        }
+        var status: u16 = 0
+        for i in 9..12 {
+            if f[i] < '0' as u8 || f[i] > '9' as u8 { return error(Error.of(ErrorKind.InvalidData, "not an HTTP status: {first}")) }
+            status = status * 10 + (f[i] - '0' as u8) as u16
+        }
+        if f.len() > 12 && f[12] != ' ' as u8 { return error(Error.of(ErrorKind.InvalidData, "not an HTTP status: {first}")) }
+        if status >= 100 && status < 200 && status != 101 { continue } // 100 Continue, 103 Early Hints
+        res.status = status
+        res.reason = string.new()
+        if f.len() > 13 { res.reason.push(&first.text()[13..]) }
+        res.headers = headers
+        return responseFraming(&res.headers, method, status)?
+    }
+}
+
+// Where reading a body is: what is left of it (Content-Length, or the chunk being read).
+struct BodyState {
+    kind: u8    // 0 no body, 1 Content-Length, 2 chunked, 3 until the connection closes
+    left: u64
+    done: bool
+}
+
+function bodyState(framing: Framing): BodyState {
+    return match framing {
+        .Empty => BodyState { kind: 0, left: 0, done: true },
+        .Length(n) => BodyState { kind: 1, left: n, done: n == 0 },
+        .Chunked => BodyState { kind: 2, left: 0, done: false },
+        .UntilClose => BodyState { kind: 3, left: 0, done: false },
+    }
+}
+
+// The next bytes of the body into `buffer` (at least one, waiting for them); 0 at its end.
+function readBodyPart[R: Reader](input: &mut BufferedReader[R], st: &mut BodyState, buffer: &mut []u8): usize! {
+    if st.done || buffer.len() == 0 { return 0 }
+    if st.kind == 3 {
+        let n = input.read(buffer)?
+        if n == 0 { st.done = true }
+        return n
+    }
+    if st.kind == 2 && st.left == 0 {
+        var line: List[u8] = List.new()
+        input.readUntil('\n' as u8, &mut line, 4096)?
+        let size = chunkSize(line.items())?
+        if size == 0 {
+            for { // trailer headers, up to an empty line (left out)
+                var t: List[u8] = List.new()
+                let n = input.readUntil('\n' as u8, &mut t, 8192)?
+                if n <= 2 { break }
+            }
+            st.done = true
+            return 0
+        }
+        st.left = size
+    }
+    let want = if (buffer.len() as u64) < st.left { buffer.len() } else { st.left as usize }
+    let n = input.read(&mut buffer[0..want])?
+    if n == 0 { return error(Error.of(ErrorKind.UnexpectedEnd, "the connection ended in the middle of the body")) }
+    st.left -= n as u64
+    if st.left == 0 {
+        if st.kind == 1 { st.done = true }
+        if st.kind == 2 { endChunk(input)? }
+    }
+    return n
+}
+
+function endChunk[R: Reader](input: &mut BufferedReader[R]): ! {
+    var end: List[u8] = List.new()
+    input.readUntil('\n' as u8, &mut end, 2)?
+    if !(bytes.equal(end.items(), "\r\n".bytes()) || bytes.equal(end.items(), "\n".bytes())) {
+        return error(Error.of(ErrorKind.InvalidData, "a chunk does not end with a line break"))
+    }
+}
+
+// Reads the next request's head into `req` (method, URL, headers). Gives 0 if the
+// connection ended first, 200 when a request was read, or the status to answer a bad one
+// with (400, 413, 431, 501, 505). The body is read by `readRequestBody`.
+public function readRequestHead[R: Reader](input: &mut BufferedReader[R], req: &mut Request, limits: Limits): u16! {
+    var first = string.new()
+    let got = readHead(input, &mut first, &mut req.headers, limits.head) or err {
+        if err.is(ErrorKind.InvalidData) { return if bytes.find(err.message.bytes(), "too big".bytes()) != null { 431 } else { 400 } }
+        return error(err)
+    }
+    if !got { return 0 }
+    // METHOD SP target SP HTTP/1.x
+    let f = first.bytes()
+    var sp1 = f.len()
+    var sp2 = f.len()
+    for i in 0..f.len() {
+        if f[i] == ' ' as u8 {
+            if sp1 == f.len() { sp1 = i } else if sp2 == f.len() { sp2 = i } else { return 400 }
+        }
+    }
+    if sp1 == f.len() || sp2 == f.len() || sp1 == 0 || sp2 == sp1 + 1 || !isToken(&f[0..sp1]) { return 400 }
+    let version = &f[sp2 + 1..]
+    if !bytes.startsWith(version, "HTTP/".bytes()) { return 400 }
+    if !bytes.equal(version, "HTTP/1.1".bytes()) && !bytes.equal(version, "HTTP/1.0".bytes()) { return 505 }
+    let text = first.text()
+    req.method.clear()
+    req.method.push(&text[0..sp1])
+    let target = &text[sp1 + 1..sp2]
+    if !req.headers.has("Host") && bytes.equal(version, "HTTP/1.1".bytes()) { return 400 }
+    var host = string.from("localhost")
+    if let h = req.headers.get("Host") { host = string.from(h) }
+    if target.bytes()[0] == '/' as u8 {
+        req.url = Url.parse("http://{host}{target}") or err { return 400 }
+    } else if target == "*" {
+        req.url = Url.parse("http://{host}/") or err { return 400 }
+        req.url.path = string.from("*")
+    } else {
+        req.url = Url.parse(target) or err { return 400 } // the absolute form (to a proxy)
+    }
+    let framing = requestFraming(&req.headers) or err {
+        return if err.is(ErrorKind.Unsupported) { 501 } else { 400 }
+    }
+    match framing {
+        .Length(n) => {
+            if n > limits.body as u64 { return 413 }
+        }
+        _ => {}
+    }
+    req.http10 = bytes.equal(version, "HTTP/1.0".bytes())
+    return 200
+}
+
+// Reads the body of a request whose head `readRequestHead` read.
+public function readRequestBody[R: Reader](input: &mut BufferedReader[R], req: &mut Request, limits: Limits): ! {
+    let framing = requestFraming(&req.headers)?
+    readBody(input, framing, &mut req.body, limits.body)?
+}
+
+// The request's head and body, as bytes: what a client sends.
+public function encodeRequest(req: &Request, close: bool): List[u8]! {
+    var head = string.new()
+    if !isToken(req.method.bytes()) { return error(Error.of(ErrorKind.InvalidInput, "not an HTTP method: {req.method}")) }
+    head.push(req.method.text())
+    head.push(" ")
+    let target = req.url.target()
+    head.push(target.text())
+    head.push(" HTTP/1.1\r\n")
+    if !req.headers.has("Host") {
+        let host = req.url.hostHeader()
+        head.push("Host: {host}\r\n")
+    }
+    if !req.headers.has("User-Agent") { head.push("User-Agent: bnl-http/1\r\n") }
+    pushHeaders(&mut head, &req.headers, true)?
+    let m = req.method.text()
+    if req.body.len() > 0 || m == "POST" || m == "PUT" || m == "PATCH" {
+        head.push("Content-Length: {req.body.len()}\r\n")
+    }
+    if close { head.push("Connection: close\r\n") }
+    head.push("\r\n")
+    var out: List[u8] = List.withCapacity(head.len() + req.body.len())
+    out.pushAll(head.bytes())
+    out.pushAll(req.body.items())
+    return out
+}
+
+// The response's head (and body, unless `headOnly`), as bytes: what a server sends.
+public function encodeResponse(res: &Response, headOnly: bool, close: bool): List[u8]! {
+    var head = string.new()
+    if res.status < 100 || res.status > 999 { return error(Error.of(ErrorKind.InvalidInput, "not an HTTP status: {res.status}")) }
+    let reason = if res.reason.len() > 0 { res.reason.text() } else { reasonPhrase(res.status) }
+    for c in reason.bytes() {
+        if c == '\r' as u8 || c == '\n' as u8 { return error(Error.of(ErrorKind.InvalidInput, "a line break in the reason")) }
+    }
+    head.push("HTTP/1.1 {res.status} {reason}\r\n")
+    if !res.headers.has("Date") {
+        let now = time.utcNow().httpDate()
+        head.push("Date: {now}\r\n")
+    }
+    pushHeaders(&mut head, &res.headers, false)?
+    let bodyless = (res.status >= 100 && res.status < 200) || res.status == 204 || res.status == 304
+    if res.streamTo.len() > 0 && !bodyless {
+        if !res.plainStream { head.push("Transfer-Encoding: chunked\r\n") }
+    } else if !bodyless {
+        let length: u64 = if res.bodyFile.len() > 0 { res.bodyFileSize } else { res.body.len() as u64 }
+        head.push("Content-Length: {length}\r\n")
+    }
+    if res.status == 101 {
+        head.push("Connection: Upgrade\r\n")
+    } else if close {
+        head.push("Connection: close\r\n")
+    }
+    head.push("\r\n")
+    var out: List[u8] = List.withCapacity(head.len() + res.body.len())
+    out.pushAll(head.bytes())
+    if !headOnly && !bodyless { out.pushAll(res.body.items()) }
+    return out
+}
+
+// The headers, but not those the library writes itself (Content-Length, Transfer-Encoding,
+// Connection); a name or value that would break the message fails (InvalidInput).
+function pushHeaders(head: &mut string, headers: &Headers, request: bool): ! {
+    for h in headers {
+        let name = h.name.text()
+        if sameName(name, "Content-Length") || sameName(name, "Transfer-Encoding") || sameName(name, "Connection") {
+            continue
+        }
+        if !isToken(name.bytes()) { return error(Error.of(ErrorKind.InvalidInput, "not a header name: {name}")) }
+        for c in h.value.bytes() {
+            if c == '\r' as u8 || c == '\n' as u8 || c == 0 { return error(Error.of(ErrorKind.InvalidInput, "a line break in header {name}")) }
+        }
+        head.push(name)
+        head.push(": ")
+        head.push(h.value.text())
+        head.push("\r\n")
+    }
+}
+
+// tchar of RFC 9110: letters, digits and !#$%&'*+-.^_`|~
+function isToken(b: &[]u8): bool {
+    if b.len() == 0 { return false }
+    for c in b {
+        let ok = (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) || (c >= '0' as u8 && c <= '9' as u8) ||
+                 c == '!' as u8 || c == '#' as u8 || c == '$' as u8 || c == '%' as u8 || c == '&' as u8 || c == '\'' as u8 ||
+                 c == '*' as u8 || c == '+' as u8 || c == '-' as u8 || c == '.' as u8 || c == '^' as u8 || c == '_' as u8 ||
+                 c == '`' as u8 || c == '|' as u8 || c == '~' as u8
+        if !ok { return false }
+    }
+    return true
+}
+
+// The same name, not minding upper and lower case (ASCII).
+function sameName(a: &str, b: &str): bool {
+    if a.len() != b.len() { return false }
+    let x = a.bytes()
+    let y = b.bytes()
+    for i in 0..x.len() {
+        let c = if x[i] >= 'A' as u8 && x[i] <= 'Z' as u8 { x[i] + 32 } else { x[i] }
+        let d = if y[i] >= 'A' as u8 && y[i] <= 'Z' as u8 { y[i] + 32 } else { y[i] }
+        if c != d { return false }
+    }
+    return true
+}
+
+function trimText(t: &str): &str {
+    let b = t.bytes()
+    var a: usize = 0
+    var e = b.len()
+    while a < e && (b[a] == ' ' as u8 || b[a] == '\t' as u8) { a += 1 }
+    while e > a && (b[e - 1] == ' ' as u8 || b[e - 1] == '\t' as u8) { e -= 1 }
+    return &t[a..e]
+}

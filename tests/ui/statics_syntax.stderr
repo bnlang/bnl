@@ -1,0 +1,13 @@
+error: a static needs its type: `static COUNT: u32 = 0`
+ --> tests/ui/statics_syntax.bnl:3:8
+  |
+3 | static NO_TYPE = 5
+  |        ^^^^^^^
+
+error: a `static` goes at the top of a file, outside functions
+ --> tests/ui/statics_syntax.bnl:6:5
+  |
+6 |     static INSIDE: u32 = 0
+  |     ^^^^^^
+
+bnl0: 2 errors

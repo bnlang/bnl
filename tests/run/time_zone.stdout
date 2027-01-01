@@ -1,0 +1,35 @@
+2026-01-31 14:05:09 Saturday at 2:05 PM, Jan 31 26, 6
+৩১ জানুয়ারি ২০২৬, শনিবার, ২:০৫ অপরাহ্ণ
+02:05 pm +00:00 +0000 UTC
+2026-02-28T14:05:09Z 2027-02-28T14:05:09Z 2025-11-30T14:05:09Z 2020-01-31T14:05:09Z
+2027-03-07T14:05:09Z day 66 2026-01-31T00:00:00Z
+2025-02-28T00:00:00Z 2028-02-29T00:00:00Z
+parsed 2026-12-17T08:30:00Z
+parsed 2026-12-17T09:00:00.25Z millis 250 unix ms 1797498000250
+parsed 1970-01-01T00:00:00Z
+not a date as "YYYY-MM-DD": 2026-13-01
+not a date as "YYYY-MM-DD": 2026-02-30
+not a date as "YYYY-MM-DD": 2026-1-01
+not a date as "YYYY-MM-DD": 2026-01-01x
+1h30m -> 1h30m (5400s)
+2.5s -> 2.5s (2.5s)
+250ms -> 250ms (250ms)
+1d2h -> 26h (93600s)
+-5m -> -5m (-300s)
+1h 30m 15s -> 1h30m15s (5415s)
+90m -> 1h30m (5400s)
+1.5h -> 1h30m (5400s)
+0s -> 0s (0ns)
+not a duration: "x" (write it like 1h30m, 2.5s or 250ms)
+not a duration: "5" (write it like 1h30m, 2.5s or 250ms)
+2026-01-31T19:50:09+05:45 +05:45
+2026-01-31T10:35:09-03:30 2026-01-31T14:05:09Z
+no time zone named Nowhere/Land on this computer
+Asia/Dhaka: 2026-07-01T18:00:00+06:00 / 2026-01-01T18:00:00+06:00 / 2047-07-01T18:00:00+06:00 summer time false
+America/New_York: 2026-07-01T08:00:00-04:00 / 2026-01-01T07:00:00-05:00 / 2047-07-01T08:00:00-04:00 summer time true
+Europe/London: 2026-07-01T13:00:00+01:00 / 2026-01-01T12:00:00+00:00 / 2047-07-01T13:00:00+01:00 summer time true
+Australia/Sydney: 2026-07-01T22:00:00+10:00 / 2026-01-01T23:00:00+11:00 / 2047-07-01T22:00:00+10:00 summer time false
+skipped: 2026-03-08T03:30:00-04:00
+repeated: 2026-11-01T01:30:00-04:00
+normal: 2026-12-25T09:00:00-05:00 = 2026-12-25T14:00:00Z
+local works: true

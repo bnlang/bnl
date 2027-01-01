@@ -1,0 +1,19 @@
+// Errors with Map keys and integer methods.
+
+import alloc.map { Map }
+
+struct Point { x: i32, y: i32 }
+
+enum Shape { Circle(f64), Square(f64) }
+
+function main() {
+    var a: Map[Point, i32] = Map.new()
+    var b: Map[f64, i32] = Map.new()
+    var c: Map[Shape, i32] = Map.new()
+    var d: Map[&str, i32] = Map.new()
+    d.set(1, 2)
+    let x: u8 = 200
+    let y = x.wrappingAdd(100)
+    let z = x.wrappingMul(1, 2)
+    let w = x.saturatingAdd(1)
+}

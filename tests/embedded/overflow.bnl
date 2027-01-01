@@ -1,0 +1,9 @@
+// exit: 101
+// release-exit: 101
+// Integer overflow stops the program, in debug and release builds alike.
+function add(a: i32, b: i32): i32 { return a + b }
+
+function main() {
+    let x = add(2147483647, 1)
+    if x == 0 { println("not reached in either build") }
+}

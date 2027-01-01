@@ -1,0 +1,47 @@
+// arch: !wasm32 (needs the system's time zone files)
+// exit: 0
+// std.time's dates: patterns to format and parse (English and Bangla), calendar steps,
+// durations as text, fixed zones, and the system's zones (Asia/Dhaka, America/New_York,
+// Europe/London: offsets in summer and winter, and the wall times the clocks skip or repeat).
+import std.time
+import std.time { DateTime }
+function main(): ! {
+    let d = DateTime.new(2026, 1, 31, 14, 5, 9)?
+    println(d.formatAs("YYYY-MM-DD HH:mm:ss dddd [at] h:mm A, MMM D YY, d").text())
+    println(d.formatBn("D MMMM YYYY, dddd, h:mm A").text())
+    println(d.formatAs("hh:mm a Z ZZ z").text())
+    println("{d.plusMonths(1)} {d.plusMonths(13)} {d.plusMonths(-2)} {d.plusYears(-6)}")
+    println("{d.plusDays(400)} day {d.plusDays(400).dayOfYear()} {d.startOfDay()}")
+    let leap = DateTime.new(2024, 2, 29, 0, 0, 0)?
+    println("{leap.plusYears(1)} {leap.plusYears(4)}")
+    let p = time.parseAs("17/12/2026 2:30 PM +06:00", "DD/MM/YYYY h:mm A Z")?
+    println("parsed {p}")
+    let q = time.parseAs("Thu, 17 December 2026 09:00:00.250", "ddd, D MMMM YYYY HH:mm:ss.SSS")?
+    println("parsed {q} millis {q.millis()} unix ms {q.toUnixMillis()}")
+    println("parsed {time.parseAs("12:00 am", "hh:mm a")?}")
+    for bad in ["2026-13-01", "2026-02-30", "2026-1-01", "2026-01-01x"] {
+        time.parseAs(bad, "YYYY-MM-DD") or err { println(err.message.text()) }
+    }
+    for s in ["1h30m", "2.5s", "250ms", "1d2h", "-5m", "1h 30m 15s", "90m", "1.5h", "0s", "x", "5"] {
+        let du = time.parseDuration(s) or err { println(err.message.text()); continue }
+        println("{s} -> {du.readable()} ({du})")
+    }
+    let kathmandu = time.zone("+05:45")?
+    println("{d.inZone(&kathmandu)} {kathmandu.name()}")
+    let west = time.fixedZone(-3 * 3600 - 1800, "")
+    println("{d.inZone(&west)} {d.inZone(&west).utc()}")
+    time.zone("Nowhere/Land") or err { println(err.message.text()) }
+    for name in ["Asia/Dhaka", "America/New_York", "Europe/London", "Australia/Sydney"] {
+        let z = time.zone(name)?
+        let summer = (DateTime.new(2026, 7, 1, 12, 0, 0)?).inZone(&z)
+        let winter = (DateTime.new(2026, 1, 1, 12, 0, 0)?).inZone(&z)
+        let later = (DateTime.new(2047, 7, 1, 12, 0, 0)?).inZone(&z)
+        println("{name}: {summer} / {winter} / {later} summer time {z.isSummerTime(summer.toUnix())}")
+    }
+    let ny = time.zone("America/New_York")?
+    println("skipped: {time.zoned(&ny, 2026, 3, 8, 2, 30, 0)?}")
+    println("repeated: {time.zoned(&ny, 2026, 11, 1, 1, 30, 0)?}")
+    println("normal: {time.zoned(&ny, 2026, 12, 25, 9, 0, 0)?} = {(time.zoned(&ny, 2026, 12, 25, 9, 0, 0)?).utc()}")
+    let local = time.localNow()
+    println("local works: {local.utc().year >= 2026}")
+}

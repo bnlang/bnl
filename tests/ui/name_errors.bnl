@@ -1,0 +1,50 @@
+// Names that cannot be found or are used as something they are not. Everything here is
+// found by name lookup alone, before types.
+
+struct Point { x: i32, y: i32 }
+
+enum Color { Red, Green }
+
+interface Shape { function area(self): i32 }
+
+const LIMIT: i32 = 10
+const LEAK: i32 = n // `n` of main is not visible here, though main uses LEAK first
+
+function ping() { }
+
+function main() {
+    let a = missing
+    let b = Point
+    let c = Shape
+    let d = ping
+    let e = Color.Blue
+    let f = Point.origin
+    nothing(1)
+    Point(1, 2)
+    Color(1)
+    var n = 1
+    n()
+    LIMIT()
+    (n)(2)
+    Point.make()
+    let g: Unknown = 1
+    let h: Shape = 1
+    let i: i32[u8] = 1
+    let j = self
+    match n {
+        x | y => { }
+        z | z => { }
+        "text" => { }
+        1.5 => { }
+        _ => { }
+    }
+    let m = LEAK
+    const SIZE = n + 1
+    const BAD = ping()
+}
+
+function max[T, T](a: T, b: T) { }
+
+function withSelf(self) { }
+
+function bad(): Self { }

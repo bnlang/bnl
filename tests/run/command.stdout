@@ -1,0 +1,17 @@
+echo: 0 [a b][][quote"d][back\slash\]
+upper: 7 false HELLO
+বাংলা OK
+stderr: 25 bytes
+2 MB through: out 2000001, 2000001 bytes
+
+env: BNL_TEST_VAR=from the parent
+BNL_TEST_GONE unset
+folder: has command.marker: true
+time limit: timed out true, success false
+status: timed out
+spawn: 5 lines, exit 3
+running: true
+killed: true
+missing: not found
+shell: 0 true
+shell exit: 5

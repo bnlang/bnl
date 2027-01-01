@@ -1,0 +1,16 @@
+// `static` mistakes found by the checker.
+
+static COUNT: u32 = 0
+static FROM_CALL: u32 = start()
+const FROM_STATIC: u32 = COUNT + 1
+
+function start(): u32 { return 1 }
+
+function main() {
+    COUNT += 1
+    let x = COUNT
+    match x {
+        COUNT => {}
+        _ => {}
+    }
+}

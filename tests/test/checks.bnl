@@ -1,0 +1,56 @@
+// `bnl test`: tests that pass and fail in each way, and tests in another file.
+import "checks_more.bnl" { half }
+
+function add(a: i32, b: i32): i32 { return a + b }
+
+function divide(a: i32, b: i32): i32! {
+    if b == 0 { return error("divide by zero") }
+    return a / b
+}
+
+function main() {
+    println("main is not run by bnl test")
+}
+
+@test
+function addsNumbers() {
+    assert(add(2, 3) == 5)
+    assert(half(10) == 5)
+}
+
+@test
+function failsAssert() {
+    println("printed before failing")
+    let total = add(2, 2)
+    assert(total == 5)
+}
+
+@test
+function returnsError(): ! {
+    let x = divide(1, 0)?
+    println("not printed {x}")
+}
+
+@test
+function dividesWell(): ! {
+    let x = divide(9, 3)?
+    assert(x == 3)
+}
+
+@test
+function outOfBounds() {
+    let a = [1, 2, 3]
+    var i = 1
+    i += 2
+    println("{a[i]}")
+}
+
+@test
+function panics() {
+    panic("stopped on purpose")
+}
+
+@test
+function বাংলায়() {
+    নিশ্চিতকরুন(add(1, 1) == 2)
+}

@@ -1,0 +1,981 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// bnl: the compiler of Bnlang, Bangla Programming Language.
+
+import std.process
+import std.fs
+import alloc.list { List }
+import app.llvm.llvm { llvmVersion, llvmMajor, LLVM_MAJOR }
+import app.basic.diagnostics { Diagnostics }
+import app.lex.token { Keywords }
+import app.lex.lexer { Lexer, dumpTokens }
+import app.ast.ast { Ast }
+import app.web
+import app.ast.dump { dumpAst }
+import app.parse.parser { Parser }
+import app.resolve.load { loadProgram }
+import app.resolve.resolve { resolveProgram }
+import app.types.check { Checker }
+import app.mir.moves { checkOwnership }
+import app.codegen.codegen { Codegen, EMIT_OBJECT, EMIT_ASSEMBLY, EMIT_IR }
+import app.codegen.link { linkExecutable, linkStatic, isMemoryArea }
+import app.codegen.resource { versionResource }
+import app.basic.package { readPackage }
+import app.codegen.target { Target, findTarget, hostTarget, TARGET_NAMES, knownCpu, cpuNames, chipTarget, chipAssemblyFile }
+import app.basic.path
+import std.io
+import core.io { readAll }
+import core.text
+import app.package.packages { Packages }
+import app.package.prepare { preparePackages, Settings }
+import app.package.native { nativeFiles, placeNative, addLibraryPath, NativeFiles }
+import app.package.manifest { isPackageName }
+import app.bind.bind { bindHeader }
+import app.fmt.fmt { formatSource }
+import app.translate.translate { translateFile, translateKeywords, Translation }
+import app.cli.options { Options, failed }
+import app.cli.inline { inlineProgram }
+import app.cli.run { runProgram, runTests }
+import app.cli.packages { addPackage, fetchPackages, install, programPackages, runToolCommand, uninstall }
+
+const VERSION = "bnl 4.0.0 (Bnlang compiler)"
+
+const USAGE = "bnl: the compiler of Bnlang, Bangla Programming Language (https://bnlang.dev)
+
+usage: bnl <command> [options] [file.bnl] [-- program arguments]
+       (no file: main.bnl in this folder)
+
+commands:
+  new <name>     a new program: a folder with bnl.toml and main.bnl
+  build      compile to an executable
+  run        compile and run; -e CODE runs CODE, - the code from standard input (no
+             `function main`: its statements are main's)
+  test [name]    run the `@test` functions (those whose name has `name`), each on its own
+  check      check for errors without generating code
+  tokens     print the tokens          (also: --dump-tokens)
+  bind       Bnlang declarations from a C header: bnl bind mylib.h [-o mylib.bnl] [--link mylib]
+             [-I folder] [-D NAME=value] [--target name]
+  ast        print the syntax tree     (also: --dump-ast)
+  fmt        lay out the code the standard way: bnl fmt [files or folders] (prints one file;
+             --write changes the files; --check only says which are not formatted; - reads
+             the code from standard input)
+  translate  the keywords and the library's names in Bangla or English:
+             bnl translate --to bn main.bnl (prints it), --to en src --write (changes the files)
+
+packages (in the folder of bnl.toml; see bnl.lock):
+  add <url>[@version]                use a package from a git repository (newest version if none
+                                     given); its name comes from its bnl.toml
+  add <folder>                       use a package in a folder
+  add <name> --git <url>             the same, under another name (or --path <folder>)
+  add --tool <url or folder>         the same in [tools]: a program bnl builds and runs (bnl tool)
+  update [name]                      the newest versions bnl.toml allows (rewrites bnl.lock)
+  fetch                              download the packages, to build --offline later
+
+tools (programs for this computer that a bnl.toml names in [tools]; built the first time):
+  tool <name> [arguments]            run a tool of the program in this folder
+  install <url>[@version]            build a program from a git repository (or a folder) into
+  install <folder>                   bnl's folder for programs, to run it anywhere
+  uninstall <name>                   remove a program `bnl install` made
+
+options:
+  -o <path>          output file
+  --target <name>    the system to build for (default: this computer):
+                       x86_64-windows, x86-windows, x86_64-linux, x86-linux, arm64-linux,
+                       arm64-macos, x86_64-macos
+                       wasm32-wasi (WebAssembly)
+                       thumbv6m-none, thumbv7m-none, thumbv7em-none, thumbv8m.main-none,
+                       riscv32imc-none, riscv32imac-none, riscv32ec-none, avr-none
+                       (microcontrollers; a chip's name, such as rp2040, from a package)
+  --release          optimize (the runtime checks stay: overflow, bounds, ...)
+  --cpu <name>       use the instructions of this processor (default: any of the target's):
+                     native (this computer's), or a name: x86-64-v3, znver3, cortex-a76, ...
+                     The program may not run on older processors.
+  --debug            add debug info, for a debugger (next to the program: NAME.pdb on Windows,
+                     NAME.o on macOS)
+  --emit <kind>      exe (default), obj, asm, llvm-ir; or a library for C and other languages,
+                     with its `@export` functions and a C header: dll (.dll, .so, .dylib) or
+                     lib (static: .lib, .a)
+  --runtime c        (with --emit obj) for linking with the C runtime and C libraries
+  --link <file>      also link this file (a library, an object file; macOS: a .tbd)
+  --flash <a:size>   a microcontroller's flash: address and size (default: the chip's, from its
+                     chip file; else QEMU's board, e.g. 0x0:256K)
+  --ram <a:size>     a microcontroller's RAM (default: the chip's; else e.g. 0x20000000:64K)
+  --port <name>      run: the board's serial port, e.g. COM5 or /dev/ttyUSB0 (default: the
+                     chip's tool looks for the board)
+  --offline          use only packages downloaded before
+  --locked           stop if bnl.lock would change (for automated builds)
+  --color=<when>     auto, always, never
+  --version          print version
+  --help             print this help
+"
+
+function main(): i32 {
+    let args = process.args()
+    // the chip file (--target CHIP), and its assembly: the Target's text
+    var chipSource = string.new()
+    var chipAssembly = string.new()
+    var o = Options { command: "", input: "", output: "", color: "auto", emit: "exe", target: hostTarget(),
+                      chip: "", cpu: "", release: false, debug: false, hosted: false, links: List.new(), programArgs: List.new(),
+                      flash: "", ram: "", offline: false, locked: false,
+                      name: "", git: "", folder: "", includeDirs: List.new(), defines: List.new(),
+                      to: "", write: false, checkOnly: false, inputs: List.new(), json: false, stdinFile: string.new(), port: "", tool: false, code: string.new() }
+    let rc = parseArgs(args.items(), &mut o)
+    if rc >= 0 { return rc }
+    if o.chip.len() > 0 {
+        let problem = readChip(&o, &mut chipSource, &mut chipAssembly)
+        if !problem.isEmpty() { return usageError(problem.text()) }
+        o.target = chipTarget(path.stem(o.chip), chipSource.text(), chipAssembly.text()) or err {
+            return usageError("{o.chip}: {err}")
+        }
+    }
+    if o.flash.len() == 0 { o.flash = o.target.flash }
+    if o.ram.len() == 0 { o.ram = o.target.ram }
+    let color = o.color == "always" || (o.color == "auto" && stderrIsTerminal())
+    if llvmMajor() != LLVM_MAJOR {
+        eprintln("bnl: this bnl needs LLVM {LLVM_MAJOR}, but the bnl-backend next to it has {llvmVersion()}: use the files that came with bnl")
+        return 1
+    }
+    if o.command == "tokens" || o.command == "ast" { return front(o.command, o.input, color) }
+    if o.command == "add" { return addPackage(&o, color) }
+    if o.command == "update" || o.command == "fetch" { return fetchPackages(&o, color) }
+    if o.command == "check" { return check(&o, color) }
+    if o.command == "bind" { return bind(&o) }
+    if o.command == "new" { return newProgram(&o) }
+    if o.command == "translate" { return translate(&o, color) }
+    if o.command == "fmt" { return formatFiles(&o) }
+    if o.command == "tool" { return runToolCommand(&o, color) }
+    if o.command == "install" { return install(&o, color) }
+    if o.command == "uninstall" { return uninstall(&o, color) }
+    return compile(&o, color)
+}
+
+// Reads the command line into `o`. Returns -1 to go on, or the exit code (2: a usage error,
+// already printed; 0: --help or --version).
+function parseArgs(args: &[]&str, o: &mut Options): i32 {
+    var i: usize = 1
+    while i < args.len() {
+        let a = args[i]
+        let hasValue = i + 1 < args.len()
+        if a == "--" { // the rest is for the program
+            for k in i + 1..args.len() { o.programArgs.push(args[k]) }
+            break
+        }
+        if o.command == "tool" && o.name.len() > 0 { // the rest is for the tool
+            for k in i..args.len() { o.programArgs.push(args[k]) }
+            break
+        }
+        if a == "--help" || a == "-h" {
+            print(USAGE)
+            return 0
+        } else if a == "--version" {
+            println(VERSION)
+            return 0
+        } else if a.len() >= 8 && &a[0..8] == "--color=" {
+            o.color = &a[8..]
+            if o.color != "auto" && o.color != "always" && o.color != "never" {
+                return usageError("invalid --color value '{o.color}'")
+            }
+        } else if a == "--stdin-file" { // for editors (not in --help): the unsaved text of a file
+            if !hasValue { return usageError("--stdin-file needs a file") }
+            i += 1
+            o.stdinFile = string.from(args[i])
+        } else if a == "--message-format=json" {
+            // for editors (not in --help): see app.basic.diagnostics
+            o.json = true
+        } else if a == "-o" {
+            if !hasValue { return usageError("-o needs a file name") }
+            i += 1
+            o.output = args[i]
+        } else if a == "--target" {
+            if !hasValue { return usageError("--target needs a name") }
+            i += 1
+            if let t = findTarget(args[i]) {
+                o.target = t
+                o.chip = ""
+            } else { // a chip: its file is read once the program's packages are known
+                o.chip = args[i]
+                o.target = findTarget("thumbv7em-none") or { return 2 }
+            }
+        } else if a == "--emit" {
+            if !hasValue { return usageError("--emit needs a kind") }
+            i += 1
+            o.emit = args[i]
+            if o.emit != "exe" && o.emit != "obj" && o.emit != "asm" && o.emit != "llvm-ir" && o.emit != "dll" && o.emit != "lib" {
+                return usageError("unknown --emit kind '{o.emit}'")
+            }
+        } else if a == "--runtime" {
+            if !hasValue || args[i + 1] != "c" { return usageError("--runtime takes `c`") }
+            i += 1
+            o.hosted = true
+        } else if a == "--link" {
+            if !hasValue { return usageError("--link needs a file") }
+            i += 1
+            o.links.push(args[i])
+        } else if a == "--flash" || a == "--ram" {
+            if !hasValue || !isMemoryArea(args[i + 1]) {
+                let example = if a == "--flash" { "0x08000000:512K" } else { "0x20000000:128K" }
+                return usageError("{a} needs ADDRESS:SIZE, e.g. {a} {example}")
+            }
+            i += 1
+            if a == "--flash" { o.flash = args[i] } else { o.ram = args[i] }
+        } else if a == "--cpu" {
+            if !hasValue { return usageError("--cpu needs a processor name, or `native`") }
+            i += 1
+            o.cpu = args[i]
+        } else if a == "--port" {
+            if !hasValue { return usageError("--port needs the board's serial port, e.g. --port COM5") }
+            i += 1
+            o.port = args[i]
+        } else if a == "--release" {
+            o.release = true
+        } else if a == "--debug" {
+            o.debug = true
+        } else if a == "--offline" {
+            o.offline = true
+        } else if a == "--locked" {
+            o.locked = true
+        } else if a == "--tool" {
+            o.tool = true
+        } else if a == "--git" || a == "--path" {
+            if !hasValue { return usageError("{a} needs a {if a == "--git" { "repository" } else { "folder" }}") }
+            i += 1
+            if a == "--git" { o.git = args[i] } else { o.folder = args[i] }
+        } else if a == "-I" || a == "-D" {
+            if !hasValue { return usageError("{a} needs a {if a == "-I" { "folder" } else { "NAME or NAME=VALUE" }}") }
+            i += 1
+            if a == "-I" { o.includeDirs.push(args[i]) } else { o.defines.push(args[i]) }
+        } else if a.len() > 2 && (&a[0..2] == "-I" || &a[0..2] == "-D") { // -Ifolder, -DNAME
+            if &a[0..2] == "-I" { o.includeDirs.push(&a[2..]) } else { o.defines.push(&a[2..]) }
+        } else if a == "--to" {
+            if !hasValue || (args[i + 1] != "bn" && args[i + 1] != "en") { return usageError("--to takes `bn` (Bangla) or `en` (English)") }
+            i += 1
+            o.to = args[i]
+        } else if a == "--write" {
+            o.write = true
+        } else if a == "--check" {
+            o.checkOnly = true
+        } else if a == "--dump-tokens" {
+            o.command = "tokens"
+        } else if a == "--dump-ast" {
+            o.command = "ast"
+        } else if a == "-" && o.command == "fmt" { // standard input
+            o.inputs.push(a)
+        } else if a == "-e" || (a == "-" && o.command == "run") { // the program on the command line
+            if o.command != "run" { return usageError("{a} is for `bnl run`: bnl run -e 'println(\"hello\")'") }
+            if o.input.len() > 0 { return usageError("more than one input file given") }
+            if a == "-e" {
+                if !hasValue { return usageError("-e needs the code: bnl run -e 'println(\"hello\")'") }
+                i += 1
+                o.code = string.from(args[i])
+            } else {
+                var stdin = io.stdin()
+                var bytes: List[u8] = List.new()
+                readAll(&mut stdin, &mut bytes) or err {
+                    eprintln("bnl: cannot read standard input: {err}")
+                    return 1
+                }
+                o.code = string.fromBytes(bytes) or { return usageError("the code from standard input is not UTF-8 text") }
+            }
+            o.input = a
+        } else if a.len() > 0 && a.bytes()[0] == '-' as u8 {
+            return usageError("unknown option '{a}'")
+        } else if o.command.len() == 0 {
+            o.command = a
+            if a != "build" && a != "run" && a != "check" && a != "tokens" && a != "ast" &&
+               a != "add" && a != "update" && a != "fetch" && a != "bind" && a != "test" && a != "new" && a != "translate" && a != "fmt" &&
+               a != "tool" && a != "install" && a != "uninstall" {
+                return usageError("unknown command '{a}'")
+            }
+        } else if o.command == "translate" || o.command == "fmt" {
+            o.inputs.push(a)
+        } else if (o.command == "add" || o.command == "update" || o.command == "new" || o.command == "tool" ||
+                   o.command == "install" || o.command == "uninstall") && o.name.len() == 0 {
+            o.name = a
+        } else if o.command == "test" && o.name.len() == 0 && (o.input.len() > 0 || !text.endsWith(a, ".bnl")) {
+            o.name = a // which tests
+        } else if o.input.len() == 0 && o.command != "add" && o.command != "update" && o.command != "new" &&
+                  o.command != "install" && o.command != "uninstall" {
+            o.input = a
+        } else {
+            return usageError("more than one input file given")
+        }
+        i += 1
+    }
+    if o.command.len() == 0 { return usageError("no command given") }
+    if o.cpu.len() > 0 {
+        if o.target.isNone() { return usageError("a microcontroller target's chip decides its processor: leave out --cpu") }
+        if !knownCpu(o.target.arch, o.cpu) {
+            return usageError("unknown processor '{o.cpu}' for {o.target.name}; known: {cpuNames(o.target.arch)}")
+        }
+        if o.cpu == "native" && o.target.name != hostTarget().name {
+            return usageError("--cpu native is this computer's processor: it needs --target {hostTarget().name}")
+        }
+        o.target.cpu = o.cpu
+    }
+    if o.hosted && o.emit != "obj" && o.emit != "llvm-ir" && o.emit != "asm" {
+        return usageError("--runtime c makes an object to link with the C runtime: add --emit obj")
+    }
+    let library = o.emit == "dll" || o.emit == "lib"
+    if library && o.command == "run" { return usageError("a library cannot be run: use `bnl build --emit {o.emit}`") }
+    if library && o.target.isNone() { return usageError("--emit {o.emit} is for Windows, Linux and macOS (a microcontroller has one program)") }
+    if (o.git.len() > 0 || o.folder.len() > 0) && o.command != "add" {
+        return usageError("--git and --path are for `bnl add`")
+    }
+    if o.tool && o.command != "add" {
+        return usageError("--tool is for `bnl add` (to run a tool: bnl tool NAME)")
+    }
+    if o.command == "add" {
+        if o.git.len() > 0 && o.folder.len() > 0 { return usageError("bnl add takes --git URL or --path FOLDER, not both") }
+        if o.name.len() == 0 && o.git.len() == 0 && o.folder.len() == 0 {
+            return usageError("bnl add needs a {if o.tool { "tool" } else { "package" }}: bnl add {if o.tool { "--tool " } else { "" }}https://github.com/someone/greet")
+        }
+        return -1
+    }
+    if o.command == "update" || o.command == "fetch" { return -1 }
+    if o.port.len() > 0 && o.command != "run" { return usageError("--port is for `bnl run` (the board to write the program to)") }
+    if o.command == "tool" || o.command == "install" || o.command == "uninstall" {
+        if o.name.len() == 0 {
+            let example = if o.command == "tool" { "bnl tool flash" } else if o.command == "install" { "bnl install https://github.com/someone/flash" } else { "bnl uninstall flash" }
+            return usageError("bnl {o.command} needs a name: {example}")
+        }
+        return -1
+    }
+    if o.to.len() > 0 && o.command != "translate" { return usageError("--to is for `bnl translate`") }
+    if o.write && o.command != "translate" && o.command != "fmt" { return usageError("--write is for `bnl fmt` and `bnl translate`") }
+    if o.checkOnly && o.command != "fmt" { return usageError("--check is for `bnl fmt`") }
+    if o.command == "fmt" {
+        if o.inputs.isEmpty() { o.inputs.push(".") }
+        return -1
+    }
+    if o.command == "translate" {
+        if o.to.len() == 0 { return usageError("bnl translate needs a language: --to bn (Bangla) or --to en (English)") }
+        if o.inputs.isEmpty() && fs.isFile("main.bnl") { o.inputs.push("main.bnl") }
+        if o.inputs.isEmpty() { return usageError("no file given (and there is no main.bnl here)") }
+        return -1
+    }
+    if o.command == "new" {
+        if o.name.len() == 0 { return usageError("bnl new needs a name: bnl new hello") }
+        return -1
+    }
+    if o.command == "test" {
+        if o.target.isNone() { return usageError("bnl test runs the tests on this computer: not for a microcontroller") }
+        if o.emit != "exe" { return usageError("bnl test makes no file: no --emit") }
+    }
+    if o.input.len() == 0 && o.command != "bind" && fs.isFile("main.bnl") { o.input = "main.bnl" }
+    if o.input.len() == 0 { return usageError("no input file given (and there is no main.bnl here)") }
+    return -1
+}
+
+// --target CHIP: reads `source`, the chip file: the program's packages' chips/CHIP.chip (or
+// the file itself, for a name ending in .chip), and the assembly file it names. Returns an
+// error message, or an empty string.
+function readChip(o: &Options, source: &mut string, assembly: &mut string): string {
+    if o.command != "build" && o.command != "run" && o.command != "check" {
+        return "unknown target '{o.chip}'; known targets:{TARGET_NAMES}"
+    }
+    var file = string.new()
+    if text.endsWith(o.chip, ".chip") {
+        if fs.isFile(o.chip) { file.push(o.chip) }
+    } else {
+        let settings = Settings { offline: o.offline, locked: o.locked, updateAll: false, updateName: "", quiet: true }
+        var p = preparePackages(path.parent(o.input), &settings)
+        if !p.error.isEmpty() { return p.error }
+        for pk in p.packages.list {
+            var chips = path.join(pk.root.text(), "chips")
+            var f = path.join(chips.text(), "{o.chip}.chip")
+            if fs.isFile(f.text()) {
+                file = f
+                break
+            }
+        }
+    }
+    if file.isEmpty() {
+        return "unknown target '{o.chip}'; known targets:{TARGET_NAMES}\n     or a chip from a package the program uses (its chips/{o.chip}.chip), e.g. rp2040 from the rp package"
+    }
+    *source = fs.readFile(file.text()) or err { return "cannot read {file.text()}" }
+    let name = chipAssemblyFile(source.text())
+    if name.len() > 0 {
+        var a = path.join(path.parent(file.text()), name)
+        *assembly = fs.readFile(a.text()) or err { return "cannot read {a.text()} (the assembly of {file.text()})" }
+    }
+    return string.new()
+}
+
+function usageError(message: &str): i32 {
+    eprint("bnl: {message}\n\n{USAGE}")
+    return 2
+}
+
+// `tokens` or `ast`: the front end on one file.
+function front(command: &str, path: &str, color: bool): i32 {
+    let bytes = fs.readBytes(path) or err {
+        eprint("error: cannot read file `{path}`\n\n")
+        return 1
+    }
+    var diag = Diagnostics.new(color)
+    var copy: List[u8] = List.new()
+    copy.pushAll(bytes.items())
+    let file = diag.sources.add(path, copy) // the Diagnostics keep a copy for messages
+    let base = diag.sources.files.items()[file].base
+    var keywords = Keywords.new()
+    var lexer = Lexer.new(bytes.items(), base, &mut diag, &keywords)
+    var list = lexer.tokenize()
+    if command == "tokens" {
+        diag.flush()
+        print(dumpTokens(list.items(), &diag.sources).text())
+    } else {
+        var ast = Ast.new()
+        var parser = Parser.new(list.items(), bytes.items(), base, &mut ast, &mut diag, &keywords)
+        let m = parser.parseModule()
+        diag.flush()
+        var text = dumpAst(&ast, &m)
+        print(text.text())
+    }
+    let failed = diag.errors > 0
+    diag.finish()
+    return if failed { 1 } else { 0 }
+}
+
+// `check`: loads the program (the file, the prelude, the imported files), resolves its
+// names and checks its types.
+function check(o: &Options, color: bool): i32 {
+    let input = o.input
+    let target = &o.target
+    var diag = Diagnostics.new(color)
+    diag.json = o.json
+    var keywords = Keywords.new()
+    var ast = Ast.new()
+    if !o.stdinFile.isEmpty() {
+        var stdin = io.stdin()
+        readAll(&mut stdin, &mut ast.editedText) or err {
+            eprintln("bnl: cannot read standard input: {err}")
+            return 1
+        }
+        ast.editedPath = path.normalize(o.stdinFile.text())
+    }
+    // A file of the library's own source (editing the library): checked as library code.
+    ast.libraryFolder = libraryFolderOf(input)
+    diag.libraryFolder = string.from(ast.libraryFolder.text())
+    var packages = Packages.program(path.parent(input))
+    if !programPackages(o, &mut packages, &mut diag) { return 1 }
+    var program = loadProgram(input, target.os, target.arch, target.chip, &mut ast, &mut diag, &keywords, &packages, false)
+    program.library = o.emit == "dll" || o.emit == "lib"
+    program.shared = o.emit == "dll"
+    var failed = !program.ok
+    if program.ok {
+        if diag.errors == 0 {
+            diag.hold() // names are looked up out of order; print the errors sorted
+            var hir = resolveProgram(&ast, &program, &mut diag)
+            // it reports through `diag`
+            var checker = Checker.new(&ast, &hir, &program, &mut diag, target.pointerBits)
+            checker.run()
+            if checker.diag.errors == 0 { checkOwnership(&mut checker, &ast, &hir, &program, true) }
+            diag.release()
+        }
+        diag.flush()
+        if diag.errors > 0 {
+            eprint("bnl: {diag.errors} error{if diag.errors == 1 { "" } else { "s" }}\n")
+            failed = true
+        }
+    }
+    diag.finish()
+    return if failed { 1 } else { 0 }
+}
+
+// The library's source folder that `file` is in (the one with prelude.bnl, alloc/, core/
+// and std/), or "".
+function libraryFolderOf(file: &str): string {
+    var full = path.normalize(file)
+    var dir = string.from(path.parent(full.text()))
+    for {
+        let d = dir.text()
+        let isLibrary = fs.exists(path.join(d, "prelude.bnl").text()) && fs.isDir(path.join(d, "alloc").text()) &&
+                        fs.isDir(path.join(d, "core").text()) && fs.isDir(path.join(d, "std").text())
+        if isLibrary { return dir }
+        let up = string.from(path.parent(dir.text()))
+        if up.len() == 0 || up.text() == dir.text() { return string.new() }
+        dir = up
+    }
+}
+
+// `translate`: each file given (a folder: its .bnl files) with its keywords and the library's
+// names in the other language (app.translate.translate), printed or (--write) written back.
+function translate(o: &Options, color: bool): i32 {
+    var files: List[string] = List.new()
+    for a in o.inputs.items() {
+        if fs.isDir(a) { bnlFiles(a, &mut files) } else { files.push(string.from(a)) }
+    }
+    let toBangla = o.to == "bn"
+    var failed = false
+    for file in files.items() {
+        var diag = Diagnostics.new(color)
+        var keywords = Keywords.new()
+        var ast = Ast.new()
+        ast.recordWords = true
+        var packages = Packages.program(path.parent(file.text()))
+        let settings = Settings { offline: o.offline, locked: o.locked, updateAll: false, updateName: "", quiet: true }
+        var p = preparePackages(path.parent(file.text()), &settings)
+        if p.error.isEmpty() { packages = p.packages }
+        var program = loadProgram(file.text(), o.target.os, o.target.arch, o.target.chip, &mut ast, &mut diag, &keywords, &packages, false)
+        program.library = true // any file, not only one with `main`
+        if !program.ok {
+            diag.finish()
+            failed = true
+            continue
+        }
+        var done = Translation { text: string.new(), changes: 0, kept: List.new() }
+        var names = false
+        if diag.errors == 0 {
+            diag.hold()
+            var hir = resolveProgram(&ast, &program, &mut diag)
+            var checker = Checker.new(&ast, &hir, &program, &mut diag, o.target.pointerBits)
+            checker.run()
+            names = checker.diag.errors == 0
+            checker.diag.release()
+            if names {
+                let f = &checker.diag.sources.files.items()[0]
+                done = translateFile(&ast, &hir, &checker, &program, f.text.items(), f.base, toBangla)
+            }
+        }
+        diag.flush()
+        if !names {
+            let f = &diag.sources.files.items()[0]
+            done = translateKeywords(&ast, f.text.items(), f.base, toBangla)
+            eprintln("bnl: {file}: it has errors, so only the keywords are translated")
+        }
+        diag.finish()
+        for k in done.kept.items() { eprintln("bnl: {file}: kept {k}") }
+        if o.write {
+            if done.changes > 0 {
+                fs.writeFile(file.text(), done.text.text()) or err {
+                    eprintln("bnl: cannot write {file}: {err}")
+                    failed = true
+                    continue
+                }
+            }
+            eprintln("bnl: {file}: {done.changes} change{if done.changes == 1 { "" } else { "s" }}")
+        } else {
+            if files.len() > 1 { println("==> {file} <==") }
+            print(done.text.text())
+        }
+    }
+    return if failed { 1 } else { 0 }
+}
+
+// `fmt`: each file given (a folder: its .bnl files) laid out by app.fmt.fmt: printed (one
+// file), written back (--write), or only named if it is not formatted (--check: exit code 1).
+function formatFiles(o: &Options): i32 {
+    // for editors: the code comes in, formatted out
+    if o.inputs.len() == 1 && o.inputs.at(0) == "-" {
+        var input = io.stdin()
+        var bytes: List[u8] = List.new()
+        readAll(&mut input, &mut bytes) or err {
+            eprintln("bnl: cannot read standard input: {err}")
+            return 1
+        }
+        var f = formatSource(bytes.items())
+        if !f.error.isEmpty() {
+            eprintln("bnl: {f.error}")
+            return 1
+        }
+        print(f.text.text())
+        return 0
+    }
+    var files: List[string] = List.new()
+    for a in o.inputs.items() {
+        if fs.isDir(a) { bnlFiles(a, &mut files) } else { files.push(string.from(a)) }
+    }
+    var failed = false
+    var unformatted = 0
+    for file in files.items() {
+        let bytes = fs.readBytes(file.text()) or err {
+            eprintln("bnl: cannot read {file}: {err}")
+            failed = true
+            continue
+        }
+        var f = formatSource(bytes.items())
+        if !f.error.isEmpty() {
+            eprintln("bnl: {file}: {f.error}")
+            failed = true
+            continue
+        }
+        let same = sameBytes(f.text.bytes(), bytes.items())
+        if o.checkOnly {
+            if !same {
+                println("{file}")
+                unformatted += 1
+            }
+        } else if o.write {
+            if !same {
+                fs.writeFile(file.text(), f.text.text()) or err {
+                    eprintln("bnl: cannot write {file}: {err}")
+                    failed = true
+                    continue
+                }
+                eprintln("bnl: formatted {file}")
+            }
+        } else if files.len() == 1 {
+            print(f.text.text())
+        } else if !same {
+            println("==> {file} <==")
+            print(f.text.text())
+        }
+    }
+    if o.checkOnly && unformatted > 0 {
+        eprintln("bnl: {unformatted} file{if unformatted == 1 { " is" } else { "s are" }} not formatted: run `bnl fmt --write`")
+        return 1
+    }
+    return if failed { 1 } else { 0 }
+}
+
+function sameBytes(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    return true
+}
+
+// The .bnl files in folder `dir` and its folders (not `build`, nor hidden ones).
+function bnlFiles(dir: &str, out: &mut List[string]) {
+    var names = fs.listDir(dir) or err { return }
+    names.sort()
+    for n in names.items() {
+        if n.text() == "build" || text.startsWith(n.text(), ".") { continue }
+        var full = path.join(dir, n.text())
+        if fs.isDir(full.text()) {
+            bnlFiles(full.text(), out)
+        } else if text.endsWith(n.text(), ".bnl") {
+            out.push(full)
+        }
+    }
+}
+
+// `build` and `run`: compiles the program to an executable (or an object, assembly or LLVM
+// IR file); `run` then runs it.
+function compile(o: &Options, color: bool): i32 {
+    let testing = o.command == "test"
+    let run = o.command == "run" || testing
+    let emit = if run { "exe" } else { o.emit }
+    var out = string.new()
+    var package = readPackage(o.input)
+    if run {
+        out.push(process.temporaryFile("program{o.target.exeSuffix}").text())
+    } else if o.output.len() > 0 {
+        out.push(o.output)
+    } else {
+        if (emit == "dll" || emit == "lib") && !o.target.isWindows() { out.push("lib") }
+        // a program with bnl.toml is named after it: `hello.exe`, not `main.exe`
+        let named = package.found && package.name.len() > 0 && (emit == "exe" || emit == "dll" || emit == "lib")
+        out.push(if named { package.name.text() } else { path.stem(o.input) })
+        out.push(if emit == "obj" { o.target.objSuffix } else if emit == "asm" { ".s" }
+                 else if emit == "llvm-ir" { ".ll" } else if emit == "dll" { libSuffix(&o.target) }
+                 else if emit == "lib" { if o.target.isWindows() { ".lib" } else { ".a" } } else { o.target.exeSuffix })
+    }
+
+    var diag = Diagnostics.new(color)
+    diag.json = o.json
+    var keywords = Keywords.new()
+    var ast = Ast.new()
+    if o.input == "-e" || o.input == "-" { // run -e CODE, run -: the code, with a main if it has none
+        var program = inlineProgram(o.code.text())
+        if !program.error.isEmpty() { return failed(&mut diag, "{o.input}: {program.error.text()}") }
+        ast.editedPath = path.normalize(o.input)
+        ast.editedText = program.text
+        ast.editedHiddenLines = program.hiddenLines
+    }
+    var packages = Packages.program(path.parent(o.input))
+    if !programPackages(o, &mut packages, &mut diag) { return 1 }
+    // the packages' prebuilt libraries for this target, in the cache
+    var native = NativeFiles { libraries: List.new(), licenses: List.new() }
+    let usesNative = (o.target.isWindows() || o.target.isLinux() || o.target.isMacos()) && (emit == "exe" || emit == "dll")
+    if usesNative {
+        var nativeError = string.new()
+        native = nativeFiles(&packages, o.target.name, o.offline, false, &mut nativeError)
+        if !nativeError.isEmpty() {
+            diag.errorHere(nativeError.text())
+            diag.flush()
+            diag.finish()
+            return 1
+        }
+    }
+    var program = loadProgram(o.input, o.target.os, o.target.arch, o.target.chip, &mut ast, &mut diag, &keywords, &packages, o.command == "test")
+    program.library = emit == "dll" || emit == "lib"
+    program.shared = emit == "dll"
+    var status = 0
+    var built = false
+    var tests: List[string] = List.new() // bnl test: the tests, by number
+    var failure = string.new() // a code generation or linking error
+    if !program.ok {
+        status = 1
+    } else {
+        var hir = resolveProgram(&ast, &program, &mut diag)
+        // it reports through `diag`
+        var checker = Checker.new(&ast, &hir, &program, &mut diag, o.target.pointerBits)
+        if checker.diag.errors == 0 {
+            checker.diag.hold() // type errors are found out of order; print them sorted
+            checker.run()
+            if checker.diag.errors == 0 { checkOwnership(&mut checker, &ast, &hir, &program, true) }
+            checker.diag.release()
+        }
+        checker.diag.flush()
+        if checker.diag.errors > 0 {
+            eprint("bnl: {checker.diag.errors} error{if checker.diag.errors == 1 { "" } else { "s" }}\n")
+            status = 1
+        } else {
+            var cg = Codegen.new(&mut checker, &ast, &hir, &program, o.target, o.release, o.hosted, o.debug)
+            // An executable is made from an object in the folder for temporary files.
+            let linked = emit == "exe" || emit == "dll" || emit == "lib"
+            // macOS keeps debug info in the object (the program says where it is): with --debug
+            // it stays next to the program, NAME.o.
+            let keepObject = linked && o.debug && o.target.isMacos() && emit == "exe"
+            var object = if keepObject { "{out.text()}.o" } else if linked { process.temporaryFile("main{o.target.objSuffix}") } else { string.from(out.text()) }
+            let kind = if emit == "asm" { EMIT_ASSEMBLY } else if emit == "llvm-ir" { EMIT_IR } else { EMIT_OBJECT }
+            var error = cg.emit(kind, object.text())
+            for t in cg.tests { tests.push(string.from(t.text())) }
+            if !error.isEmpty() {
+                failure.push(error.text())
+            } else if program.library && cg.exports.isEmpty() {
+                failure.push("a library needs `@export` functions: they are what C and other languages call")
+            } else if linked {
+                var work = process.temporaryFile("")
+                // Windows: the manifest of a program, and the version details and icon from
+                // bnl.toml next to the main file.
+                var resource = string.new()
+                var le = string.new()
+                if o.target.isWindows() && emit != "lib" {
+                    if !package.error.isEmpty() {
+                        le.push(package.error.text())
+                    } else if package.found || emit == "exe" {
+                        resource.push("{work.text()}version.res")
+                        var ico: List[u8] = List.new()
+                        if !package.icon.isEmpty() {
+                            ico = fs.readBytes(package.icon.text()) or err {
+                                le.push("cannot read the icon {package.icon.text()}: {err.message}")
+                                List.new()
+                            }
+                        }
+                        var iconError = string.new()
+                        var res = versionResource(&package, path.fileName(out.text()), ico.items(), emit == "exe", &mut iconError)
+                        if !iconError.isEmpty() { le.push("{package.icon.text()}: {iconError.text()}") }
+                        fs.writeBytes(resource.text(), res.items()) or err {
+                            le.push("cannot write {resource.text()}")
+                        }
+                    }
+                }
+                // Linux, a program calling libX.so (`@link("X")`): an object for its stand-in.
+                var stubs: List[string] = List.new()
+                if le.isEmpty() && o.target.isLinux() {
+                    for im in cg.imports {
+                        var seen = false
+                        for s in stubs {
+                            if s.text() == im.lib.text() { seen = true }
+                        }
+                        if !seen {
+                            stubs.push(string.from(im.lib.text()))
+                            var so = "{work.text()}lib{im.lib.text()}.o"
+                            var e = cg.stubObject(im.lib.text(), so.text())
+                            if !e.isEmpty() && le.isEmpty() { le.push(e.text()) }
+                        }
+                    }
+                }
+                var exportNames = cg.exportNames()
+                if le.isEmpty() && program.library { // the C header, next to the library
+                    var name = libraryName(out.text(), &o.target)
+                    var headerPath = path.join(path.parent(out.text()), "{name.text()}.h")
+                    var h = cg.header(name.text())
+                    fs.writeFile(headerPath.text(), h.text()) or err { le.push("cannot write {headerPath.text()}") }
+                }
+                if le.isEmpty() && emit == "lib" {
+                    var member = "{path.stem(out.text())}{o.target.objSuffix}"
+                    le = linkStatic(&o.target, object.text(), out.text(), member.text())
+                } else if le.isEmpty() {
+                    le = linkExecutable(&o.target, object.text(), out.text(), work.text(), cg.imports.items(),
+                                        resource.text(), o.links.items(), o.flash, o.ram, emit == "dll", exportNames.items(),
+                                        o.debug, cg.debugViews.text())
+                }
+                if !resource.isEmpty() { fs.remove(resource.text()) or {} }
+                if !le.isEmpty() {
+                    failure.push(le.text())
+                } else {
+                    built = true
+                    // the packages' libraries beside it (`run` and `test`: on the library path)
+                    if run {
+                        addLibraryPath(&native, o.target.os)
+                    } else {
+                        var placeError = string.new()
+                        placeNative(&native, path.parent(out.text()), &mut placeError)
+                        if !placeError.isEmpty() { failure.push(placeError.text()) }
+                    }
+                    // the page's runner beside it: app.js
+                    if o.target.isWasm() && !run && !testing && emit == "exe" {
+                        let stem = path.stem(out.text())
+                        var wasmName = "{stem}.wasm"
+                        var runner = path.join(path.parent(out.text()), "{stem}.js".text())
+                        var page = cg.jsFunctions(true)
+                        var program = cg.jsFunctions(false)
+                        var js = web.browserRunner(wasmName.text(), page.text(), program.text())
+                        fs.writeFile(runner.text(), js.text()) or err { failure.push("cannot write {runner.text()}") }
+                    }
+                }
+                if !keepObject { fs.remove(object.text()) or {} }
+            }
+        }
+    }
+    if !failure.isEmpty() { // reported once the checker (which holds `diag`) is done
+        diag.errorHere(failure.text())
+        diag.flush()
+        status = 1
+    }
+    if testing && built {
+        status = runTests(o, out.text(), tests.items(), &mut diag)
+        removeProgram(o, out.text())
+    } else if run && built {
+        status = runProgram(o, out.text(), &packages, &mut diag)
+        removeProgram(o, out.text())
+    }
+    diag.finish()
+    return status
+}
+
+// A program `run` or `test` made for itself, with its debug info (Windows: NAME.pdb, macOS:
+// NAME.o).
+function removeProgram(o: &Options, exe: &str) {
+    fs.remove(exe) or {}
+    if o.debug && o.target.isMacos() { fs.remove("{exe}.o") or {} }
+    if o.debug && o.target.isWindows() && text.endsWith(exe, ".exe") {
+        var pdb = string.from(&exe[0..exe.len() - 4])
+        pdb.push(".pdb")
+        fs.remove(pdb.text()) or {}
+    }
+}
+
+// `new NAME`: a folder NAME with a program in it (bnl.toml, main.bnl with a test, .gitignore).
+function newProgram(o: &Options): i32 {
+    let folder = o.name
+    let name = path.fileName(folder)
+    if !isPackageName(name) {
+        eprintln("bnl: `{name}` cannot be a program's name: use letters, digits and `_`, starting with a letter")
+        return 1
+    }
+    if fs.exists(folder) {
+        eprintln("bnl: `{folder}` already exists")
+        return 1
+    }
+    var toml = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    var main = "// {name}: `bnl run` runs it, `bnl test` runs its tests, `bnl build` makes {name}{o.target.exeSuffix}.\n\nfunction main() {{\n    println(\"Hello from {name}!\")\n    println(\"2 + 3 = {{add(2, 3)}}\")\n}}\n\nfunction add(a: i32, b: i32): i32 {{\n    return a + b\n}}\n\n@test\nfunction addsNumbers() {{\n    assert(add(2, 3) == 5)\n    assert(add(-1, 1) == 0)\n}}\n"
+    var ignore = "# what bnl builds\n/{name}\n/{name}.exe\n/{name}.pdb\n/{name}.o\n/build/\n"
+    fs.createDirAll(folder) or err {
+        eprintln("bnl: cannot make `{folder}`: {err.message}")
+        return 1
+    }
+    var files = [path.join(folder, "bnl.toml"), path.join(folder, "main.bnl"), path.join(folder, ".gitignore")]
+    let texts = [toml.text(), main.text(), ignore.text()]
+    for k, f in files {
+        fs.writeFile(f.text(), texts[k]) or err {
+            eprintln("bnl: cannot write {f.text()}: {err.message}")
+            return 1
+        }
+    }
+    println("made {folder}: bnl.toml, main.bnl, .gitignore")
+    println("")
+    println("    cd {folder}")
+    println("    bnl run")
+    println("    bnl test")
+    return 0
+}
+
+// `bind`: the C header's declarations as a Bnlang file.
+function bind(o: &Options): i32 {
+    var dirs: List[string] = List.new()
+    for d in o.includeDirs { dirs.push(string.from(d)) }
+    if !fs.isFile(o.input) {
+        eprintln("bnl: cannot read {o.input}")
+        return 1
+    }
+    let link = if o.links.isEmpty() { "" } else { o.links.at(0) }
+    var b = bindHeader(o.input, &o.target, link, dirs, o.defines.items())
+    var out = string.new()
+    if o.output.len() > 0 { out.push(o.output) } else {
+        out.push(path.stem(o.input))
+        out.push(".bnl")
+    }
+    for w in b.warnings { eprintln("warning: {w.text()}") }
+    fs.writeFile(out.text(), b.text.text()) or err {
+        eprintln("bnl: cannot write {out.text()}")
+        return 1
+    }
+    var notBound = string.new()
+    if b.skipped > 0 { notBound = ", {b.skipped} not bound (see the end of the file)" }
+    eprintln("bnl: {out.text()}: {b.functions} functions, {b.structs} structs, {b.constants} constants{notBound.text()}")
+    return 0
+}
+
+// A library's file ending on the target's system.
+function libSuffix(target: &Target): &str {
+    if target.isWindows() { return ".dll" }
+    if target.isMacos() { return ".dylib" }
+    return ".so"
+}
+
+// The name of the library in file `out`: "build/libgeo.so" -> "geo".
+function libraryName(out: &str, target: &Target): string {
+    let stem = path.stem(out)
+    if !target.isWindows() && text.startsWith(stem, "lib") && stem.len() > 3 { return string.from(&stem[3..]) }
+    return string.from(stem)
+}
+
+// Is standard error a terminal (for --color=auto)? On Windows this also turns on colors.
+@os("windows")
+function stderrIsTerminal(): bool {
+    unsafe {
+        let h = GetStdHandle(4294967284) // STD_ERROR_HANDLE
+        var mode: u32 = 0
+        if GetConsoleMode(h, &mut mode as *mut u32) == 0 { return false }
+        SetConsoleMode(h, mode | 4) // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    }
+    return true
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetStdHandle(which: u32): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetConsoleMode(console: *mut u8, mode: *mut u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetConsoleMode(console: *mut u8, mode: u32): i32
+
+@os("macos")
+function stderrIsTerminal(): bool {
+    unsafe { return isatty(2) == 1 }
+}
+
+@os("macos")
+extern "C" function isatty(fd: i32): i32
+
+@os("linux")
+function stderrIsTerminal(): bool {
+    var termios: [64]u8 = [0; 64]
+    var r: isize = 0
+    unsafe { r = bnl_syscall3(IOCTL, 2, 0x5401, termios.ptr() as isize) } // ioctl(2, TCGETS)
+    return r == 0
+}
+
+// Linux's number for ioctl differs between processors.
+@os("linux")
+@arch("x86_64")
+const IOCTL: isize = 16
+
+@os("linux")
+@arch("x86")
+const IOCTL: isize = 54
+
+@os("linux")
+@arch("arm64")
+const IOCTL: isize = 29
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize

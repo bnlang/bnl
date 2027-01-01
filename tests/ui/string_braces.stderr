@@ -1,0 +1,15 @@
+error: `{` in a string starts a value, like `{name}`, but this one is not closed on this line
+ --> tests/ui/string_braces.bnl:5:27
+  |
+5 |     let open = if true { "{" } else { "[" }
+  |                           ^
+  = help: write `{{` for a literal `{`
+
+error: unmatched `}` in string
+ --> tests/ui/string_braces.bnl:6:18
+  |
+6 |     let close = "}"
+  |                  ^
+  = help: write `}}` for a literal `}`
+
+bnl0: 2 errors

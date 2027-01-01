@@ -1,0 +1,23 @@
+// arch: arm
+// exit: 0
+// A chip interrupt (IRQ3), made to happen by the program itself through the NVIC: the
+// handler runs before triggerIrq returns. It leaves its mark in a variable.
+import core.cortexm
+import core.mem { volatileRead, volatileWrite }
+
+static MARK: u32 = 0
+
+@interrupt("IRQ3")
+function three() {
+    unsafe { volatileWrite(&mut MARK as *mut u32, 2) }
+}
+
+function main() {
+    unsafe { volatileWrite(&mut MARK as *mut u32, 0) }
+    cortexm.enableIrq(3)
+    cortexm.triggerIrq(3)
+    cortexm.barrier()
+    let mark = unsafe { volatileRead(&MARK as *const u32) }
+    println("after IRQ3: {mark}")
+    cortexm.disableIrq(3)
+}

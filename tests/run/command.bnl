@@ -1,0 +1,94 @@
+// arch: !wasm32 (needs other programs: not in WebAssembly)
+// exit: 0
+// std.command (process.Command): this program starts itself as the child, so the test is
+// the same on every system: arguments, standard input, output and errors, exit codes, the
+// environment, a folder, a time limit, kill, spawn with pipes, and a missing program. Then
+// process.shell through the system's shell.
+import alloc.list { List }
+import std.process { Command, Stdio }
+import std.process
+import std.time { Duration }
+import std.time
+import std.io
+import std.env
+import std.fs
+import core.io { BufferedReader }
+
+function child(mode: &str): i32 {
+    if mode == "echo" {
+        let args = process.args()
+        for i in 2..args.len() { print("[{args.items()[i]}]") }
+        println("")
+        return 0
+    }
+    if mode == "upper" {
+        let all = io.readAll()
+        var out = string.new()
+        for c in all.bytes() { out.pushByte(if c >= 'a' as u8 && c <= 'z' as u8 { c - 32 } else { c }) }
+        print(out.text())
+        eprintln("{all.len()} bytes")
+        return 7
+    }
+    if mode == "env" {
+        if let v = env.get("BNL_TEST_VAR") { println("BNL_TEST_VAR={v}") } else { println("BNL_TEST_VAR unset") }
+        if let v = env.get("BNL_TEST_GONE") { println("BNL_TEST_GONE={v}") } else { println("BNL_TEST_GONE unset") }
+        return 0
+    }
+    if mode == "folder" {
+        println("has command.marker: {fs.isFile("command.marker")}")
+        return 0
+    }
+    if mode == "sleep" {
+        time.sleep(20000)
+        return 0
+    }
+    if mode == "lines" {
+        for i in 0..5 { println("line {i}") }
+        return 3
+    }
+    return 99
+}
+
+function main(): ! {
+    let args = process.args()
+    if args.len() > 1 { process.exit(child(args.items()[1])) }
+    let me = args.items()[0]
+    let e = Command.new(me).args(&["echo", "a b", "", "quote\"d", "back\\slash\\"]).output()?
+    print("echo: {e.code} {e.outText()}")
+    let u = Command.new(me).arg("upper").inputText("hello\nবাংলা ok\n").output()?
+    print("upper: {u.code} {u.success()} {u.outText()}")
+    print("stderr: {u.errText()}")
+    var big: List[u8] = List.new()
+    for i in 0..2000000 { big.push('x' as u8) }
+    let b = Command.new(me).arg("upper").input(big.items()).output()?
+    println("2 MB through: out {b.stdout.len()}, {b.errText().text()}")
+    let v = Command.new(me).arg("env").env("BNL_TEST_VAR", "from the parent").env("BNL_TEST_GONE", "x").removeEnv("BNL_TEST_GONE").output()?
+    print("env: {v.outText()}")
+    fs.createDirAll("build/command-test")?
+    fs.writeFile("build/command-test/command.marker", "x")?
+    let f = Command.new(me).arg("folder").dir("build/command-test").output()?
+    print("folder: {f.outText()}")
+    let t = Command.new(me).arg("sleep").timeout(Duration.millis(300)).output()?
+    println("time limit: timed out {t.timedOut}, success {t.success()}")
+    Command.new(me).arg("sleep").timeout(Duration.millis(200)).stdout(Stdio.Null).status() or err { println("status: {err.kind}") }
+    var c = Command.new(me).arg("lines").stdout(Stdio.Piped).spawn()?
+    var count = 0
+    if let out = c.takeStdout() {
+        var input = BufferedReader.new(out)
+        var line = string.new()
+        while input.readLine(&mut line)? {
+            count += 1
+            line.clear()
+        }
+    }
+    println("spawn: {count} lines, exit {c.wait()?}")
+    var k = Command.new(me).arg("sleep").stdout(Stdio.Null).spawn()?
+    println("running: {k.tryWait() == null}")
+    k.kill()
+    println("killed: {(k.wait()?) != 0}")
+    Command.new("no-such-program-bnl").output() or err { println("missing: {err.kind}") }
+    let s = process.shell("echo shell works")?
+    println("shell: {s.code} {s.outText().text().len() >= 11}")
+    let x = process.shell("exit 5")?
+    println("shell exit: {x.code}")
+}

@@ -1,0 +1,75 @@
+// `bnl translate`: keywords and the library's names change; strings, comments (print, for, if)
+// and the program's own names stay.
+আমদানি std.fs { ফাইলপড়ুন }
+আমদানি core.text
+
+গঠন Counter {
+    items: তালিকা[i32]
+
+    // its own `push`: stays `push`
+    ফাংশন push(পরিবর্তনশীল নিজ, x: i32) { নিজ.items.যোগ(x * 2) }
+
+    ফাংশন total(নিজ): i32 {
+        চলক sum = 0
+        প্রতি x মধ্যে নিজ.items { sum += x }
+        ফেরত sum
+    }
+}
+
+ইন্টারফেস Show { ফাংশন show(নিজ): string }
+
+প্রয়োগ Show জন্য Counter {
+    ফাংশন show(নিজ): string { ফেরত "{নিজ.items.দৈর্ঘ্য()} items" }
+}
+
+গণন Shape {
+    Circle(r: f64)
+    Square(side: f64)
+}
+
+ফাংশন area(s: Shape): f64 {
+    ফেরত মিল s {
+        .Circle(r) => 3.0 * r * r,
+        .Square(side) => side * side,
+    }
+}
+
+গঠন Login {
+    user: string
+    @গোপন
+    password: string
+}
+
+@অপরনাম("অর্ধেক")
+ফাংশন half(n: i32): i32! {
+    যদি n % 2 != 0 { ফেরত ব্যর্থ("{n} is odd") }
+    ফেরত n / 2
+}
+
+// a name of the program that is also a Bangla library name: `println` next to it stays
+ফাংশন লাইনলিখুন(): bool { ফেরত সত্য }
+
+ফাংশন main() {
+    চলক names: তালিকা[&str] = তালিকা.নতুন()
+    names.যোগ("Mina")
+    names.যোগ("Raju")
+    চলক c = Counter { items: তালিকা.নতুন() }
+    c.push(1)
+    প্রতি i মধ্যে 0..names.দৈর্ঘ্য() {
+        যদি names[i] == "Mina" {
+            println("found {names[i]} at {i}, [{text.ছাঁটাই("  x  ")}]")
+            চলুন
+        }
+    }
+    ধরি t = ফাইলপড়ুন("none.txt") অথবা err { string.থেকে("none") }
+    ধরি h = অর্ধেক(3) অথবা err {
+        ত্রুটিলাইনলিখুন("error: {err.বার্তা}")
+        0
+    }
+    println("{t.দৈর্ঘ্য()} {c.show()} {c.total()} {h} {area(Shape.Square(2.0))} {লাইনলিখুন()}")
+    names.পরিষ্কার()
+    যতক্ষণ names.দৈর্ঘ্য() > 0 { থামুন }
+}
+
+@পরীক্ষা
+ফাংশন halves() { assert(অর্ধেক(4).or(0) == 2) }

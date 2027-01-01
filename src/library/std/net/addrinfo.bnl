@@ -1,0 +1,110 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// getaddrinfo, on Windows and macOS: looking up names, its errors and addresses. A part of
+// std.net (net.bnl and net/: one module).
+
+import alloc.list { List }
+import core.bytes
+import core.mem { sizeOf }
+import std.libc
+import std.net { IpAddress, decodeAddress }
+import std.net.windows { AF_INET6, freeaddrinfo, getaddrinfo }
+import std.net.linux { AF_INET6 }
+import std.net.macos { AF_INET6 }
+
+// getaddrinfo (Windows and macOS have the same struct addrinfo): ai_flags, ai_family,
+// ai_socktype, ai_protocol (4 bytes each), ai_addrlen, then pointers: ai_canonname, ai_addr, ai_next.
+function addressInfo(host: &str, out: &mut List[IpAddress]): ! {
+    var name: List[u8] = List.withCapacity(host.len() + 1)
+    name.pushAll(host.bytes())
+    name.push(0)
+    let p = sizeOf[usize]()
+    var hints: [64]u8 = [0; 64]
+    bytes.putU32Le(&mut hints, 0, 0x400) // AI_ADDRCONFIG: only kinds of address this computer has
+    bytes.putU32Le(&mut hints, 8, 1)     // SOCK_STREAM: each address once
+    var result = 0 as *mut u8
+    var r: i32 = 0
+    unsafe { r = systemGetAddrInfo(name.items().ptr(), hints.ptr(), &mut result as *mut *mut u8) }
+    if r != 0 { return error(lookupError(r, host)) }
+    var node = result
+    while node as usize != 0 {
+        unsafe {
+            let address = *((node as usize + 16 + 2 * p) as *const usize) as *const u8
+            if address as usize != 0 {
+                var raw: [128]u8 = [0; 128]
+                let family = familyAt(address)
+                let size: usize = if family == AF_INET6 { 28 } else { 16 }
+                for i in 0..size { raw[i] = *address.add(i) }
+                if let a = decodeAddress(&raw) {
+                    var seen = false
+                    for x in out {
+                        if x.equals(a.ip) { seen = true }
+                    }
+                    if !seen { out.push(a.ip) }
+                }
+            }
+            node = *((node as usize + 16 + 3 * p) as *const usize) as *mut u8
+        }
+    }
+    unsafe { systemFreeAddrInfo(result) }
+}
+
+// ---- getaddrinfo's errors and addresses --------------------------------------------------
+
+@os("windows")
+function lookupError(code: i32, host: &str): Error {
+    if code == 11001 || code == 11004 { return Error.of(ErrorKind.HostNotFound, "no such host: {host}") }
+    if code == 11002 { return Error.of(ErrorKind.TimedOut, "looking up {host} failed for now (try again)") }
+    return Error.of(ErrorKind.Other, "cannot look up {host} (error {code})")
+}
+
+@os("macos")
+function lookupError(code: i32, host: &str): Error {
+    if code == 8 || code == 7 { return Error.of(ErrorKind.HostNotFound, "no such host: {host}") } // EAI_NONAME, EAI_NODATA
+    if code == 2 { return Error.of(ErrorKind.TimedOut, "looking up {host} failed for now (try again)") } // EAI_AGAIN
+    return Error.of(ErrorKind.Other, "cannot look up {host} (error {code})")
+}
+
+@os("windows")
+function familyAt(address: *const u8): i32 {
+    unsafe { return (*address as i32) | ((*address.add(1) as i32) << 8) }
+}
+
+@os("macos")
+function familyAt(address: *const u8): i32 {
+    unsafe { return *address.add(1) as i32 }
+}
+
+@os("windows")
+function systemGetAddrInfo(node: *const u8, hints: *const u8, result: *mut *mut u8): i32 {
+    unsafe { return getaddrinfo(node, 0 as *const u8, hints, result) }
+}
+
+@os("windows")
+function systemFreeAddrInfo(info: *mut u8) {
+    unsafe { freeaddrinfo(info) }
+}
+
+@os("macos")
+function systemGetAddrInfo(node: *const u8, hints: *const u8, result: *mut *mut u8): i32 {
+    unsafe { return libc.getaddrinfo(node, 0 as *const u8, hints, result) }
+}
+
+@os("macos")
+function systemFreeAddrInfo(info: *mut u8) {
+    unsafe { libc.freeaddrinfo(info) }
+}
+
+// Linux looks names up itself (resolverLookup): these are never called there.
+@os("linux")
+function systemGetAddrInfo(node: *const u8, hints: *const u8, result: *mut *mut u8): i32 { return -1 }
+
+@os("linux")
+function systemFreeAddrInfo(info: *mut u8) {}
+
+@os("linux")
+function lookupError(code: i32, host: &str): Error { return Error.of(ErrorKind.Other, "cannot look up {host}") }
+
+@os("linux")
+function familyAt(address: *const u8): i32 { return 0 }

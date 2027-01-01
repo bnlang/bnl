@@ -1,0 +1,374 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// `bnl fmt`: a file laid out the standard way (4-space indents, spaces between tokens, at
+// most one blank line), without changing what it says: each line stays a line, comments stay.
+// The result is lexed again, and if its tokens differ, the file is left as it was.
+
+import alloc.list { List }
+import app.basic.diagnostics { Diagnostics }
+import app.basic.utf8 { view }
+import app.lex.token { Token, TokenKind, Keywords, isKeyword }
+import app.lex.lexer { Lexer }
+import app.ast.ast { Ast }
+import app.parse.parser { Parser }
+
+public struct Formatted {
+    public text: string
+    public error: string // why the file was not formatted, or ""
+}
+
+// A bracket still open: the indentation (spaces) of the line it is on.
+struct Open {
+    width: usize
+}
+
+struct Tok {
+    kind: TokenKind
+    lo: usize // in the file
+    hi: usize
+}
+
+const SPACE_NONE: u8 = 0
+const SPACE_ONE: u8 = 1
+const SPACE_KEEP: u8 = 2 // as written
+
+// `src` (a whole file), formatted.
+public function formatSource(src: &[]u8): Formatted {
+    var bom: usize = 0
+    if src.len() >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { bom = 3 }
+    let body = &src[bom..]
+    var tokens: List[Tok] = List.new()
+    var values: List[string] = List.new()
+    if !lexed(body, &mut tokens, &mut values) {
+        return Formatted { text: string.new(), error: string.from("it has syntax errors (`bnl check` shows them)") }
+    }
+    var out = string.new()
+    out.push(view(&src[0..bom]))
+    out.push(layout(body, tokens.items()).text())
+
+    // the same tokens as before, or the file stays as it was
+    var again: List[Tok] = List.new()
+    var againValues: List[string] = List.new()
+    let made = &out.bytes()[bom..]
+    var same = lexed(made, &mut again, &mut againValues) && again.len() == tokens.len()
+    if same {
+        for i in 0..tokens.len() {
+            if again.at(i).kind != tokens.at(i).kind || againValues.items()[i].text() != values.items()[i].text() {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        return Formatted { text: string.new(), error: string.from("the formatter would change its tokens (a bug in bnl fmt): left as it is") }
+    }
+    return Formatted { text: out, error: string.new() }
+}
+
+// The tokens of `src` (no line ends), false if it has syntax errors (it is parsed too).
+function lexed(src: &[]u8, tokens: &mut List[Tok], values: &mut List[string]): bool {
+    var diag = Diagnostics.new(false)
+    diag.hold() // the messages are not printed: `check` reports them
+    var keywords = Keywords.new()
+    var lexer = Lexer.new(src, 0, &mut diag, &keywords)
+    var list = lexer.tokenize()
+    if diag.errors > 0 { return false }
+    var ast = Ast.new()
+    var parser = Parser.new(list.items(), src, 0, &mut ast, &mut diag, &keywords)
+    parser.parseModule()
+    if diag.errors > 0 { return false }
+    for t in list.items() {
+        if t.kind == TokenKind.Newline || t.kind == TokenKind.Eof { continue }
+        tokens.push(Tok { kind: t.kind, lo: t.lo as usize, hi: t.hi as usize })
+        values.push(string.from(t.value.text()))
+    }
+    return true
+}
+
+function layout(src: &[]u8, toks: &[]Tok): string {
+    let crlf = hasCrlf(src)
+    var out = string.new()
+    var open: List[Open] = List.new()  // the brackets still open
+    var t: usize = 0                   // the next token
+    var rawUntil: usize = 0            // a string or comment going on over lines ends here
+    var blank = 0                      // blank lines seen in a row
+    var started = false                // a line with text was written
+    var lastOp = false                 // the last line ended with an operator, `,` or `.`
+    var lastComment = false            // the last line ended with a comment after its code
+    var base: usize = 0                // the indentation of the line the statement starts on
+    var start: usize = 0
+    while start < src.len() {
+        var end = start
+        while end < src.len() && src[end] != '\n' as u8 { end += 1 }
+        let next = end + 1
+        let textEnd = if end > start && src[end - 1] == '\r' as u8 { end - 1 } else { end }
+        let nl = if crlf { "\r\n" } else { "\n" }
+
+        if start < rawUntil { // inside a string or comment of many lines: as it is
+            out.push(view(&src[start..textEnd]))
+            out.push(nl)
+            while t < toks.len() && toks[t].lo < end {
+                if toks[t].lo >= rawUntil { track(&mut open, toks[t].kind, base) }
+                t += 1
+            }
+            if rawUntil <= end { rawUntil = 0 }
+            start = next
+            started = true
+            blank = 0
+            continue
+        }
+
+        let first = t
+        while t < toks.len() && toks[t].lo < textEnd { t += 1 }
+        let count = t - first
+
+        // a line is one level deeper than the line its innermost open bracket is on; one
+        // starting with closing brackets lines up with the line that opened the last of them
+        var width: usize = if open.isEmpty() { 0 } else { open.at(open.len() - 1).width + 4 }
+        var k = first
+        while k < t && isCloser(toks[k].kind) {
+            if !open.isEmpty() { width = open.pop().or(Open { width: 0 }).width }
+            k += 1
+        }
+        let written = leadingWidth(&src[start..textEnd])
+        // a line going on from the one before keeps its deeper indentation (a `.Variant =>`
+        // of a match written at the arms' level is not one)
+        let continued = count > 0 && k == first && (lastOp || continues(toks[first].kind)) && written > width
+        if continued { width = written }
+        if count > 0 && !continued { base = width }
+
+        var text = string.new()
+        if count == 0 {
+            let rest = trimmed(&src[start..textEnd])
+            if rest.len() == 0 {
+                blank += 1
+                start = next
+                continue
+            }
+            // lined up with the code or comment above
+            if (lastComment || lastOp) && written > width { width = written }
+            spaces(&mut text, width)
+            text.push(view(rest))
+            rawUntil = commentEnd(src, start + leading(&src[start..textEnd]), textEnd)
+        } else {
+            lastComment = false
+            spaces(&mut text, width)
+            let before = &src[start + leading(&src[start..textEnd])..toks[first].lo]
+            text.push(view(before)) // a `/* ... */` before the first token
+            for i in first..t {
+                if i > first {
+                    let a = toks[i - 1]
+                    let b = toks[i]
+                    let gap = &src[a.hi..b.lo]
+                    let space = if hasComment(gap) { SPACE_KEEP } else { spacing(toks, i, first) }
+                    if space == SPACE_ONE { text.push(" ") } else if space == SPACE_KEEP { text.push(view(gap)) }
+                }
+                let tk = toks[i]
+                // a string of many lines: the rest of the line, then the lines as they are
+                if tk.hi > textEnd {
+                    text.push(view(&src[tk.lo..textEnd]))
+                    rawUntil = tk.hi
+                } else {
+                    text.push(view(&src[tk.lo..tk.hi]))
+                }
+                if !isCloser(tk.kind) || i >= k { track(&mut open, tk.kind, base) }
+            }
+            if rawUntil == 0 {
+                let tail = trimmedEnd(&src[toks[t - 1].hi..textEnd])
+                text.push(view(tail)) // a comment after the code, spaced as written
+                lastComment = tail.len() > 0
+                rawUntil = commentEnd(src, toks[t - 1].hi, textEnd)
+            }
+            lastOp = endsOpen(toks[t - 1].kind)
+        }
+        if blank > 0 && started { out.push(nl) }
+        blank = 0
+        out.push(text.text())
+        out.push(nl)
+        started = true
+        start = next
+    }
+    return out
+}
+
+function track(open: &mut List[Open], kind: TokenKind, width: usize) {
+    if kind == TokenKind.LBrace || kind == TokenKind.LParen || kind == TokenKind.LBracket {
+        open.push(Open { width: width })
+    } else if isCloser(kind) && !open.isEmpty() {
+        open.pop()
+    }
+}
+
+function isCloser(k: TokenKind): bool {
+    return k == TokenKind.RBrace || k == TokenKind.RParen || k == TokenKind.RBracket
+}
+
+// How many spaces go between token i - 1 and token i (the line starts at token `first`).
+function spacing(toks: &[]Tok, i: usize, first: usize): u8 {
+    let a = toks[i - 1].kind
+    let b = toks[i].kind
+    let aValue = endsValue(a)
+    let before = if i >= first + 2 { toks[i - 2].kind } else { TokenKind.Newline }
+
+    if b == TokenKind.Comma || b == TokenKind.Semi || b == TokenKind.RParen || b == TokenKind.RBracket { return SPACE_NONE }
+    if a == TokenKind.LParen || a == TokenKind.LBracket { return SPACE_NONE }
+    if b == TokenKind.Question && aValue { return SPACE_NONE }
+    if a == TokenKind.At { return SPACE_NONE }
+    if a == TokenKind.DotDot || a == TokenKind.DotDotEq || b == TokenKind.DotDot || b == TokenKind.DotDotEq { return SPACE_NONE }
+
+    // `!`, `-`, `*`, `&`: after a value they work on two values (`!` closes a type: `i32!`)
+    if b == TokenKind.Bang && aValue { return SPACE_NONE }
+    if a == TokenKind.Bang {
+        if endsValue(before) || before == TokenKind.Colon { // `i32!` or a return type `: !`
+            return if b == TokenKind.Ident { SPACE_NONE } else { spacingAfterValue(b) }
+        }
+        return SPACE_NONE // `!x`
+    }
+    // after `]` they may be a type (`[]&str`, `[2]*mut u8`) or work on two values: as written
+    if isEither(b) && a == TokenKind.RBracket { return SPACE_KEEP }
+    if isEither(a) && before == TokenKind.RBracket { return SPACE_KEEP }
+    if isEither(b) {
+        if aValue { return SPACE_ONE }
+        return if a == TokenKind.LBrace || isOperator(a) || a == TokenKind.Comma || a == TokenKind.Colon || isWordKeyword(a) { SPACE_ONE } else { SPACE_KEEP }
+    }
+    if isEither(a) {
+        return if endsValue(before) { SPACE_ONE } else { SPACE_NONE } // `a - b`, `-b`
+    }
+    if isOperator(a) || isOperator(b) { return SPACE_ONE }
+
+    if b == TokenKind.Dot { return if aValue { SPACE_NONE } else { SPACE_KEEP } }
+    if a == TokenKind.Dot { return SPACE_NONE }
+    if b == TokenKind.Colon { return SPACE_NONE }
+    if a == TokenKind.Colon { return if b == TokenKind.RBracket { SPACE_NONE } else { SPACE_ONE } }
+    if a == TokenKind.Comma { return SPACE_ONE }
+    if b == TokenKind.RBrace { return if a == TokenKind.LBrace { SPACE_KEEP } else { SPACE_ONE } }
+    if a == TokenKind.LBrace || b == TokenKind.LBrace { return SPACE_ONE }
+    if b == TokenKind.LParen {
+        if aValue || a == TokenKind.KwFunction { return SPACE_NONE }
+        return if isWordKeyword(a) { SPACE_ONE } else { SPACE_KEEP }
+    }
+    if b == TokenKind.LBracket { return if aValue { SPACE_NONE } else { SPACE_KEEP } }
+    if isWordKeyword(a) || isWordKeyword(b) { return SPACE_ONE }
+    if a == TokenKind.Ident && (b == TokenKind.Ident || isLiteral(b)) { return SPACE_ONE }
+    return SPACE_KEEP
+}
+
+// After a value that ends with `!` (`i32! {`).
+function spacingAfterValue(b: TokenKind): u8 {
+    if b == TokenKind.LBrace || isOperator(b) { return SPACE_ONE }
+    return SPACE_KEEP
+}
+
+// A token a value can end with.
+function endsValue(k: TokenKind): bool {
+    return k == TokenKind.Ident || isLiteral(k) || k == TokenKind.RParen || k == TokenKind.RBracket ||
+           k == TokenKind.RBrace || k == TokenKind.Question || k == TokenKind.KwTrue || k == TokenKind.KwFalse ||
+           k == TokenKind.KwNull || k == TokenKind.KwSelfValue || k == TokenKind.KwSelfType
+}
+
+function isLiteral(k: TokenKind): bool {
+    return k == TokenKind.IntLit || k == TokenKind.FloatLit || k == TokenKind.StringLit ||
+           k == TokenKind.RawStringLit || k == TokenKind.CharLit
+}
+
+// A keyword that is a word in a sentence (`if`, `return`, `as`), not a value (`self`, `true`).
+function isWordKeyword(k: TokenKind): bool {
+    return isKeyword(k) && k != TokenKind.KwTrue && k != TokenKind.KwFalse && k != TokenKind.KwNull &&
+           k != TokenKind.KwSelfValue && k != TokenKind.KwSelfType
+}
+
+// `-`, `*`, `&`: between two values, or before one.
+function isEither(k: TokenKind): bool {
+    return k == TokenKind.Minus || k == TokenKind.Star || k == TokenKind.Amp
+}
+
+// Operators that always stand between two values: one space on each side.
+function isOperator(k: TokenKind): bool {
+    return k == TokenKind.Eq || k == TokenKind.EqEq || k == TokenKind.BangEq || k == TokenKind.Lt ||
+           k == TokenKind.Gt || k == TokenKind.LtEq || k == TokenKind.GtEq || k == TokenKind.PlusEq ||
+           k == TokenKind.MinusEq || k == TokenKind.StarEq || k == TokenKind.SlashEq || k == TokenKind.PercentEq ||
+           k == TokenKind.CaretEq || k == TokenKind.AmpEq || k == TokenKind.PipeEq || k == TokenKind.ShlEq ||
+           k == TokenKind.ShrEq || k == TokenKind.AmpAmp || k == TokenKind.PipePipe || k == TokenKind.FatArrow ||
+           k == TokenKind.Plus || k == TokenKind.Slash || k == TokenKind.Percent || k == TokenKind.Caret ||
+           k == TokenKind.Shl || k == TokenKind.Shr || k == TokenKind.Pipe
+}
+
+// A line starting with this goes on from the line before.
+function continues(k: TokenKind): bool {
+    return k == TokenKind.Dot || k == TokenKind.KwElse || k == TokenKind.AmpAmp || k == TokenKind.PipePipe || k == TokenKind.Plus ||
+           k == TokenKind.Pipe || k == TokenKind.FatArrow
+}
+
+// A line ending with this goes on in the next one.
+function endsOpen(k: TokenKind): bool {
+    return isOperator(k) || isEither(k) || k == TokenKind.Comma || k == TokenKind.Dot
+}
+
+function spaces(out: &mut string, n: usize) {
+    for i in 0..n { out.push(" ") }
+}
+
+// The width of a line's leading spaces (a tab: 4).
+function leadingWidth(line: &[]u8): usize {
+    var w: usize = 0
+    for b in line {
+        if b == ' ' as u8 { w += 1 } else if b == '\t' as u8 { w += 4 } else { break }
+    }
+    return w
+}
+
+function leading(line: &[]u8): usize {
+    var n: usize = 0
+    while n < line.len() && (line[n] == ' ' as u8 || line[n] == '\t' as u8) { n += 1 }
+    return n
+}
+
+function trimmed(line: &[]u8): &[]u8 { return trimmedEnd(&line[leading(line)..]) }
+
+function trimmedEnd(text: &[]u8): &[]u8 {
+    var n = text.len()
+    while n > 0 && (text[n - 1] == ' ' as u8 || text[n - 1] == '\t' as u8) { n -= 1 }
+    return &text[0..n]
+}
+
+function hasComment(gap: &[]u8): bool {
+    for b in gap { if b == '/' as u8 { return true } }
+    return false
+}
+
+// If a `/* ... */` that starts in src[from..lineEnd] goes on past the line: where it ends,
+// else 0.
+function commentEnd(src: &[]u8, from: usize, lineEnd: usize): usize {
+    var i = from
+    while i + 1 < lineEnd {
+        if src[i] == '/' as u8 && src[i + 1] == '/' as u8 { return 0 }
+        if src[i] == '/' as u8 && src[i + 1] == '*' as u8 {
+            var depth = 1
+            var j = i + 2
+            while j + 1 < src.len() && depth > 0 {
+                if src[j] == '/' as u8 && src[j + 1] == '*' as u8 {
+                    depth += 1
+                    j += 2
+                } else if src[j] == '*' as u8 && src[j + 1] == '/' as u8 {
+                    depth -= 1
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            if j > lineEnd { return j }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return 0
+}
+
+function hasCrlf(src: &[]u8): bool {
+    for i in 0..src.len() {
+        if src[i] == '\n' as u8 { return i > 0 && src[i - 1] == '\r' as u8 }
+    }
+    return false
+}

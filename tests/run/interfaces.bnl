@@ -1,0 +1,129 @@
+// exit: 0
+// Interfaces on built-in types and structs, generic containers, T? / T! with type
+// parameters, recursion and generic calls inside generic code.
+
+interface Show {
+    function show(self)
+}
+
+implement Show for i32 {
+    function show(self) { printInt(*self as i64) }
+}
+
+implement Show for int {
+    function show(self) { printInt(*self as i64) }
+}
+
+implement Show for bool {
+    function show(self) {
+        if *self { print("true") } else { print("false") }
+    }
+}
+
+struct Point { x: i32, y: i32 }
+
+implement Show for Point {
+    function show(self) {
+        print("(")
+        self.x.show()
+        print(", ")
+        self.y.show()
+        print(")")
+    }
+}
+
+function showLine[T: Show](value: &T) {
+    value.show()
+    println("")
+}
+
+function showAll[T: Show](items: &[]T) {
+    for i in 0..items.len() {
+        showLine(&items[i])
+    }
+}
+
+struct Stack[T: Copy] { // `[fill; 8]` and `pop` copy values
+    items: [8]T
+    count: usize
+
+    function new(fill: T): Stack[T] {
+        return Stack { items: [fill; 8], count: 0 }
+    }
+    function push(mut self, value: T): ! {
+        if self.count == 8 { return error("stack is full") }
+        self.items[self.count] = value
+        self.count += 1
+    }
+    function pop(mut self): T? {
+        if self.count == 0 { return null }
+        self.count -= 1
+        return self.items[self.count]
+    }
+}
+
+enum Maybe[T] {
+    Some(T)
+    Nothing
+}
+
+function firstAbove[T: Ord + Copy](items: &[]T, limit: T): Maybe[T] {
+    for i in 0..items.len() {
+        if items[i] > limit { return .Some(items[i]) }
+    }
+    return .Nothing
+}
+
+function power[T: Num](base: T, exp: u32, one: T): T {
+    if exp == 0 { return one }
+    return base * power(base, exp - 1, one)
+}
+
+function largest[T: Ord + Copy](items: &[]T): T? {
+    if items.len() == 0 { return null }
+    var best = items[0]
+    for i in 1..items.len() {
+        if items[i] > best { best = items[i] }
+    }
+    return best
+}
+
+function main(): ! {
+    showLine(&42)
+    showLine(&true)
+    showLine(&Point { x: 3, y: -4 })
+    let points = [Point { x: 1, y: 2 }, Point { x: 5, y: 6 }]
+    showAll(&points)
+
+    var s = Stack.new(0 as i32)
+    s.push(10)?
+    s.push(20)?
+    if let top = s.pop() { showLine(&top) }
+
+    var words: Stack[bool] = Stack.new(false)
+    words.push(true)?
+    for i in 0..8 { words.push(false) or err { println(err.message.text()) } }
+
+    let nums = [3, 8, 1, 12]
+    match firstAbove(&nums, 5) {
+        .Some(v) => showLine(&v)
+        .Nothing => println("none")
+    }
+    match firstAbove(&nums, 50) {
+        .Some(v) => showLine(&v)
+        .Nothing => println("none")
+    }
+    printInt(power(2, 10, 1))
+    println("")
+    let f = power(1.5, 2, 1.0)
+    printInt((f * 100.0) as i64)
+    println("")
+    let big = largest(&[4.5, 9.25, 2.0]).or(0.0)
+    printInt((big * 100.0) as i64)
+    println("")
+    let empty: [0]i32 = []
+    if largest(&empty) == null { println("empty") }
+    let c = largest(&['a', 'z', 'q']).or(' ')
+    printInt(c as i64)
+    println("")
+}

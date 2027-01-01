@@ -1,0 +1,45 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// PBKDF2 (RFC 8018) with HMAC: a key made from a password, slowed down by `iterations` so
+// that guessing passwords takes long. Database logins use it (SCRAM-SHA-256 in PostgreSQL and
+// MongoDB); for storing passwords, use many iterations (600 000 or more for SHA-256).
+//
+//     import core.crypto.pbkdf2
+//     import core.crypto.hash { Algorithm }
+//     let key = pbkdf2.derive(Algorithm.Sha256, password, salt, 4096, 32)   // List[u8]
+
+import alloc.list { List }
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.hmac { Hmac }
+
+// A key of `length` bytes from `password` and `salt`. `iterations` must be at least 1.
+public function derive(algorithm: Algorithm, password: &[]u8, salt: &[]u8, iterations: u32, length: usize): List[u8]! {
+    if iterations == 0 { return error(Error.of(ErrorKind.InvalidInput, "pbkdf2: iterations must be at least 1")) }
+    let size = hash.size(algorithm)
+    let keyed = Hmac.new(algorithm, password) // the password's HMAC state, copied for each use
+    var out: List[u8] = List.withCapacity(length)
+    var block: u32 = 1
+    while out.len() < length {
+        // U1 = HMAC(password, salt || block), Uj = HMAC(password, Uj-1); T = U1 ^ U2 ^ ...
+        var h = keyed
+        h.update(salt)
+        let index: [4]u8 = [(block >> 24) as u8, (block >> 16) as u8, (block >> 8) as u8, block as u8]
+        h.update(&index)
+        var u = h.finish()
+        var t: List[u8] = List.new()
+        t.pushAll(u.items())
+        for j in 1u32..iterations {
+            var next = keyed
+            next.update(u.items())
+            u = next.finish()
+            let tb = t.itemsMut()
+            for k in 0..size { tb[k] = tb[k] ^ u.at(k) }
+        }
+        let take = if length - out.len() < size { length - out.len() } else { size }
+        out.pushAll(&t.items()[0..take])
+        block += 1
+    }
+    return out
+}

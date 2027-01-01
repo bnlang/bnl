@@ -1,0 +1,18 @@
+// Cleanup (`drop`) rules.
+struct File {
+    name: string
+
+    function drop(mut self) {}
+}
+
+struct Bad {
+    function drop(self) {}
+}
+
+struct Handle {
+    file: File
+}
+
+implement Copy for Handle {}
+
+function main() {}

@@ -1,0 +1,27 @@
+// arch: !avr
+// (too big for AVR's 128 KB of flash in a debug build)
+// exit: 0
+// The crypto primitives need no operating system (1 of 2): SHA-2, HMAC and ChaCha20-Poly1305
+// on a microcontroller.
+import alloc.list { List }
+import core.encoding { toHex, fromHex }
+import core.crypto.sha256
+import core.crypto.sha512
+import core.crypto.hash { Algorithm }
+import core.crypto.hmac
+import core.crypto.chacha { ChaCha20Poly1305 }
+
+function hex(t: &str): List[u8] { return fromHex(t) or err { panic("bad hex") } }
+
+function main(): ! {
+    println(toHex(&sha256.hash("abc".bytes())).text())
+    println(toHex(&sha512.hash384("abc".bytes())).text())
+    println(toHex(hmac.compute(Algorithm.Sha256, "key".bytes(), "The quick brown fox jumps over the lazy dog".bytes()).items()).text())
+    let nonce = hex("000000000000000000000000")
+    var opened: List[u8] = List.new()
+    let chacha = ChaCha20Poly1305.new(hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").items())?
+    var box: List[u8] = List.new()
+    chacha.seal(nonce.items(), "aad".bytes(), "on a microcontroller".bytes(), &mut box)?
+    chacha.open(nonce.items(), "aad".bytes(), box.items(), &mut opened)?
+    if let t = string.fromBytes(opened) { println(t.text()) }
+}

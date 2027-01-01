@@ -1,0 +1,63 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// HMAC (RFC 2104): a code that proves a message came from someone with the key.
+//
+//     import core.crypto.hmac
+//     import core.crypto.hash { Algorithm }
+//     let tag = hmac.compute(Algorithm.Sha256, key, message)     // List[u8], 32 bytes
+//     if !hmac.check(Algorithm.Sha256, key, message, theirTag) { ... }   // constant time
+
+import alloc.list { List }
+import core.bytes
+import core.crypto.hash { Algorithm, Hasher }
+import core.crypto.hash
+
+// The HMAC of `message` with `key`.
+public function compute(algorithm: Algorithm, key: &[]u8, message: &[]u8): List[u8] {
+    var h = Hmac.new(algorithm, key)
+    h.update(message)
+    return h.finish()
+}
+
+// Whether `tag` is the HMAC of `message` (compared in constant time).
+public function check(algorithm: Algorithm, key: &[]u8, message: &[]u8, tag: &[]u8): bool {
+    let mine = compute(algorithm, key, message)
+    return bytes.equalSecret(mine.items(), tag)
+}
+
+// HMAC in pieces.
+public struct Hmac {
+    inner: Hasher
+    outer: Hasher
+
+    public function new(algorithm: Algorithm, key: &[]u8): Hmac {
+        let block = hash.blockSize(algorithm)
+        var k: List[u8] = List.new()
+        if key.len() > block {
+            let d = hash.digest(algorithm, key)
+            k.pushAll(d.items())
+        } else {
+            k.pushAll(key)
+        }
+        while k.len() < block { k.push(0) }
+        var inner = Hasher.new(algorithm)
+        var outer = Hasher.new(algorithm)
+        var pad: List[u8] = List.withCapacity(block)
+        for b in k { pad.push(b ^ 0x36) }
+        inner.update(pad.items())
+        pad.clear()
+        for b in k { pad.push(b ^ 0x5c) }
+        outer.update(pad.items())
+        bytes.wipe(k.itemsMut())
+        return Hmac { inner: inner, outer: outer }
+    }
+
+    public function update(mut self, data: &[]u8) { self.inner.update(data) }
+
+    public function finish(mut self): List[u8] {
+        let d = self.inner.finish()
+        self.outer.update(d.items())
+        return self.outer.finish()
+    }
+}

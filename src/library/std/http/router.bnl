@@ -1,0 +1,293 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The router: handlers by method and path, middleware, and files from a folder. A part of
+// std.http (std/http.bnl names what it shares): `import std.http` to use it.
+
+import alloc.list { List }
+import core.text
+import std.url
+import std.fs
+import std.http.headers { Headers }
+import std.http.message { Request, Response }
+import std.http.client { get, post }
+import std.http.server { Handler, answered }
+
+// Sends each request to the function for its method and path, and serves directories of
+// files. A Handler: `server.serveThreads(routes)` with `function routes(): http.Router`.
+//
+//     var r = http.Router.new()
+//     r.get("/", home)
+//     r.get("/users/{id}", showUser)        // req.param("id")
+//     r.get("/files/{path...}", download)   // the rest of the path, slashes too
+//     r.get("/posts/:id", showPost)         // the same as {id}; "*rest" as {rest...}
+//     r.post("/users", createUser)
+//     r.files("/static", "public")          // GET /static/app.css: public/app.css
+//
+// A path no route has gets 404; a path whose routes are for other methods gets 405 with
+// Allow. GET routes answer HEAD too. Patterns are matched on the decoded path, in the
+// order they were added.
+//
+// Handlers may return Response or Response!: `?` works in them, and an error is answered with
+// 500 (and written to standard error). Middleware runs before the routes, in the order added:
+//
+//     function requireLogin(req: &mut Request, next: &Next): Response! {
+//         let user = sessions.userOf(req) or { return Response.redirect("/login") }
+//         req.setLocal("user", user.text())
+//         return next.run(req)?                    // the rest: more middleware, then the route
+//     }
+//     r.use(logRequests)                           // every request
+//     r.useAt("/admin", requireLogin)              // /admin and the paths under it
+public struct Router {
+    routes: List[Route]
+    directories: List[Directory]
+    middleware: List[Middleware]
+
+    public function new(): Router { return Router { routes: List.new(), directories: List.new(), middleware: List.new() } }
+
+    // Middleware for every request.
+    public function use(mut self, step: function(&mut Request, &Next): Response! + Send) { self.useAt("/", step) }
+
+    // Middleware for `prefix` ("/admin") and the paths under it.
+    public function useAt(mut self, prefix: &str, step: function(&mut Request, &Next): Response! + Send) {
+        var parts: List[string] = List.new()
+        for p in text.split(prefix, "/").iter() {
+            if p.len() > 0 { parts.push(string.from(*p)) }
+        }
+        self.middleware.push(Middleware { parts: parts, step: step })
+    }
+
+    public function get(mut self, pattern: &str, answer: function(&Request): Response! + Send) { self.route("GET", pattern, answer) }
+    public function post(mut self, pattern: &str, answer: function(&Request): Response! + Send) { self.route("POST", pattern, answer) }
+    public function put(mut self, pattern: &str, answer: function(&Request): Response! + Send) { self.route("PUT", pattern, answer) }
+    public function patch(mut self, pattern: &str, answer: function(&Request): Response! + Send) { self.route("PATCH", pattern, answer) }
+    public function delete(mut self, pattern: &str, answer: function(&Request): Response! + Send) { self.route("DELETE", pattern, answer) }
+
+    // A route for any method ("OPTIONS", ...).
+    public function route(mut self, method: &str, pattern: &str, answer: function(&Request): Response! + Send) {
+        self.routes.push(Route { method: string.from(method), parts: patternParts(pattern), answer: answer, receive: List.new() })
+    }
+
+    // A route that reads the body as it comes, of any size (maxBodySize is not used): the
+    // request is a Reader for it. For serve and serveThreads; elsewhere the body is read
+    // first, as for other routes.
+    //
+    //     r.upload("PUT", "/files/{{name}}", (req) => {
+    //         let size = req.saveBodyTo("uploads/{req.param("name")}")?
+    //         return Response.plain(201, "{size} bytes\n")
+    //     })
+    public function upload(mut self, method: &str, pattern: &str, answer: function(&mut Request): Response! + Send) {
+        var receive: List[function(&mut Request): Response! + Send] = List.new()
+        receive.push(answer)
+        self.routes.push(Route {
+            method: string.from(method), parts: patternParts(pattern),
+            answer: (req) => Response.plain(500, "\n"), receive: receive,
+        })
+    }
+
+    // Serves the files under `directory` at paths under `prefix` ("/static"): a directory
+    // gives its index.html. Names starting with "." and ".." are never served.
+    public function files(mut self, prefix: &str, directory: &str) {
+        var parts: List[string] = List.new()
+        for p in text.split(prefix, "/").iter() {
+            if p.len() > 0 { parts.push(string.from(*p)) }
+        }
+        self.directories.push(Directory { parts: parts, path: string.from(directory) })
+    }
+}
+
+struct Route {
+    method: string
+    parts: List[string]
+    answer: function(&Request): Response! + Send
+    receive: List[function(&mut Request): Response! + Send] // an upload route: one
+}
+
+function patternParts(pattern: &str): List[string] {
+    var parts: List[string] = List.new()
+    for p in text.split(pattern, "/").iter() {
+        if p.len() > 0 { parts.push(string.from(*p)) }
+    }
+    return parts
+}
+
+// The path's segments, decoded (null for a broken path).
+function pathSegments(path: &str): List[string]? {
+    var segments: List[string] = List.new()
+    for p in text.split(path, "/").iter() {
+        if p.len() == 0 { continue }
+        let decoded = url.decode(*p) or err { return null }
+        segments.push(decoded)
+    }
+    return segments
+}
+
+struct Middleware {
+    parts: List[string]                                  // the prefix it is for
+    step: function(&mut Request, &Next): Response! + Send
+}
+
+// What comes after a middleware: `next.run(req)` runs the rest of the middleware and then
+// the route, and gives its response (to change, or to give back as it is).
+public struct Next {
+    router: &Router
+    at: usize
+
+    public function run(self, request: &mut Request): Response! {
+        let steps = self.router.middleware.items()
+        var i = self.at
+        while i < steps.len() {
+            if underPrefix(steps[i].parts.items(), request.path()) {
+                let rest = Next { router: self.router, at: i + 1 }
+                return steps[i].step(request, &rest)?
+            }
+            i += 1
+        }
+        return dispatch(self.router, request)?
+    }
+}
+
+// Whether `path` is `parts` or under it ("/admin/users" is under ["admin"]).
+function underPrefix(parts: &[]string, path: &str): bool {
+    var i: usize = 0
+    for p in text.split(path, "/").iter() {
+        if p.len() == 0 { continue }
+        if i == parts.len() { return true }
+        let decoded = url.decode(*p) or err { return false }
+        if decoded.text() != parts[i].text() { return false }
+        i += 1
+    }
+    return i == parts.len()
+}
+
+struct Directory {
+    parts: List[string]
+    path: string
+}
+
+implement Handler for Router {
+    function readsBody(mut self, request: &Request): bool {
+        let segments = pathSegments(request.path()) or { return false }
+        for r in self.routes.iter() {
+            var params = Headers.new()
+            if r.method.text() != request.method.text() { continue }
+            if matchRoute(r.parts.items(), segments.items(), &mut params) { return r.receive.len() > 0 }
+        }
+        return false
+    }
+
+    function handle(mut self, request: &mut Request): Response {
+        let router: &Router = self
+        let next = Next { router: router, at: 0 }
+        return answered(request, next.run(request))
+    }
+}
+
+// The route (or file) for the request.
+function dispatch(router: &Router, request: &mut Request): Response! {
+    let segments = pathSegments(request.path()) or { return Response.plain(400, "a broken path\n") }
+    let method = request.method.text()
+    var allowed = string.new()
+    for r in router.routes.iter() {
+        var params = Headers.new()
+        if !matchRoute(r.parts.items(), segments.items(), &mut params) { continue }
+        if r.method.text() == method || (r.method.text() == "GET" && method == "HEAD") {
+            request.params = params
+            if r.receive.len() > 0 {
+                let result = r.receive.items()[0](request)
+                return answered(request, result)
+            }
+            let req: &Request = request
+            return answered(req, r.answer(req)) // a 500 that middleware sees (and logs)
+        }
+        if allowed.len() > 0 { allowed.push(", ") }
+        allowed.push(r.method.text())
+        if r.method.text() == "GET" { allowed.push(", HEAD") }
+    }
+    for d in router.directories.iter() {
+        if segments.len() < d.parts.len() { continue }
+        var under = true
+        for i in 0..d.parts.len() {
+            if segments.items()[i].text() != d.parts.items()[i].text() { under = false }
+        }
+        if !under { continue }
+        if method != "GET" && method != "HEAD" {
+            var r = Response.plain(405, "Method Not Allowed\n")
+            r.headers.set("Allow", "GET, HEAD")
+            return r
+        }
+        var path = string.from(d.path.text())
+        for i in d.parts.len()..segments.len() {
+            let s = segments.items()[i].text()
+            if text.startsWith(s, ".") || text.contains(s, "\\") || text.contains(s, ":") || text.contains(s, "\0") {
+                return Response.notFound()
+            }
+            path.push("/")
+            path.push(s)
+        }
+        if fs.isDir(path.text()) { path.push("/index.html") }
+        return Response.file(path.text())
+    }
+    if allowed.len() > 0 {
+        var r = Response.plain(405, "Method Not Allowed\n")
+        r.headers.set("Allow", allowed.text())
+        return r
+    }
+    return Response.notFound()
+}
+
+// Whether `segments` fit `parts`; the {names} go into `params`.
+function matchRoute(parts: &[]string, segments: &[]string, params: &mut Headers): bool {
+    var i: usize = 0
+    for p in parts {
+        let t = p.text()
+        if text.startsWith(t, "*") && t.len() > 1 { // *rest: the rest of the path
+            var rest = string.new()
+            for k in i..segments.len() {
+                if k > i { rest.push("/") }
+                rest.push(segments[k].text())
+            }
+            params.add(&t[1..], rest.text())
+            return true
+        }
+        if text.startsWith(t, ":") && t.len() > 1 { // :name
+            if i >= segments.len() { return false }
+            params.add(&t[1..], segments[i].text())
+            i += 1
+            continue
+        }
+        if text.startsWith(t, "{{") && text.endsWith(t, "...}}") {
+            var rest = string.new()
+            for k in i..segments.len() {
+                if k > i { rest.push("/") }
+                rest.push(segments[k].text())
+            }
+            params.add(&t[1..t.len() - 4], rest.text())
+            return true
+        }
+        if i >= segments.len() { return false }
+        if text.startsWith(t, "{{") && text.endsWith(t, "}}") {
+            params.add(&t[1..t.len() - 1], segments[i].text())
+        } else if t != segments[i].text() {
+            return false
+        }
+        i += 1
+    }
+    return i == segments.len()
+}
+
+// A handler for a plain-HTTP server that sends every request to the same path over HTTPS
+// (308): `plain.serveThreads(() => http.handlerOf(http.toHttps))`.
+public function toHttps(request: &Request): Response {
+    var location = string.from("https://")
+    let host = request.url.host.text()
+    if text.contains(host, ":") { location.push("[{host}]") } else { location.push(host) }
+    location.push(request.url.path.text())
+    if request.url.query.len() > 0 {
+        location.push("?")
+        location.push(request.url.query.text())
+    }
+    var r = Response.new(308)
+    r.headers.set("Location", location.text())
+    return r
+}

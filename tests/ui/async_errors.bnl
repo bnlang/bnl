@@ -1,0 +1,28 @@
+// What async functions may not do, and borrows held by a Future.
+import std.task
+
+async function count(t: &str): usize {
+    await task.yieldNow()
+    return t.len()
+}
+
+async function work(n: u32) {
+    await task.yieldNow()
+}
+
+function notAsync(): usize {
+    return await count("x")
+}
+
+async function main(): u32 {
+    return 1
+}
+
+async function notFuture(): u32 {
+    let x = await 5
+    return 1
+}
+
+function asValue() {
+    let f = work
+}

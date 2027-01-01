@@ -1,0 +1,46 @@
+// exit: 0
+// core.regex: the syntax (classes, groups, names, repetitions, lazy, anchors, flags),
+// Unicode code points, replacing, splitting, linear time on a pattern that backtracking
+// engines take forever on, and the errors.
+import core.regex { Regex, Captures }
+import alloc.list { List }
+function show(pattern: &str, text: &str) {
+    let re = Regex.new(pattern) or err { println("{err.message}"); return }
+    var line = string.from("/{pattern}/ on \"{text}\":")
+    for m in re.findAll(text).iter() { line.push(" [{m.text()}]") }
+    println(line.text())
+}
+function main(): ! {
+    show(r"\d+", "a1 b22 c333")
+    show(r"(\d{4})-(\d{2})", "on 2026-12 and 1999-01")
+    show(r"colou?r", "color colour colouur")
+    show(r"a.*b", "axxb yyb")
+    show(r"a.*?b", "axxb yyb")
+    show(r"^\w+", "hello world")
+    show(r"(?m)^\w+", "hello\nworld")
+    show(r"\bcat\b", "cat concat cat.")
+    show(r"(?i)hello", "Hello HELLO hello")
+    show(r"[\u{0980}-\u{09FF}]+", "আমি বাংলায় গান গাই")
+    show(r"\w+", "ab_1 x")
+    show(r"[^\s,]+", "a, bb ,ccc")
+    show(r"x*", "axxb")
+    show(r"(a|ab)(c|bcd)(d*)", "abcd")
+    show(r"\u{0985}", "অ")
+    let re = Regex.new(r"(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})")?
+    if let c = re.captures("date: 2026-12-18!") {
+        if let y = c.name("year") { println("{c.text(0)} year {y} day {c.text(3)}") }
+    }
+    println(re.replaceAll("2026-12-18 and 2025-01-02", r"${day}/$2/$1").text())
+    let comma = Regex.new(r"\s*,\s*")?
+    for p in comma.split("a , b,c ,d").iter() { print("<{*p}>") }
+    println("")
+    // no exponential blow-up: (a+)+$ on 30 a's and a b
+    let evil = Regex.new(r"(a+)+$")?
+    var s = string.new()
+    for i in 0..20000 { s.push("a") }
+    s.push("b")
+    println("evil: {evil.isMatch(s.text())}")
+    for bad in [r"(abc", r"a{3,2}", r"*a", r"[z-a]", r"(?=x)", r"\1", r"\q"] {
+        Regex.new(bad) or err { println(err.message.text()) }
+    }
+}

@@ -1,0 +1,91 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// bnl.lock, next to bnl.toml: the exact version, commit and SHA-256 of each git package the
+// program uses, so every build uses the same code. bnl writes it; `bnl update` moves it on.
+
+import core.text
+import alloc.list { List }
+import alloc.sort { sort }
+import std.fs
+import app.basic.path
+import app.package.manifest { withoutComment }
+
+public struct LockEntry {
+    public git: string
+    public version: string
+    public commit: string
+    public sha256: string
+}
+
+public struct Lock {
+    public file: string
+    public found: bool
+    public entries: List[LockEntry]
+    public error: string
+
+    public function find(self, git: &str): u32 {
+        for i, e in self.entries {
+            if e.git.text() == git { return i as u32 }
+        }
+        return 0xffffffff
+    }
+}
+
+public function readLock(dir: &str): Lock {
+    var lock = Lock { file: path.join(dir, "bnl.lock"), found: false, entries: List.new(), error: string.new() }
+    if !fs.exists(lock.file.text()) { return lock }
+    lock.found = true
+    var source = fs.readFile(lock.file.text()) or err {
+        lock.error.push("cannot read {lock.file.text()}")
+        return lock
+    }
+    var lineNumber: usize = 0
+    for raw in text.lines(source.text()) {
+        lineNumber += 1
+        let line = withoutComment(raw)
+        if line.len() == 0 { continue }
+        if line == "[[package]]" {
+            lock.entries.push(LockEntry { git: string.new(), version: string.new(), commit: string.new(), sha256: string.new() })
+            continue
+        }
+        var bad = lock.entries.isEmpty()
+        var key: &str = ""
+        var value: &str = ""
+        if let at = text.find(line, "=") {
+            key = text.trim(&line[0..at])
+            let v = text.trim(&line[at + 1..])
+            if v.len() >= 2 && text.startsWith(v, "\"") && text.endsWith(v, "\"") { value = &v[1..v.len() - 1] } else { bad = true }
+        } else {
+            bad = true
+        }
+        if !bad {
+            let e = &mut lock.entries.itemsMut()[lock.entries.len() - 1]
+            if key == "git" { e.git.push(value) }
+            else if key == "version" { e.version.push(value) }
+            else if key == "commit" { e.commit.push(value) }
+            else if key == "sha256" { e.sha256.push(value) }
+            else { bad = true }
+        }
+        if bad {
+            lock.error.push("{lock.file.text()}:{lineNumber}: this is not a line bnl wrote; delete bnl.lock to make it again")
+            return lock
+        }
+    }
+    return lock
+}
+
+// The text of bnl.lock for `entries` (sorted by repository, so it changes only when they do).
+public function lockText(entries: &[]LockEntry): string {
+    var order: List[&str] = List.new()
+    for e in entries { order.push(e.git.text()) }
+    sort(order.itemsMut())
+    var out = string.from("# bnl.lock: the exact version of each package this program uses. Written by bnl\n# (`bnl update` moves to newer versions); keep it with the code.\n")
+    for g in order {
+        for e in entries {
+            if e.git.text() != g { continue }
+            out.push("\n[[package]]\ngit = \"{e.git.text()}\"\nversion = \"{e.version.text()}\"\ncommit = \"{e.commit.text()}\"\nsha256 = \"{e.sha256.text()}\"\n")
+        }
+    }
+    return out
+}

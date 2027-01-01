@@ -1,0 +1,14 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Taking a value out of a place that must keep one (a field reached through `mut self`).
+
+// Puts `with` at `place` and gives back the value that was there.
+public function replace[T](place: &mut T, with: T): T {
+    unsafe {
+        let p = place as *mut T
+        let old = *p // read through a raw pointer: taken out without a cleanup
+        *p = with    // the old value is not cleaned up (it was taken above)
+        return old
+    }
+}

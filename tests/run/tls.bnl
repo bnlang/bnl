@@ -1,0 +1,153 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// core.tls without a server: the ClientHello it makes, the key schedule's labels, and how it
+// takes broken or unwelcome answers (TLS 1.2 servers, a downgrade, a wrong session id, a group it does not
+// have, data before the handshake, a server that is not TLS). The full handshake is checked
+// against real servers, and in tests/run/tls_server.bnl.
+
+import alloc.list { List }
+import core.bytes
+import core.encoding { toHex }
+import core.crypto.hash { Algorithm }
+import core.tls { Connection }
+import core.tls
+import core.crypto.sha256
+import core.x509 { Pool }
+import std.net { TcpListener }
+import std.tls as stdtls
+import std.thread
+import core.io { writeText }
+
+function random(seed: u8): List[u8] {
+    var r: List[u8] = List.new()
+    for i in 0..96 { r.push(seed ^ (i as u8)) }
+    return r
+}
+
+function start(): Connection {
+    let alpn: [1]&str = ["http/1.1"]
+    return Connection.new("example.com", &alpn, true, 0, random(7).items()) or err { panic("{err.message}") }
+}
+
+// A ServerHello record with these parts.
+function serverHello(sessionId: &[]u8, suite: u16, version: u16, group: u16, retry: bool): List[u8] {
+    var b: List[u8] = List.new()
+    bytes.pushU16Be(&mut b, 0x0303)
+    if retry {
+        let r: [32]u8 = [0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+                         0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C]
+        b.pushAll(&r)
+    } else {
+        for i in 0..32 { b.push(i as u8) }
+    }
+    if suite >= 0xC000 && group == 1 { // a TLS 1.3 server pushed down to 1.2 marks its random
+        b.truncate(26)
+        b.pushAll("DOWNGRD".bytes())
+        b.push(1)
+    }
+    b.push(sessionId.len() as u8)
+    b.pushAll(sessionId)
+    bytes.pushU16Be(&mut b, suite)
+    b.push(0)
+    var e: List[u8] = List.new()
+    if version != 0 {
+        bytes.pushU16Be(&mut e, 43)
+        bytes.pushU16Be(&mut e, 2)
+        bytes.pushU16Be(&mut e, version)
+    }
+    bytes.pushU16Be(&mut e, 51)
+    if retry {
+        bytes.pushU16Be(&mut e, 2)
+        bytes.pushU16Be(&mut e, group)
+    } else {
+        bytes.pushU16Be(&mut e, 36)
+        bytes.pushU16Be(&mut e, group)
+        bytes.pushU16Be(&mut e, 32)
+        for i in 0..32 { e.push(9) }
+    }
+    bytes.pushU16Be(&mut b, e.len() as u16)
+    b.pushAll(e.items())
+    var m: List[u8] = List.new()
+    m.push(2)
+    m.push(0)
+    bytes.pushU16Be(&mut m, b.len() as u16)
+    m.pushAll(b.items())
+    var r: List[u8] = List.new()
+    r.push(22)
+    bytes.pushU16Be(&mut r, 0x0303)
+    bytes.pushU16Be(&mut r, m.len() as u16)
+    r.pushAll(m.items())
+    return r
+}
+
+function answer(what: &str, record: &[]u8) {
+    var c = start()
+    let hello = c.takeOutput()
+    let roots = Pool.new()
+    c.receive(record, &roots) or err {
+        let out = c.takeOutput()
+        let alert = if out.len() >= 7 && out.items()[0] == 21 { out.items()[6] } else { 0 }
+        println("{what}: {err.kind}: {err.message} (alert {alert} sent)")
+        return
+    }
+    println("{what}: accepted, {c.takeOutput().len()} bytes to send")
+}
+
+function main(): ! {
+    // the ClientHello
+    var c = start()
+    let hello = c.takeOutput()
+    let h = hello.items()
+    println("record type {h[0]}, handshake type {h[5]}, {hello.len()} bytes")
+    println("has the name {bytes.find(h, "example.com".bytes()) != null}, TLS 1.3 and 1.2 {bytes.find(h, &[0, 43, 0, 5, 4, 3, 4, 3, 3]) != null}, TLS 1.2 suites {bytes.find(h, &[0xCC, 0xA9, 0xCC, 0xA8, 0xC0, 0x2B]) != null}, X25519 share {bytes.find(h, &[0, 0x1d, 0, 32]) != null}, ALPN {bytes.find(h, "http/1.1".bytes()) != null}")
+    println("connected {c.isConnected()}, output now {c.hasOutput()}")
+    let ip: [0]&str = []
+    var byIp = Connection.new("127.0.0.1", &ip, true, 0, random(1).items())?
+    let ipHello = byIp.takeOutput()
+    println("no SNI for an IP address: {bytes.find(ipHello.items(), "127.0.0.1".bytes()) == null}")
+    Connection.new("x", &ip, true, 0, &[1, 2, 3]) or err { println("few random bytes: {err.message}") }
+
+    // the key schedule's labels (computed with a separate HMAC)
+    var secret: List[u8] = List.new()
+    for i in 0..32 { secret.push(1) }
+    println(toHex((tls.expandLabel(Algorithm.Sha256, secret.items(), "key", "".bytes(), 16)?).items()).text())
+    let context = sha256.hash("hello".bytes())
+    println(toHex((tls.expandLabel(Algorithm.Sha256, secret.items(), "c hs traffic", &context, 32)?).items()).text())
+
+    // answers to the ClientHello
+    var id: List[u8] = List.new()
+    for i in 0..32 { id.push(7 ^ (64 + i) as u8) } // the session id start() made: random[64..96]
+    answer("TLS 1.2 server, a TLS 1.3 suite", serverHello(id.items(), 0x1301, 0, 0x001d, false).items())
+    answer("TLS 1.2 server", serverHello(&[5, 5, 5], 0xC02F, 0, 0x001d, false).items())
+    answer("TLS 1.2 server, CBC suite", serverHello(id.items(), 0xC013, 0, 0x001d, false).items())
+    answer("TLS 1.2 downgrade", serverHello(id.items(), 0xC02F, 0, 1, false).items())
+    answer("wrong session id", serverHello(&[1, 2, 3], 0x1301, 0x0304, 0x001d, false).items())
+    answer("suite not offered", serverHello(id.items(), 0x1304, 0x0304, 0x001d, false).items())
+    answer("group not offered", serverHello(id.items(), 0x1301, 0x0304, 0x0017, false).items())
+    answer("retry for P-256", serverHello(id.items(), 0x1301, 0x0304, 0x0017, true).items())
+    answer("good ServerHello", serverHello(id.items(), 0x1301, 0x0304, 0x001d, false).items())
+    answer("data before the handshake", &[23, 3, 3, 0, 2, 1, 2])
+    answer("alert from the server", &[21, 3, 3, 0, 2, 2, 40])
+    answer("record too long", &[22, 3, 3, 0x48, 0x01])
+    answer("HTTP instead of TLS", "HTTP/1.1 400 Bad Request\r\n\r\n".bytes())
+
+    // over TCP: a server that is not TLS, one that closes at once
+    var listener = TcpListener.bind("127.0.0.1:0")?
+    let port = (listener.localAddress()?).port
+    let server = thread.spawn(move () => {
+        for i in 0..2 {
+            var conn = listener.accept() or err { return 0 }
+            var hello: [4096]u8 = [0; 4096]
+            let _ = conn.read(&mut hello) or err { 0 } // the ClientHello, so the close is clean
+            if i == 0 { writeText(&mut conn, "SSH-2.0-OpenSSH_9.6\r\n") or err {} }
+            conn.shutdownWrite() or err {}
+            let _ = conn.read(&mut hello) or err { 0 }   // until the client goes
+            conn.close()
+        }
+        return 0
+    })
+    let config = stdtls.Config.withRoots(Pool.new())
+    stdtls.connect("127.0.0.1:{port}", &config) or err { println("not a TLS server: {err.kind}: {err.message}") }
+    stdtls.connect("127.0.0.1:{port}", &config) or err { println("closes at once: {err.kind}: {err.message}") }
+    let _ = server.join()
+}

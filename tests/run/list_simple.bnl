@@ -1,0 +1,82 @@
+// exit: 0
+// Lists without imports: `for x in list` (`&list`, `&mut list`), `list[i]` to read and change,
+// `list[a..b]`; a `&string` given where `&str` is wanted.
+struct User { name: string, age: i32 }
+function total(l: &List[i64]): i64 {
+    var t: i64 = 0
+    for x in l { t += x }
+    return t
+}
+function makeList(): List[i64] {
+    var l: List[i64] = List.new()
+    l.push(7)
+    return l
+}
+function mainLoops() {
+    var l: List[i64] = List.new()
+    for i in 0..5 { l.push(i * 10) }
+    for x in l { print("{x} ") }
+    println("")
+    for i, x in l { print("{i}:{x} ") }
+    println("")
+    for x in &mut l { print("{x}") }
+    println("")
+    println("total {total(&l)}")
+    var users: List[User] = List.new()
+    users.push(User { name: string.from("Mina"), age: 30 })
+    users.push(User { name: string.from("রহিম"), age: 41 })
+    for u in users { println("{u.name} {u.age}") }
+    for u in &mut users { u.age += 1 }
+    for u in &users { println("{u.name} {u.age}") }
+    for x in makeList() { println("made {x}") }
+    println("still {l.len()} {users.len()}")
+}
+
+function first(l: &List[i64]): i64 { return l[0] }
+function bump(l: &mut List[i64]) { l[1] += 100 }
+function mainIndex() {
+    var l: List[i64] = List.new()
+    for i in 0..5 { l.push(i) }
+    println("{l[0]} {l[4]} {first(&l)}")
+    l[0] = 50
+    l[2] += 7
+    bump(&mut l)
+    l[3] = l[4] * 2
+    println("{l[0]} {l[1]} {l[2]} {l[3]}")
+    let part = &l[1..3]
+    println("part {part.len()} {part[0]}")
+    var users: List[User] = List.new()
+    users.push(User { name: string.from("Mina"), age: 30 })
+    users[0].age += 1
+    users[0].name.push(" K")
+    let u = &users[0]
+    println("{u.name} {u.age}")
+    var grid: List[List[i32]] = List.new()
+    grid.push(List.new())
+    grid[0].push(9)
+    println("grid {grid[0][0]}")
+}
+struct Named { name: string }
+function show(t: &str) { println("[{t}]") }
+function longest(a: &str, b: &str): &str { return if a.len() > b.len() { a } else { b } }
+function mainText() {
+    var s = string.from("রহিম")
+    show(&s)
+    let u = Named { name: string.from("Mina") }
+    show(&u.name)
+    let r = &s
+    show(r)
+    var m = &mut s
+    show(m)
+    let l = longest(&s, &u.name)
+    println("{l}")
+    var names: List[string] = List.new()
+    names.push(string.from("x"))
+    for n in names { show(n) }
+    show(&names[0])
+}
+function main() {
+    mainLoops()
+    mainIndex()
+    mainText()
+}

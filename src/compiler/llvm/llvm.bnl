@@ -1,0 +1,726 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Bindings to the LLVM-C API in bnl-backend (shipped next to bnl; the release pinned in
+// toolchain.conf). LLVM objects are opaque pointers (`*mut u8`); text goes to LLVM as
+// 0-terminated bytes (`c("name")`).
+
+import alloc.list { List }
+
+// A 0-terminated copy of `text`, for a C function.
+public function c(text: &str): List[u8] {
+    var b: List[u8] = List.withCapacity(text.len() + 1)
+    b.pushAll(text.bytes())
+    b.push(0)
+    return b
+}
+
+// The text of a 0-terminated C string (a view: valid while LLVM keeps the string).
+public function fromC(p: *const u8): &str {
+    var n: usize = 0
+    unsafe {
+        while *p.add(n) != 0 { n += 1 }
+        return mem.textOf(p, n)
+    }
+}
+
+import core.mem
+import core.text
+
+// ---- Core.h -------------------------------------------------------------------
+
+@link("bnl-backend")
+public extern "C" function LLVMContextCreate(): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMContextDispose(context: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMModuleCreateWithNameInContext(name: *const u8, context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposeModule(module: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMSetTarget(module: *mut u8, triple: *const u8)
+@link("bnl-backend")
+public extern "C" function LLVMPrintModuleToString(module: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposeMessage(message: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMGetHostCPUName(): *mut u8     // free with LLVMDisposeMessage
+@link("bnl-backend")
+public extern "C" function LLVMGetHostCPUFeatures(): *mut u8 // "+sse2,+avx2,-avx512f,..."
+
+@link("bnl-backend")
+public extern "C" function LLVMInt1TypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMInt8TypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMInt32TypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMInt64TypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMVoidTypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMPointerTypeInContext(context: *mut u8, addressSpace: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMFunctionType(result: *mut u8, params: *const *mut u8, count: u32,
+                                            isVarArg: i32): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMAddFunction(module: *mut u8, name: *const u8, ty: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstInt(ty: *mut u8, value: u64, signExtend: i32): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMAppendBasicBlockInContext(context: *mut u8, fn: *mut u8,
+                                                         name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMCreateBuilderInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposeBuilder(builder: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMPositionBuilderAtEnd(builder: *mut u8, block: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMBuildRet(builder: *mut u8, value: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildRetVoid(builder: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildUnreachable(builder: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildCall2(builder: *mut u8, ty: *mut u8, fn: *mut u8,
+                                          args: *const *mut u8, count: u32, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildAdd(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildMul(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMInt16TypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMIntTypeInContext(context: *mut u8, bits: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMFloatTypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDoubleTypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMArrayType2(elem: *mut u8, count: u64): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMStructTypeInContext(context: *mut u8, elems: *const *mut u8, count: u32,
+                                                   packed: i32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMStructCreateNamed(context: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMStructSetBody(st: *mut u8, elems: *const *mut u8, count: u32, packed: i32)
+@link("bnl-backend")
+public extern "C" function LLVMTypeOf(value: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetTypeKind(ty: *mut u8): u32 // 0: void
+@link("bnl-backend")
+public extern "C" function LLVMGlobalGetValueType(global: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetReturnType(fnType: *mut u8): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMSetModuleInlineAsm2(module: *mut u8, asm: *const u8, len: usize)
+@link("bnl-backend")
+public extern "C" function LLVMPrintModuleToFile(module: *mut u8, file: *const u8, error: *mut *mut u8): i32
+@link("bnl-backend")
+public extern "C" function LLVMGetNamedFunction(module: *mut u8, name: *const u8): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMConstIntOfArbitraryPrecision(ty: *mut u8, words: u32, values: *const u64): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstReal(ty: *mut u8, value: f64): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstNull(ty: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetPoison(ty: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstStringInContext2(context: *mut u8, text: *const u8, len: usize,
+                                                     noTerminator: i32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstStructInContext(context: *mut u8, values: *const *mut u8, count: u32,
+                                                    packed: i32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstNamedStruct(st: *mut u8, values: *const *mut u8, count: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMConstArray2(elem: *mut u8, values: *const *mut u8, count: u64): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMIsConstant(value: *mut u8): i32
+@link("bnl-backend")
+public extern "C" function LLVMIsNull(value: *mut u8): i32
+
+@link("bnl-backend")
+public extern "C" function LLVMAddGlobal(module: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetInitializer(global: *mut u8, value: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMSetGlobalConstant(global: *mut u8, isConstant: i32)
+// linkage: 0 external, 8 internal, 9 private
+@link("bnl-backend")
+public extern "C" function LLVMSetLinkage(global: *mut u8, linkage: u32)
+// 2: unnamed_addr
+@link("bnl-backend")
+public extern "C" function LLVMSetUnnamedAddress(global: *mut u8, unnamed: u32)
+@link("bnl-backend")
+public extern "C" function LLVMSetAlignment(value: *mut u8, bytes: u32)
+// 1: dllimport
+@link("bnl-backend")
+public extern "C" function LLVMSetDLLStorageClass(global: *mut u8, storage: u32)
+@link("bnl-backend")
+public extern "C" function LLVMSetFunctionCallConv(fn: *mut u8, cc: u32)
+@link("bnl-backend")
+public extern "C" function LLVMGetFunctionCallConv(fn: *mut u8): u32
+@link("bnl-backend")
+public extern "C" function LLVMSetInstructionCallConv(instruction: *mut u8, cc: u32)
+
+@link("bnl-backend")
+public extern "C" function LLVMGetParam(fn: *mut u8, index: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetValueName2(value: *mut u8, name: *const u8, len: usize)
+@link("bnl-backend")
+public extern "C" function LLVMGetEnumAttributeKindForName(name: *const u8, len: usize): u32
+@link("bnl-backend")
+public extern "C" function LLVMCreateEnumAttribute(context: *mut u8, kind: u32, value: u64): *mut u8
+// index: 0xFFFFFFFF for the function itself
+@link("bnl-backend")
+public extern "C" function LLVMAddAttributeAtIndex(fn: *mut u8, index: u32, attribute: *mut u8)
+
+@link("bnl-backend")
+public extern "C" function LLVMGetInsertBlock(builder: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetBasicBlockTerminator(block: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetEntryBasicBlock(fn: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetFirstInstruction(block: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMPositionBuilderBefore(builder: *mut u8, inst: *mut u8)
+
+@link("bnl-backend")
+public extern "C" function LLVMBuildBr(builder: *mut u8, dest: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildCondBr(builder: *mut u8, cond: *mut u8, yes: *mut u8, no: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildAlloca(builder: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildLoad2(builder: *mut u8, ty: *mut u8, ptr: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildStore(builder: *mut u8, value: *mut u8, ptr: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetVolatile(memoryAccess: *mut u8, isVolatile: i32)
+@link("bnl-backend")
+public extern "C" function LLVMSetSection(global: *mut u8, section: *const u8)
+@link("bnl-backend")
+public extern "C" function LLVMBuildAtomicRMW(builder: *mut u8, op: u32, ptr: *mut u8, value: *mut u8, ordering: u32,
+                                              singleThread: i32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildAtomicCmpXchg(builder: *mut u8, ptr: *mut u8, expected: *mut u8, new: *mut u8,
+                                                  success: u32, failure: u32, singleThread: i32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetOrdering(access: *mut u8, ordering: u32)
+@link("bnl-backend")
+public extern "C" function LLVMBuildGEP2(builder: *mut u8, ty: *mut u8, ptr: *mut u8, indices: *const *mut u8,
+                                         count: u32, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildStructGEP2(builder: *mut u8, ty: *mut u8, ptr: *mut u8, index: u32,
+                                               name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildExtractValue(builder: *mut u8, agg: *mut u8, index: u32, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildInsertValue(builder: *mut u8, agg: *mut u8, value: *mut u8, index: u32,
+                                                name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildSub(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildSDiv(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildUDiv(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildSRem(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildURem(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildAnd(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildOr(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildXor(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildShl(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildLShr(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildAShr(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFAdd(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFSub(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFMul(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFDiv(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFRem(builder: *mut u8, a: *mut u8, b: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFNeg(builder: *mut u8, a: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildNot(builder: *mut u8, a: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildSwitch(builder: *mut u8, value: *mut u8, otherwise: *mut u8, cases: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMAddCase(switch: *mut u8, value: *mut u8, dest: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMCountParamTypes(fnType: *mut u8): u32
+@link("bnl-backend")
+public extern "C" function LLVMTokenTypeInContext(context: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildIsNull(builder: *mut u8, value: *mut u8, name: *const u8): *mut u8
+// predicate: 32 eq, 33 ne, 34 ugt, 35 uge, 36 ult, 37 ule, 38 sgt, 39 sge, 40 slt, 41 sle
+@link("bnl-backend")
+public extern "C" function LLVMBuildICmp(builder: *mut u8, predicate: u32, a: *mut u8, b: *mut u8,
+                                         name: *const u8): *mut u8
+// predicate: 1 oeq, 2 ogt, 3 oge, 4 olt, 5 ole, 14 une
+@link("bnl-backend")
+public extern "C" function LLVMBuildFCmp(builder: *mut u8, predicate: u32, a: *mut u8, b: *mut u8,
+                                         name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildSelect(builder: *mut u8, cond: *mut u8, yes: *mut u8, no: *mut u8,
+                                           name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildIntCast2(builder: *mut u8, value: *mut u8, ty: *mut u8, isSigned: i32,
+                                             name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildFPCast(builder: *mut u8, value: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildSIToFP(builder: *mut u8, value: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildUIToFP(builder: *mut u8, value: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildPtrToInt(builder: *mut u8, value: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildIntToPtr(builder: *mut u8, value: *mut u8, ty: *mut u8, name: *const u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildMemMove(builder: *mut u8, to: *mut u8, toAlign: u32, from: *mut u8,
+                                            fromAlign: u32, size: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMBuildMemSet(builder: *mut u8, ptr: *mut u8, value: *mut u8, len: *mut u8,
+                                           align: u32): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMLookupIntrinsicID(name: *const u8, len: usize): u32
+@link("bnl-backend")
+public extern "C" function LLVMGetIntrinsicDeclaration(module: *mut u8, id: u32, types: *const *mut u8,
+                                                       count: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMIntrinsicGetType(context: *mut u8, id: u32, types: *const *mut u8,
+                                                count: usize): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMGetMDKindIDInContext(context: *mut u8, name: *const u8, len: u32): u32
+@link("bnl-backend")
+public extern "C" function LLVMMDStringInContext2(context: *mut u8, text: *const u8, len: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMValueAsMetadata(value: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMMDNodeInContext2(context: *mut u8, mds: *const *mut u8, count: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMMetadataAsValue(context: *mut u8, md: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetMetadata(inst: *mut u8, kind: u32, node: *mut u8)
+
+// ---- DebugInfo.h: what a debugger reads (source lines, functions) ---------------
+
+@link("bnl-backend")
+public extern "C" function LLVMCreateDIBuilder(module: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposeDIBuilder(builder: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderFinalize(builder: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMDebugMetadataVersion(): u32
+// behavior: 1 warning, 7 max
+@link("bnl-backend")
+public extern "C" function LLVMAddModuleFlag(module: *mut u8, behavior: u32, key: *const u8, keyLen: usize, value: *mut u8)
+// kind: 1 full, 2 line tables only
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateCompileUnit(builder: *mut u8, language: u32, file: *mut u8,
+                                                          producer: *const u8, producerLen: usize, optimized: i32,
+                                                          flags: *const u8, flagsLen: usize, runtimeVersion: u32,
+                                                          splitName: *const u8, splitNameLen: usize, kind: u32,
+                                                          dwoId: u32, splitInlining: i32, forProfiling: i32,
+                                                          sysRoot: *const u8, sysRootLen: usize,
+                                                          sdk: *const u8, sdkLen: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateFile(builder: *mut u8, name: *const u8, nameLen: usize,
+                                                   directory: *const u8, directoryLen: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateSubroutineType(builder: *mut u8, file: *mut u8, types: *mut *mut u8,
+                                                             count: u32, flags: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateFunction(builder: *mut u8, scope: *mut u8, name: *const u8, nameLen: usize,
+                                                       linkageName: *const u8, linkageNameLen: usize, file: *mut u8,
+                                                       line: u32, ty: *mut u8, localToUnit: i32, definition: i32,
+                                                       scopeLine: u32, flags: u32, optimized: i32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateDebugLocation(context: *mut u8, line: u32, column: u32, scope: *mut u8,
+                                                            inlinedAt: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetSubprogram(fn: *mut u8, subprogram: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMSetCurrentDebugLocation2(builder: *mut u8, location: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMGetCurrentDebugLocation2(builder: *mut u8): *mut u8
+// Types. Sizes, alignments and offsets are in bits. encoding: 2 boolean, 4 float, 5 signed,
+// 7 unsigned, 0x10 UTF (DW_ATE_*).
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateBasicType(builder: *mut u8, name: *const u8, nameLen: usize, bits: u64,
+                                                        encoding: u32, flags: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreatePointerType(builder: *mut u8, pointee: *mut u8, bits: u64, align: u32,
+                                                          addressSpace: u32, name: *const u8, nameLen: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateStructType(builder: *mut u8, scope: *mut u8, name: *const u8, nameLen: usize,
+                                                         file: *mut u8, line: u32, bits: u64, align: u32, flags: u32,
+                                                         derivedFrom: *mut u8, elements: *mut *mut u8, count: u32,
+                                                         runtimeLanguage: u32, vtableHolder: *mut u8,
+                                                         uniqueId: *const u8, uniqueIdLen: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateMemberType(builder: *mut u8, scope: *mut u8, name: *const u8, nameLen: usize,
+                                                         file: *mut u8, line: u32, bits: u64, align: u32, offset: u64,
+                                                         flags: u32, ty: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateArrayType(builder: *mut u8, bits: u64, align: u32, element: *mut u8,
+                                                        subscripts: *mut *mut u8, count: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderGetOrCreateSubrange(builder: *mut u8, lowerBound: i64, count: i64): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateEnumerationType(builder: *mut u8, scope: *mut u8, name: *const u8,
+                                                              nameLen: usize, file: *mut u8, line: u32, bits: u64,
+                                                              align: u32, elements: *mut *mut u8, count: u32,
+                                                              classType: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateEnumerator(builder: *mut u8, name: *const u8, nameLen: usize, value: i64,
+                                                         isUnsigned: i32): *mut u8
+// tag 0x13: a struct (DW_TAG_structure_type)
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateReplaceableCompositeType(builder: *mut u8, tag: u32, name: *const u8,
+                                                                       nameLen: usize, scope: *mut u8, file: *mut u8,
+                                                                       line: u32, runtimeLanguage: u32, bits: u64,
+                                                                       align: u32, flags: u32, uniqueId: *const u8,
+                                                                       uniqueIdLen: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMMetadataReplaceAllUsesWith(temporary: *mut u8, replacement: *mut u8)
+
+// Variables
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateAutoVariable(builder: *mut u8, scope: *mut u8, name: *const u8, nameLen: usize,
+                                                           file: *mut u8, line: u32, ty: *mut u8, alwaysPreserve: i32,
+                                                           flags: u32, align: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateParameterVariable(builder: *mut u8, scope: *mut u8, name: *const u8,
+                                                                nameLen: usize, argNo: u32, file: *mut u8, line: u32,
+                                                                ty: *mut u8, alwaysPreserve: i32, flags: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderCreateExpression(builder: *mut u8, ops: *mut u64, count: usize): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDIBuilderInsertDeclareRecordAtEnd(builder: *mut u8, storage: *mut u8, variable: *mut u8,
+                                                                 expression: *mut u8, location: *mut u8,
+                                                                 block: *mut u8): *mut u8
+
+@link("bnl-backend")
+public extern "C" function LLVMGetValueName2(value: *mut u8, length: *mut usize): *const u8
+
+// ---- Analysis.h ---------------------------------------------------------------
+
+// action: 0 abort, 1 print to stderr, 2 return. Returns 1 if the module is broken.
+@link("bnl-backend")
+public extern "C" function LLVMVerifyModule(module: *mut u8, action: u32, message: *mut *mut u8): i32
+
+// ---- Target.h / TargetMachine.h -----------------------------------------------
+
+@link("bnl-backend")
+public extern "C" function LLVMInitializeX86TargetInfo()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeX86Target()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeX86TargetMC()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeX86AsmPrinter()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeX86AsmParser() // for the start code (module assembly)
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAArch64TargetInfo()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAArch64Target()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAArch64TargetMC()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAArch64AsmPrinter()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAArch64AsmParser()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeARMTargetInfo() // ARM Cortex-M (microcontrollers)
+@link("bnl-backend")
+public extern "C" function LLVMInitializeARMTarget()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeARMTargetMC()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeARMAsmPrinter()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeARMAsmParser()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeWebAssemblyTargetInfo() // WebAssembly
+@link("bnl-backend")
+public extern "C" function LLVMInitializeWebAssemblyTarget()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeWebAssemblyTargetMC()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeWebAssemblyAsmPrinter()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeWebAssemblyAsmParser()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAVRTargetInfo() // AVR (8-bit microcontrollers)
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAVRTarget()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAVRTargetMC()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAVRAsmPrinter()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeAVRAsmParser()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeRISCVTargetInfo() // RISC-V (microcontrollers)
+@link("bnl-backend")
+public extern "C" function LLVMInitializeRISCVTarget()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeRISCVTargetMC()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeRISCVAsmPrinter()
+@link("bnl-backend")
+public extern "C" function LLVMInitializeRISCVAsmParser()
+
+@link("bnl-backend")
+public extern "C" function LLVMGetTargetFromTriple(triple: *const u8, target: *mut *mut u8,
+                                                   error: *mut *mut u8): i32
+// level: 0 none, 2 default; reloc: 0 default, 1 static; model: 0 default.
+@link("bnl-backend")
+public extern "C" function LLVMCreateTargetMachine(target: *mut u8, triple: *const u8, cpu: *const u8,
+                                                   features: *const u8, level: u32, reloc: u32,
+                                                   model: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposeTargetMachine(machine: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMCreateTargetDataLayout(machine: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMSetModuleDataLayout(module: *mut u8, layout: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMGetModuleDataLayout(module: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMABISizeOfType(layout: *mut u8, ty: *mut u8): u64
+@link("bnl-backend")
+public extern "C" function LLVMABIAlignmentOfType(layout: *mut u8, ty: *mut u8): u32
+// For C's calling rules (codegen/abi.bnl): the parts of types.
+@link("bnl-backend")
+public extern "C" function LLVMStoreSizeOfType(layout: *mut u8, ty: *mut u8): u64
+@link("bnl-backend")
+public extern "C" function LLVMOffsetOfElement(layout: *mut u8, ty: *mut u8, index: u32): u64
+@link("bnl-backend")
+public extern "C" function LLVMCountStructElementTypes(ty: *mut u8): u32
+@link("bnl-backend")
+public extern "C" function LLVMStructGetTypeAtIndex(ty: *mut u8, index: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetElementType(ty: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetArrayLength2(ty: *mut u8): u64
+@link("bnl-backend")
+public extern "C" function LLVMGetIntTypeWidth(ty: *mut u8): u32
+@link("bnl-backend")
+public extern "C" function LLVMVectorType(element: *mut u8, count: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMCreateTypeAttribute(context: *mut u8, kind: u32, ty: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMAddCallSiteAttribute(call: *mut u8, index: u32, attribute: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMSetVisibility(global: *mut u8, visibility: u32)
+// What a value is: 5 = a function (LLVMFunctionValueKind).
+@link("bnl-backend")
+public extern "C" function LLVMGetValueKind(value: *mut u8): u32
+// kind: 0 assembly, 1 object file. Returns 1 on failure (with `error` set).
+@link("bnl-backend")
+public extern "C" function LLVMTargetMachineEmitToFile(machine: *mut u8, module: *mut u8,
+                                                       file: *const u8, kind: u32,
+                                                       error: *mut *mut u8): i32
+
+// ---- LLVM features used through the C API ---------------------------------------
+
+@link("bnl-backend")
+public extern "C" function LLVMGetVersion(major: *mut u32, minor: *mut u32, patch: *mut u32)
+@link("bnl-backend")
+public extern "C" function LLVMCreatePassBuilderOptions(): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposePassBuilderOptions(options: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMRunPasses(module: *mut u8, passes: *const u8, machine: *mut u8, options: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetErrorMessage(error: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMDisposeErrorMessage(message: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMCreateStringAttribute(context: *mut u8, kind: *const u8, kindLength: u32,
+                                                     value: *const u8, valueLength: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetFirstFunction(module: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetNextFunction(fn: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMIsDeclaration(global: *mut u8): i32
+@link("bnl-backend")
+public extern "C" function LLVMGetFirstGlobal(module: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetNextGlobal(global: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMIsGlobalConstant(global: *mut u8): i32
+@link("bnl-backend")
+public extern "C" function LLVMGetInitializer(global: *mut u8): *mut u8
+
+// The LLVM major version this compiler is written for: bnl-backend must have this one.
+public const LLVM_MAJOR: u32 = 23
+
+// bnl-backend's LLVM version: "23.1.7".
+public function llvmVersion(): string {
+    var major: u32 = 0
+    var minor: u32 = 0
+    var patch: u32 = 0
+    unsafe { LLVMGetVersion(&mut major as *mut u32, &mut minor as *mut u32, &mut patch as *mut u32) }
+    return "{major}.{minor}.{patch}"
+}
+
+public function llvmMajor(): u32 {
+    var major: u32 = 0
+    var minor: u32 = 0
+    var patch: u32 = 0
+    unsafe { LLVMGetVersion(&mut major as *mut u32, &mut minor as *mut u32, &mut patch as *mut u32) }
+    return major
+}
+
+// Puts each function and each global in a section of its own, so that the linker
+// (--gc-sections) leaves out all that the program does not use: on a microcontroller, whose
+// flash is small and which has no code for what it never calls (floating point).
+public function sectionPerItem(module: *mut u8) {
+    var n: u32 = 0
+    unsafe {
+        var f = LLVMGetFirstFunction(module)
+        while f != 0 as *mut u8 {
+            if LLVMIsDeclaration(f) == 0 {
+                var name = c(".text.bnl{n}")
+                LLVMSetSection(f, name.items().ptr())
+                n += 1
+            }
+            f = LLVMGetNextFunction(f)
+        }
+        var g = LLVMGetFirstGlobal(module)
+        while g != 0 as *mut u8 {
+            if LLVMIsDeclaration(g) == 0 {
+                let init = LLVMGetInitializer(g)
+                let zero = init != 0 as *mut u8 && LLVMIsNull(init) != 0
+                let kind = if LLVMIsGlobalConstant(g) != 0 { "rodata" } else if zero { "bss" } else { "data" }
+                var name = c(".{kind}.bnl{n}")
+                LLVMSetSection(g, name.items().ptr())
+                n += 1
+            }
+            g = LLVMGetNextGlobal(g)
+        }
+    }
+}
+
+@link("bnl-backend")
+public extern "C" function LLVMGetFirstBasicBlock(fn: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetNextBasicBlock(block: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetNextInstruction(instruction: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetInstructionOpcode(instruction: *mut u8): u32
+@link("bnl-backend")
+public extern "C" function LLVMGetCalledValue(call: *mut u8): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMGetOperand(value: *mut u8, index: u32): *mut u8
+@link("bnl-backend")
+public extern "C" function LLVMReplaceAllUsesWith(old: *mut u8, new: *mut u8)
+@link("bnl-backend")
+public extern "C" function LLVMInstructionEraseFromParent(instruction: *mut u8)
+
+// AVR: LLVM's code for it cannot do a funnel shift (llvm.fshl / llvm.fshr, which the
+// optimizer makes of two shifts and an or) by a variable amount; this puts the shifts back.
+// fshl(a, b, n) = a << n | b >> (w - n), fshr(a, b, n) = a << (w - n) | b >> n (n taken
+// mod w; n = 0: a, or b).
+public function expandFunnelShifts(module: *mut u8, builder: *mut u8) {
+    unsafe {
+        var f = LLVMGetFirstFunction(module)
+        while f != 0 as *mut u8 {
+            var block = LLVMGetFirstBasicBlock(f)
+            while block != 0 as *mut u8 {
+                var i = LLVMGetFirstInstruction(block)
+                while i != 0 as *mut u8 {
+                    let next = LLVMGetNextInstruction(i)
+                    if LLVMGetInstructionOpcode(i) == 45 { // LLVMCall (LLVMOpcode)
+                        let callee = LLVMGetCalledValue(i)
+                        var length: usize = 0
+                        let name = fromC(LLVMGetValueName2(callee, &mut length))
+                        let left = text.startsWith(name, "llvm.fshl.")
+                        if (left || text.startsWith(name, "llvm.fshr.")) && LLVMIsConstant(LLVMGetOperand(i, 2)) == 0 {
+                            let a = LLVMGetOperand(i, 0)
+                            let b = LLVMGetOperand(i, 1)
+                            let ty = LLVMTypeOf(a)
+                            let w = LLVMGetIntTypeWidth(ty) as u64
+                            LLVMPositionBuilderBefore(builder, i)
+                            let n = LLVMBuildAnd(builder, LLVMGetOperand(i, 2), LLVMConstInt(ty, w - 1, 0), "".ptr())
+                            let rest = LLVMBuildSub(builder, LLVMConstInt(ty, w, 0), n, "".ptr())
+                            let up = LLVMBuildShl(builder, a, if left { n } else { rest }, "".ptr())
+                            let down = LLVMBuildLShr(builder, b, if left { rest } else { n }, "".ptr())
+                            let both = LLVMBuildOr(builder, up, down, "".ptr())
+                            let zero = LLVMBuildICmp(builder, 32, n, LLVMConstInt(ty, 0, 0), "".ptr())
+                            let v = LLVMBuildSelect(builder, zero, if left { a } else { b }, both, "".ptr())
+                            LLVMReplaceAllUsesWith(i, v)
+                            LLVMInstructionEraseFromParent(i)
+                        }
+                    }
+                    i = next
+                }
+                block = LLVMGetNextBasicBlock(block)
+            }
+            f = LLVMGetNextFunction(f)
+        }
+    }
+}
+
+// LLVM's -O2 pipeline (release) or -O0. There is no C library: every function is marked
+// `no-builtins`, so the optimizer neither recognizes nor makes calls to C library functions
+// (memcpy / memmove / memset still come from the program's runtime code). Returns an error
+// message, or an empty string.
+// probes: a function whose locals take more than a page touches each page as it goes down the
+// stack, so running out of stack always hits the guard below it (Windows does this by itself).
+public function optimize(context: *mut u8, module: *mut u8, machine: *mut u8, release: bool, probes: bool): string {
+    var error = string.new()
+    unsafe {
+        let attr = LLVMCreateStringAttribute(context, "no-builtins".ptr(), 11, "".ptr(), 0)
+        let probe = LLVMCreateStringAttribute(context, "probe-stack".ptr(), 11, "inline-asm".ptr(), 10)
+        var f = LLVMGetFirstFunction(module)
+        while f != 0 as *mut u8 {
+            if LLVMIsDeclaration(f) == 0 {
+                LLVMAddAttributeAtIndex(f, 0xFFFFFFFF, attr)
+                if probes { LLVMAddAttributeAtIndex(f, 0xFFFFFFFF, probe) }
+            }
+            f = LLVMGetNextFunction(f)
+        }
+        let options = LLVMCreatePassBuilderOptions()
+        var passes = c(if release { "default<O2>" } else { "default<O0>" })
+        let e = LLVMRunPasses(module, passes.items().ptr(), machine, options)
+        LLVMDisposePassBuilderOptions(options)
+        if e != 0 as *mut u8 {
+            let m = LLVMGetErrorMessage(e)
+            error.push(fromC(m))
+            LLVMDisposeErrorMessage(m)
+        }
+    }
+    return error
+}

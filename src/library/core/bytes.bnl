@@ -1,0 +1,242 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Working with bytes: numbers in big-endian (network order) and little-endian bytes,
+// comparing and searching, and Buffer, bytes in memory that is a Reader and a Writer.
+//
+//     import core.bytes
+//     var header: List[u8] = List.new()
+//     bytes.pushU16Be(&mut header, 443)           // 0x01 0xBB
+//     let port = bytes.u16Be(header.items(), 0)   // 443
+//
+// Big-endian ("Be": the biggest byte first) is the order of network protocols; little-endian
+// ("Le") is the order of x86 and ARM memory and of most file formats.
+
+import alloc.list { List }
+import core.io { Reader, Writer }
+import core.mem { volatileWrite }
+
+// ---- Numbers from bytes (at `at`; the bytes must be there) ------------------
+
+public function u16Be(data: &[]u8, at: usize): u16 {
+    return (data[at] as u16 << 8) | data[at + 1] as u16
+}
+
+public function u32Be(data: &[]u8, at: usize): u32 {
+    return (data[at] as u32 << 24) | (data[at + 1] as u32 << 16) | (data[at + 2] as u32 << 8) | data[at + 3] as u32
+}
+
+public function u64Be(data: &[]u8, at: usize): u64 {
+    return (u32Be(data, at) as u64 << 32) | u32Be(data, at + 4) as u64
+}
+
+public function u16Le(data: &[]u8, at: usize): u16 {
+    return data[at] as u16 | (data[at + 1] as u16 << 8)
+}
+
+public function u32Le(data: &[]u8, at: usize): u32 {
+    return data[at] as u32 | (data[at + 1] as u32 << 8) | (data[at + 2] as u32 << 16) | (data[at + 3] as u32 << 24)
+}
+
+public function u64Le(data: &[]u8, at: usize): u64 {
+    return u32Le(data, at) as u64 | (u32Le(data, at + 4) as u64 << 32)
+}
+
+// ---- Numbers into bytes (at `at`, which must have room) ----------------------
+
+public function putU16Be(data: &mut []u8, at: usize, value: u16) {
+    data[at] = (value >> 8) as u8
+    data[at + 1] = value as u8
+}
+
+public function putU32Be(data: &mut []u8, at: usize, value: u32) {
+    data[at] = (value >> 24) as u8
+    data[at + 1] = (value >> 16) as u8
+    data[at + 2] = (value >> 8) as u8
+    data[at + 3] = value as u8
+}
+
+public function putU64Be(data: &mut []u8, at: usize, value: u64) {
+    putU32Be(data, at, (value >> 32) as u32)
+    putU32Be(data, at + 4, value as u32)
+}
+
+public function putU16Le(data: &mut []u8, at: usize, value: u16) {
+    data[at] = value as u8
+    data[at + 1] = (value >> 8) as u8
+}
+
+public function putU32Le(data: &mut []u8, at: usize, value: u32) {
+    data[at] = value as u8
+    data[at + 1] = (value >> 8) as u8
+    data[at + 2] = (value >> 16) as u8
+    data[at + 3] = (value >> 24) as u8
+}
+
+public function putU64Le(data: &mut []u8, at: usize, value: u64) {
+    putU32Le(data, at, value as u32)
+    putU32Le(data, at + 4, (value >> 32) as u32)
+}
+
+// ---- Numbers added at the end of a list ---------------------------------------
+
+public function pushU16Be(out: &mut List[u8], value: u16) {
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+public function pushU32Be(out: &mut List[u8], value: u32) {
+    pushU16Be(out, (value >> 16) as u16)
+    pushU16Be(out, value as u16)
+}
+
+public function pushU64Be(out: &mut List[u8], value: u64) {
+    pushU32Be(out, (value >> 32) as u32)
+    pushU32Be(out, value as u32)
+}
+
+public function pushU16Le(out: &mut List[u8], value: u16) {
+    out.push(value as u8)
+    out.push((value >> 8) as u8)
+}
+
+public function pushU32Le(out: &mut List[u8], value: u32) {
+    pushU16Le(out, value as u16)
+    pushU16Le(out, (value >> 16) as u16)
+}
+
+public function pushU64Le(out: &mut List[u8], value: u64) {
+    pushU32Le(out, value as u32)
+    pushU32Le(out, (value >> 32) as u32)
+}
+
+// ---- Comparing and searching ---------------------------------------------------
+
+// Whether `a` and `b` are the same bytes.
+public function equal(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Whether `a` and `b` are the same bytes, taking the same time wherever they differ: for
+// secrets (keys, MACs, passwords), so that the time taken tells an attacker nothing. (The
+// lengths are not secret.)
+public function equalSecret(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    var diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a[i] ^ b[i]) }
+    return diff == 0
+}
+
+public function startsWith(data: &[]u8, prefix: &[]u8): bool {
+    return data.len() >= prefix.len() && equal(&data[0..prefix.len()], prefix)
+}
+
+public function endsWith(data: &[]u8, suffix: &[]u8): bool {
+    return data.len() >= suffix.len() && equal(&data[data.len() - suffix.len()..], suffix)
+}
+
+// Where `needle` first is in `data` (an empty needle is at 0), or null.
+public function find(data: &[]u8, needle: &[]u8): usize? {
+    if needle.len() > data.len() { return null }
+    for i in 0..data.len() - needle.len() + 1 {
+        if equal(&data[i..i + needle.len()], needle) { return i }
+    }
+    return null
+}
+
+// Where byte `b` first is in `data`, or null.
+public function indexOf(data: &[]u8, b: u8): usize? {
+    for i in 0..data.len() {
+        if data[i] == b { return i }
+    }
+    return null
+}
+
+// Sets every byte to 0, in a way the compiler does not leave out: for secrets that are no
+// longer needed.
+public function wipe(data: &mut []u8) {
+    for i in 0..data.len() {
+        unsafe { volatileWrite(&mut data[i] as *mut u8, 0) }
+    }
+}
+
+// ---- Buffer: bytes in memory, read and written --------------------------------
+
+// Bytes in memory that grows as it is written to, and is read from the front: a Writer
+// (writes add at the end) and a Reader (reads take from the front).
+//
+//     var b = Buffer.new()
+//     io.writeText(&mut b, "hello")?
+//     let all = b.bytes()                // the bytes not read yet
+public struct Buffer {
+    data: List[u8]
+    start: usize // the bytes before it have been read
+
+    public function new(): Buffer { return Buffer { data: List.new(), start: 0 } }
+
+    // A buffer to read `bytes` from (copied).
+    public function from(bytes: &[]u8): Buffer {
+        var data: List[u8] = List.withCapacity(bytes.len())
+        data.pushAll(bytes)
+        return Buffer { data: data, start: 0 }
+    }
+
+    // The bytes not read yet.
+    public function bytes(self): &[]u8 { return &self.data.items()[self.start..] }
+
+    // How many bytes are not read yet.
+    public function len(self): usize { return self.data.len() - self.start }
+
+    public function isEmpty(self): bool { return self.len() == 0 }
+
+    // Adds bytes at the end.
+    public function push(mut self, bytes: &[]u8) { self.data.pushAll(bytes) }
+
+    public function pushByte(mut self, b: u8) { self.data.push(b) }
+
+    // Marks the first `n` unread bytes as read.
+    public function skip(mut self, n: usize) {
+        self.start = if n >= self.len() { self.data.len() } else { self.start + n }
+        if self.start == self.data.len() {
+            self.data.clear()
+            self.start = 0
+        }
+    }
+
+    // Empties it.
+    public function clear(mut self) {
+        self.data.clear()
+        self.start = 0
+    }
+
+    // The bytes not read yet, as a list (the buffer is empty afterwards).
+    public function take(mut self): List[u8] {
+        var out: List[u8] = List.withCapacity(self.len())
+        out.pushAll(self.bytes())
+        self.clear()
+        return out
+    }
+}
+
+implement Reader for Buffer {
+    function read(mut self, buffer: &mut []u8): usize! {
+        let have = self.len()
+        let n = if have < buffer.len() { have } else { buffer.len() }
+        for i in 0..n { buffer[i] = self.data.at(self.start + i) }
+        self.skip(n)
+        return n
+    }
+}
+
+implement Writer for Buffer {
+    function write(mut self, data: &[]u8): usize! {
+        self.data.pushAll(data)
+        return data.len()
+    }
+
+    function flush(mut self): ! {}
+}

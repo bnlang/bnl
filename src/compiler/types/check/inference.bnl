@@ -1,0 +1,673 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (app.types.check): the functions of Checker for types and inference,
+// settling numbers, types written in the source.
+
+import alloc.list { List }
+import app.ast.ast { NONE, Span }
+import app.hir.hir { ItemKind, builtinTypeName, key }
+import app.types.types { Kind, ERROR, UNIT, F64, ISIZE, USIZE }
+import app.types.check { Checker, LaterBound, Marks, WRAP_FN_OK, WRAP_FN_SOME, WRAP_NONE, WRAP_OK, WRAP_OK_SOME, WRAP_SOME, intRange }
+
+implement Checker {
+    // ---- types and inference -----------------------------------------------------------------
+
+    public function kind(self, t: u32): Kind { return self.types.kind(t) }
+    public function pointee(self, t: u32): u32 { return self.types.pointee(t) }
+    public function isMut(self, t: u32): bool { return self.types.get(t).isMut }
+
+    public function newVar(mut self, kind: Kind): u32 {
+        let v = self.types.makeVar(kind)
+        self.vars.push(v)
+        return v
+    }
+
+    // `Pair[i32, f64]`: a generic struct with arguments.
+    public function instance(mut self, s: u32, args: &[]u32): u32 {
+        let d = self.ast.structs.at(s as usize)
+        return self.types.instance(s, d.isEnum, self.ast.str(d.name), args)
+    }
+
+    // Questions about a type after resolving it (`self.types.isNever(self.resolve(t))` would
+    // keep `self.types` borrowed while resolving changes it).
+    public function isNeverType(mut self, t: u32): bool {
+        let r = self.resolve(t)
+        return self.types.isNever(r)
+    }
+    public function isErrorType(mut self, t: u32): bool {
+        let r = self.resolve(t)
+        return self.types.isError(r)
+    }
+    public function isUnsizedType(mut self, t: u32): bool {
+        let r = self.resolve(t)
+        return self.types.isUnsized(r)
+    }
+    public function isVarType(mut self, t: u32): bool {
+        let r = self.resolve(t)
+        return self.types.isVar(r)
+    }
+    public function isNumericType(mut self, t: u32): bool {
+        let r = self.resolve(t)
+        return self.types.isNumeric(r)
+    }
+
+    // Follows bound type variables, also inside other types (`&{integer}` -> `&i32`).
+    public function resolve(mut self, t0: u32): u32 {
+        if t0 == NONE { return NONE }
+        var t = t0
+        while self.types.isVar(t) && self.types.link(t) != NONE { t = self.types.link(t) }
+        let ty = self.types.get(t)
+        let k = ty.kind
+        if k == Kind.Fn || k == Kind.CFn {
+            let isC = k == Kind.CFn
+            let r = ty.args
+            let ret0 = ty.pointee
+            let isMut = ty.isMut // read now: resolving the parts can add types (and move `ty`)
+            var ps: List[u32] = List.new()
+            var changed = false
+            for i in 0..r.count {
+                let a = self.types.argIds.at((r.start + i) as usize)
+                let x = self.resolve(a)
+                if x != a { changed = true }
+                ps.push(x)
+            }
+            let ret = self.resolve(ret0)
+            if ret != ret0 { changed = true }
+            if !changed { return t }
+            return if isC { self.types.cfn(ps.items(), ret) } else { self.types.fn(ps.items(), ret, isMut) }
+        }
+        if ty.args.count > 0 { // Pair[{integer}, T] -> Pair[i32, f64]
+            var args: List[u32] = List.new()
+            var changed = false
+            let start = ty.args.start
+            let n = ty.args.count
+            let decl = ty.decl
+            for i in 0..n {
+                let a = self.types.argIds.at((start + i) as usize)
+                let r = self.resolve(a)
+                args.push(r)
+                if r != a { changed = true }
+            }
+            let out = if changed { self.instance(decl, args.items()) } else { t }
+            return out
+        }
+        if k == Kind.Result {
+            let v0 = ty.pointee
+            let e0 = ty.errorType
+            let v = self.resolve(v0)
+            let er = self.resolve(e0)
+            if v != v0 || er != e0 { return self.types.result(v, er) }
+            return t
+        }
+        if k == Kind.Ref || k == Kind.Ptr || k == Kind.Array || k == Kind.Slice || k == Kind.Optional {
+            let p0 = ty.pointee
+            let m = ty.isMut
+            let len = ty.length
+            let p = self.resolve(p0)
+            if p != p0 {
+                return match k {
+                    .Ref => self.types.ref(p, m),
+                    .Ptr => self.types.ptr(p, m),
+                    .Array => self.types.array(p, len),
+                    .Optional => self.types.optional(p),
+                    _ => self.types.slice(p),
+                }
+            }
+        }
+        return t
+    }
+
+    // Makes `a` and `b` the same type if possible (binding open type variables).
+    public function sameType(mut self, a0: u32, b0: u32): bool {
+        let a = self.resolve(a0)
+        let b = self.resolve(b0)
+        if a == b { return true }
+        let ka = self.kind(a)
+        let kb = self.kind(b)
+        if ka == kb {
+            let x = self.types.get(a)
+            let y = self.types.get(b)
+            let xm = x.isMut
+            let ym = y.isMut
+            let xp = x.pointee
+            let yp = y.pointee
+            match ka {
+                .Ref | .Ptr => return xm == ym && self.sameType(xp, yp),
+                .Array => return x.length == y.length && self.sameType(xp, yp),
+                .Slice | .Optional => return self.sameType(xp, yp),
+                .Fn | .CFn => {
+                    let xa = x.args
+                    let ya = y.args
+                    if xa.count != ya.count { return false }
+                    for i in 0..xa.count {
+                        let ai = self.types.argIds.at((xa.start + i) as usize)
+                        let bi = self.types.argIds.at((ya.start + i) as usize)
+                        if !self.sameType(ai, bi) { return false }
+                    }
+                    return xm == ym && self.sameType(xp, yp)
+                }
+                .Result => {
+                    let xe = x.errorType
+                    let ye = y.errorType
+                    return self.sameType(xp, yp) && self.sameType(xe, ye)
+                }
+                .Struct | .Enum => {
+                    if x.decl == y.decl && x.args.count == y.args.count && x.args.count > 0 {
+                        let xs = x.args.start
+                        let ys = y.args.start
+                        let n = x.args.count
+                        for i in 0..n {
+                            let ai = self.types.argIds.at((xs + i) as usize)
+                            let bi = self.types.argIds.at((ys + i) as usize)
+                            if !self.sameType(ai, bi) { return false }
+                        }
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A type argument being inferred becomes whatever it meets (`{integer}` stays open).
+        if ka == Kind.TypeVar || kb == Kind.TypeVar {
+            let v = if ka == Kind.TypeVar { a } else { b }
+            let other = if v == a { b } else { a }
+            if self.types.isNever(other) { return true }
+            if self.occurs(v, other) { return false }
+            self.types.setLink(v, other)
+            return true
+        }
+        if (ka == Kind.IntVar && self.types.isInt(b)) || (ka == Kind.FloatVar && self.types.isFloat(b)) {
+            self.types.setLink(a, b)
+            return true
+        }
+        if (kb == Kind.IntVar && self.types.isInt(a)) || (kb == Kind.FloatVar && self.types.isFloat(a)) {
+            self.types.setLink(b, a)
+            return true
+        }
+        return false
+    }
+
+    // `v` appears inside `t`.
+    public function occurs(mut self, v: u32, t0: u32): bool {
+        let t = self.resolve(t0)
+        if t == NONE { return false }
+        if t == v { return true }
+        let ty = self.types.get(t)
+        let p = ty.pointee
+        let e = ty.errorType
+        let start = ty.args.start
+        let n = ty.args.count
+        if p != NONE && self.occurs(v, p) { return true }
+        if e != NONE && self.occurs(v, e) { return true }
+        for i in 0..n {
+            if self.occurs(v, self.types.argIds.at((start + i) as usize)) { return true }
+        }
+        return false
+    }
+
+    // "an integer" or "`Point`", for messages.
+    public function quote(mut self, t0: u32): string {
+        let t = self.resolve(t0)
+        let k = self.kind(t)
+        if k == Kind.IntVar { return string.from("an integer") }
+        if k == Kind.FloatVar { return string.from("a float number") }
+        return "`{self.types.name(t)}`"
+    }
+
+    // "an integer" or "a value of type `Point`".
+    public function valueOf(mut self, t: u32): string {
+        let r = self.resolve(t)
+        var q = self.quote(t)
+        if self.types.isVar(r) { return q }
+        let out = "a value of type {q.text()}"
+        return out
+    }
+
+    public function isWrapper(self, t: u32): bool {
+        let k = self.kind(t)
+        return k == Kind.Optional || k == Kind.Result
+    }
+
+    // Reports an error unless a value of type `actual` can be used where `expected` is needed.
+    public function coerce(mut self, actual0: u32, expected0: u32, span: Span, context: &str) {
+        if actual0 == NONE || expected0 == NONE { return }
+        let actual = self.resolve(actual0)
+        let expected = self.resolve(expected0)
+        if self.types.isError(actual) || self.types.isError(expected) || self.types.isNever(actual) { return }
+        if self.sameType(actual, expected) { return }
+        // A function that may go to another thread can be used where any function is needed.
+        if self.kind(actual) == Kind.Fn && self.kind(expected) == Kind.Fn && self.isMut(actual) && !self.isMut(expected) &&
+           self.sameType(self.plainFn(actual), expected) {
+            return
+        }
+        // A `&mut T` can be used where a `&T` is needed.
+        if self.kind(actual) == Kind.Ref && self.kind(expected) == Kind.Ref && self.isMut(actual) &&
+           !self.isMut(expected) && self.sameType(self.pointee(actual), self.pointee(expected)) {
+            return
+        }
+        var qe = self.quote(expected)
+        var qa = self.quote(actual)
+        self.error(span, "mismatched types: expected {qe.text()}, found {qa.text()}")
+        if context.len() > 0 {
+            self.label("this is {qa.text()}, {context}")
+        } else {
+            self.label("this is {qa.text()}")
+        }
+        let ka = self.kind(actual)
+        let kx = self.kind(expected)
+        if self.types.isNumeric(actual) && self.types.isNumeric(expected) {
+            if !self.types.isVar(expected) { self.help("add `as {self.types.name(expected)}` to convert it") }
+        } else if ka == Kind.Array && kx == Kind.Ref && self.kind(self.resolve(self.pointee(expected))) == Kind.Slice {
+            self.help("pass a view of the array with `&`: `&[...]`")
+        } else if ka == Kind.Result && self.sameType(self.pointee(actual), expected) {
+            self.help("it may be an error: add `?` after it to pass the error on, or handle it with `or err {{ ... }}`")
+        } else if ka == Kind.Optional && self.sameType(self.pointee(actual), expected) {
+            self.help("it may be null: take the value out with `if let x = ... {{ }}`")
+        } else if ka == Kind.Fn && kx == Kind.Fn && self.isMut(expected) && !self.isMut(actual) {
+            self.note("a function that goes to another thread must be known to own what it uses (`+ Send`)")
+            self.help("write the closure in the call (`thread.spawn(move () => ...)`), or give its variable the type `{self.types.name(actual)} + Send`")
+        } else if ka == Kind.Fn && kx == Kind.CFn {
+            self.note("C calls only functions made for it: a closure or a plain Bnlang function has no C address")
+            self.help("write the function as `extern \"C\" function name(...) {{ ... }}`: C can call it, and Bnlang too")
+        }
+    }
+
+    // The common type of two `if` branches (or `match` arms), or the error type.
+    public function unify(mut self, a0: u32, b0: u32, span: Span, message: &str): u32 {
+        let a = self.resolve(a0)
+        let b = self.resolve(b0)
+        if self.types.isError(a) || self.types.isError(b) { return ERROR }
+        if self.types.isNever(a) { return b }
+        if self.types.isNever(b) { return a }
+        if self.sameType(a, b) { return self.resolve(a) }
+        var qa = self.quote(a)
+        var qb = self.quote(b)
+        if message.len() > 0 {
+            self.error(span, "{message}: {qa.text()} and {qb.text()}")
+            self.help("every arm must produce a value of the same type")
+        } else {
+            self.error(span, "`if` and `else` have different types: {qa.text()} and {qb.text()}")
+            self.help("both branches must produce a value of the same type")
+        }
+        return ERROR
+    }
+
+    // If `expected` is T? or T!E (or T?!E) and `actual` is T: marks `e` to be wrapped.
+    public function tryWrap(mut self, e: u32, actual: u32, expected: u32): bool {
+        if actual == NONE || expected == NONE { return false }
+        let x = self.resolve(expected)
+        let a = self.resolve(actual)
+        if !self.isWrapper(x) || self.types.isError(a) || self.types.isNever(a) || self.kind(a) == self.kind(x) { return false }
+        let inner = self.resolve(self.pointee(x))
+        if self.kind(inner) == Kind.Unit { return false }
+        let fits = self.sameType(a, inner) ||
+                   (self.kind(a) == Kind.Ref && self.kind(inner) == Kind.Ref && self.isMut(a) &&
+                    !self.isMut(inner) && self.sameType(self.pointee(a), self.pointee(inner)))
+        if !fits {
+            // T for T?!E: the value, inside both
+            if self.kind(x) != Kind.Result || self.kind(inner) != Kind.Optional || self.kind(a) == Kind.Optional { return false }
+            if !self.sameType(a, self.resolve(self.pointee(inner))) { return false }
+            self.wrap.set(e as usize, WRAP_OK_SOME)
+            self.coerceTo.set(e as usize, x)
+            return true
+        }
+        self.wrap.set(e as usize, if self.kind(x) == Kind.Optional { WRAP_SOME } else { WRAP_OK })
+        self.coerceTo.set(e as usize, x)
+        return true
+    }
+
+    // Like coerce, and also the conversions done where the value is used.
+    public function coerceExpr(mut self, e: u32, actual: u32, expected: u32, context: &str) {
+        if self.tryWrap(e, actual, expected) { return }
+        let a = self.resolve(actual)
+        if expected != NONE {
+            let x = self.resolve(expected)
+            // text where a `string` is wanted: copied into a new one (`names.push("Mina")`)
+            if self.isString(x) && self.isText(a) {
+                self.coerceTo.set(e as usize, x)
+                return
+            }
+            // &string -> &str: its text (`show(&name)` for `show(text: &str)`)
+            if self.kind(a) == Kind.Ref && self.kind(x) == Kind.Ref && !self.isMut(x) &&
+               self.isString(self.resolve(self.pointee(a))) && self.kind(self.resolve(self.pointee(x))) == Kind.Str {
+                self.coerceTo.set(e as usize, x)
+                return
+            }
+            // &[N]T -> &[]T (and &mut [N]T -> &[]T / &mut []T)
+            if self.kind(a) == Kind.Ref && self.kind(x) == Kind.Ref {
+                let ap = self.pointee(a)
+                let xp = self.pointee(x)
+                if self.kind(ap) == Kind.Array && self.kind(xp) == Kind.Slice && (self.isMut(a) || !self.isMut(x)) &&
+                   self.sameType(self.pointee(ap), self.pointee(xp)) {
+                    self.coerceTo.set(e as usize, x)
+                    return
+                }
+            }
+            // a named function owns nothing: it may go to another thread
+            if self.kind(a) == Kind.Fn && self.kind(x) == Kind.Fn && self.isMut(x) && !self.isMut(a) {
+                match self.hir.exprs.at(e as usize) {
+                    .Function(g) => {
+                        if self.sameType(a, self.plainFn(x)) { return }
+                    }
+                    _ => {}
+                }
+            }
+            // a named function returning T where one returning T! or T? is needed: its result
+            // is wrapped (`router.get("/", home)` with `home` returning a plain Response)
+            if self.kind(a) == Kind.Fn && self.kind(x) == Kind.Fn {
+                match self.hir.exprs.at(e as usize) {
+                    .Function(g) => {
+                        let w = self.fnWrap(a, x)
+                        if w != WRAP_NONE {
+                            self.wrap.set(e as usize, w)
+                            self.coerceTo.set(e as usize, x)
+                            return
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // &T -> *const T, &mut T -> *mut T (or *const T), *mut T -> *const T.
+            if self.kind(x) == Kind.Ptr && (self.kind(a) == Kind.Ref || self.kind(a) == Kind.Ptr) &&
+               !self.isUnsizedType(self.pointee(a)) && (self.isMut(a) || !self.isMut(x)) &&
+               self.sameType(self.pointee(a), self.pointee(x)) {
+                return
+            }
+        }
+        self.coerce(actual, expected, self.span(e), context)
+    }
+
+    // WRAP_FN_OK if function type `a` is `x` but for returning T where `x` returns T!E
+    // (WRAP_FN_SOME: T?), else WRAP_NONE.
+    function fnWrap(mut self, a: u32, x: u32): u8 {
+        let ta = self.types.get(a)
+        let tx = self.types.get(x)
+        if ta.args.count != tx.args.count { return WRAP_NONE }
+        let sa = ta.args.start
+        let sx = tx.args.start
+        for i in 0..ta.args.count {
+            if !self.sameType(self.types.argIds.at((sa + i) as usize), self.types.argIds.at((sx + i) as usize)) { return WRAP_NONE }
+        }
+        let ra = self.resolve(self.pointee(a))
+        let rx = self.resolve(self.pointee(x))
+        if !self.isWrapper(rx) || self.kind(ra) == self.kind(rx) { return WRAP_NONE }
+        if !self.sameType(ra, self.resolve(self.pointee(rx))) { return WRAP_NONE }
+        return if self.kind(rx) == Kind.Optional { WRAP_FN_SOME } else { WRAP_FN_OK }
+    }
+
+    public function requireSized(mut self, t0: u32, span: Span) {
+        let t = self.resolve(t0)
+        if !self.types.isUnsized(t) { return }
+        var q = self.quote(t)
+        self.error(span, "{q.text()} has no fixed size, so it cannot be stored directly")
+        self.help("use a reference: `&{self.types.name(t)}`")
+    }
+
+    // ---- settling numbers --------------------------------------------------------------------
+
+    // Open number types made since `m` get their default; then the number checks.
+    public function settle(mut self, m: Marks) {
+        for i in m.vars..self.vars.len() {
+            let r = self.resolve(self.vars.at(i))
+            if self.kind(r) == Kind.IntVar { self.types.setLink(r, ISIZE) }
+            if self.kind(r) == Kind.FloatVar { self.types.setLink(r, F64) }
+        }
+        for i in m.literals..self.literals.len() { self.checkLiteralRange(self.literals.at(i), self.literalNeg.at(i)) }
+        for i in m.negations..self.negations.len() { self.checkNegation(self.negations.at(i)) }
+        for i in m.uses..self.constUses.len() {
+            let u = self.constUses.at(i)
+            let t = self.resolve(self.exprTypes.at(u.e as usize))
+            if self.kind(t) != Kind.Int || !self.constOk.at(u.c as usize) { continue }
+            // Flexible integer constants are computed as `int` (signed).
+            let v = self.constBits.at(u.c as usize) as i64
+            let bits = self.bitsOf(t)
+            let signed = self.signedOf(t)
+            let fits = if bits >= 64 { signed || v >= 0 }
+                       else if signed { v >= -((1 as i64) << ((bits - 1) as i64)) && v < (1 as i64) << ((bits - 1) as i64) }
+                       else { v >= 0 && v < (1 as i64) << (bits as i64) }
+            if !fits {
+                var q = self.quote(t)
+                self.error(self.span(u.e), "the constant `{self.ast.str(self.ast.consts.at(u.c as usize).name)}` is {v}, which does not fit in {q.text()}")
+                var range = intRange(bits, signed)
+                if range.len() > 0 { self.note("{q.text()} holds {range.text()}") }
+            }
+        }
+        while self.literals.len() > m.literals {
+            self.literals.pop()
+            self.literalNeg.pop()
+        }
+        while self.negations.len() > m.negations { self.negations.pop() }
+        while self.constUses.len() > m.uses { self.constUses.pop() }
+    }
+
+    function checkLiteralRange(mut self, e: u32, negated: bool) {
+        let t = self.resolve(self.exprTypes.at(e as usize))
+        if t == NONE || self.kind(t) != Kind.Int { return }
+        match self.ast.expr(e).node {
+            .IntLit(digits, suffix, value, tooLarge) => {
+                let ty = self.types.get(t)
+                let bits = ty.bits
+                let signed = ty.isSigned
+                var q = self.quote(t)
+                if negated && !signed {
+                    self.error(self.span(e), "cannot make an unsigned {q.text()} value negative")
+                    return
+                }
+                var fits = true
+                if tooLarge {
+                    fits = false
+                } else if !signed {
+                    fits = bits >= 64 || value <= ((1 as u64) << (bits as u64)) - 1
+                } else if bits < 128 {
+                    let limit = (1 as u64) << ((bits - 1) as u64)
+                    fits = if negated { value <= limit } else { value < limit }
+                }
+                if !fits {
+                    self.error(self.span(e), "the number {if negated { "-" } else { "" }}{self.ast.str(digits)} does not fit in {q.text()}")
+                    var range = intRange(bits, signed)
+                    if range.len() > 0 { self.note("{q.text()} holds {range.text()}") }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    function checkNegation(mut self, e: u32) {
+        let t = self.resolve(self.exprTypes.at(e as usize))
+        if self.kind(t) == Kind.Int && !self.types.get(t).isSigned {
+            var v = self.valueOf(t)
+            var q = self.quote(t)
+            self.error(self.span(e), "cannot negate {v.text()}")
+            self.note("{q.text()} is unsigned (it has no negative values)")
+        }
+    }
+
+    // ---- types written in the source ---------------------------------------------------------
+
+    // The type a type expression names (names were resolved before; errors about names were
+    // reported then). Reports what types decide: sizes, pointers to `str`/`[]T`, ...
+    public function lowerType(mut self, ty: u32): u32 {
+        if ty == NONE { return ERROR }
+        let t = self.ast.typeExpr(ty)
+        match t.kind {
+            .Unit => return UNIT,
+            .Ref => {
+                let inner = self.lowerType(t.inner)
+                return if self.types.isError(inner) { inner } else { self.types.ref(inner, t.isMut) }
+            }
+            .Ptr => {
+                let inner = self.lowerType(t.inner)
+                if self.types.isError(inner) { return inner }
+                if self.types.isUnsized(inner) {
+                    var q = self.quote(inner)
+                    self.error(t.span, "a pointer to {q.text()} is not supported")
+                    self.help("point to the first element instead, e.g. `*const u8`")
+                    return ERROR
+                }
+                return self.types.ptr(inner, t.isMut)
+            }
+            .Slice => {
+                let inner = self.lowerType(t.inner)
+                if self.types.isError(inner) { return inner }
+                self.requireSized(inner, self.ast.typeExpr(t.inner).span)
+                return self.types.slice(inner)
+            }
+            .Array => {
+                let inner = self.lowerType(t.inner)
+                let n = self.evalLength(t.length)
+                if self.types.isError(inner) || n < 0 { return ERROR }
+                self.requireSized(inner, self.ast.typeExpr(t.inner).span)
+                return self.types.array(inner, n as u64)
+            }
+            .SelfType => {
+                if self.currentSelf != NONE { return self.currentSelf }
+                if self.currentStruct != NONE { return self.structTypes.at(self.currentStruct as usize) }
+                return ERROR
+            }
+            .Optional => {
+                let inner = self.lowerType(t.inner)
+                if self.types.isError(inner) { return inner }
+                self.requireSized(inner, self.ast.typeExpr(t.inner).span)
+                return self.types.optional(inner)
+            }
+            .Result => {
+                let inner = if t.inner != NONE { self.lowerType(t.inner) } else { UNIT }
+                let err = if t.error != NONE { self.lowerType(t.error) } else { self.standardError(t.span) }
+                if self.types.isError(inner) || self.types.isError(err) { return ERROR }
+                if t.inner != NONE { self.requireSized(inner, self.ast.typeExpr(t.inner).span) }
+                if t.error != NONE { self.requireSized(err, self.ast.typeExpr(t.error).span) }
+                return self.types.result(inner, err)
+            }
+            .Fn => {
+                var ps: List[u32] = List.new()
+                for a in self.ast.idsOf(t.args) {
+                    let x = self.lowerType(a)
+                    if self.types.isError(x) { return ERROR }
+                    ps.push(x)
+                }
+                let r = if t.inner != NONE { self.lowerType(t.inner) } else { UNIT }
+                if self.types.isError(r) { return ERROR }
+                if t.isMut && self.ast.str(t.name) != "Send" {
+                    self.error(t.span, "only `+ Send` can follow a function type")
+                    self.help("`function(): i32 + Send` is a function that may go to another thread")
+                }
+                if t.isC {
+                    if t.isMut {
+                        self.error(t.span, "a C function's address is always Send: leave out `+ Send`")
+                    }
+                    var bad = false
+                    for x in ps {
+                        if !self.cType(x, false) { bad = true }
+                    }
+                    if bad || (!self.cType(r, true) && !self.types.isNever(r)) {
+                        self.error(t.span, "a C function's parameters and result must be types C has")
+                        self.help("C types are integers, floats, `bool`, pointers, C function types and `@repr(\"C\")` structs")
+                        return ERROR
+                    }
+                    return self.types.cfn(ps.items(), r)
+                }
+                return self.types.fn(ps.items(), r, t.isMut)
+            }
+            .Named => {}
+        }
+        match self.hir.types.at(ty as usize) {
+            .TypeParam(p) => {
+                let pt = self.paramTypes.at(p as usize)
+                return if pt == NONE { ERROR } else { pt }
+            }
+            .Builtin(b) => return self.types.lookup(builtinTypeName(b)),
+            .Alias(a) => return self.lowerType(self.ast.typeAliases.at(a as usize).target),
+            .SelfType => {
+                if self.currentSelf != NONE { return self.currentSelf }
+                if self.currentStruct != NONE { return self.structTypes.at(self.currentStruct as usize) }
+                return ERROR
+            }
+            .Struct(s) => {
+                if t.args.count == 0 { return self.structTypes.at(s as usize) }
+                let sd = self.ast.structs.at(s as usize)
+                let tn = self.ast.str(t.name)
+                var args: List[u32] = List.new()
+                for a in self.ast.idsOf(t.args) {
+                    let at = self.lowerType(a)
+                    if self.types.isError(at) {
+                        return at
+                    }
+                    self.requireSized(at, self.ast.typeExpr(a).span)
+                    let i = args.len() as u32
+                    if i < sd.typeParams.count {
+                        let pt = self.paramTypes.at((sd.typeParams.start + i) as usize)
+                        let pn = self.ast.str(self.ast.genericParams.at((sd.typeParams.start + i) as usize).name)
+                        var bs = self.boundsOf(pt)
+                        for iface in bs {
+                            var q = self.quote(at)
+                            let message = "{q.text()} does not implement `{self.ifaceName(iface)}`, which `{pn}` needs in `{tn}`"
+                            let span = self.ast.typeExpr(a).span
+                            // a signature: `implement` blocks are not all known yet
+                            if !self.implsKnown {
+                                self.laterBounds.push(LaterBound { t: at, iface, span, message })
+                            } else {
+                                if !self.satisfies(at, iface) { self.reportBound(span, at, iface, message.text()) }
+                            }
+                        }
+                    }
+                    args.push(at)
+                }
+                let inst = self.instance(s, args.items())
+                return inst
+            }
+            _ => return ERROR,
+        }
+    }
+
+    // The `Error` struct of the prelude (`T!` without an error type).
+    public function standardError(mut self, span: Span): u32 {
+        if let sym = self.ast.names.find("Error") {
+            if let item = self.hir.own.get(key(self.hir.prelude, sym)) {
+                if item.kind == ItemKind.Struct { return self.structTypes.at(item.id as usize) }
+            }
+        }
+        self.error(span, "the standard `Error` type is missing")
+        self.note("it is defined in library/prelude.bnl; write the error type yourself: `T!MyError`")
+        return ERROR
+    }
+
+    // `N` in `[N]T` and `[value; N]`: its value, or -1 (an error, reported).
+    public function evalLength(mut self, e: u32): i64 {
+        if e == NONE { return -1 }
+        let saved = self.inConst
+        self.inConst = true
+        let errorsBefore = self.diag.errors
+        var out: i64 = -1
+        if self.constShapeOk(e) {
+            let marks = self.marks()
+            let t = self.check(e, USIZE, true)
+            self.coerce(t, USIZE, self.span(e), "but a length must be `usize`")
+            self.settle(marks)
+            if self.diag.errors == errorsBefore {
+                let v = self.evalConst(e)
+                if v.ok { out = if v.bits > 0x7FFFFFFFFFFFFFFF { 0x7FFFFFFFFFFFFFFF } else { v.bits as i64 } }
+            }
+        }
+        self.inConst = saved
+        return out
+    }
+
+    // Constants are numbers, text, arrays of these, other constants, operators and `as`
+    // (the shape was reported by name resolution; here only the answer is needed).
+    public function constShapeOk(self, e: u32): bool {
+        match self.ast.expr(e).node {
+            .Error | .IntLit(_, _, _, _) | .FloatLit(_, _, _) | .BoolLit(_) | .CharLit(_) | .Name(_) | .StrLit(_) => return true,
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                if repeatValue != NONE { return self.constShapeOk(repeatValue) && self.constShapeOk(repeatCount) }
+                var ok = true
+                for x in self.ast.idsOf(elems) { ok = self.constShapeOk(x) && ok }
+                return ok
+            }
+            .Unary(op, operand) => return self.constShapeOk(operand),
+            .Cast(operand, target) => return self.constShapeOk(operand),
+            .Binary(op, lhs, rhs) => return self.constShapeOk(lhs) && self.constShapeOk(rhs),
+            _ => return false,
+        }
+    }
+}

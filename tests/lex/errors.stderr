@@ -1,0 +1,79 @@
+error: number mixes ASCII and Bangla digits
+ --> tests/lex/errors.bnl:1:9
+  |
+1 | let a = 4২
+  |         ^^
+  = help: write all digits in one script, e.g. `42` or `৪২`
+
+error: invalid suffix `abc` on a number
+ --> tests/lex/errors.bnl:2:11
+  |
+2 | let b = 42abc
+  |           ^^^
+  = help: valid suffixes are i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64
+
+error: expected digits after `0x`
+ --> tests/lex/errors.bnl:3:9
+  |
+3 | let c = 0x
+  |         ^^
+
+error: unexpected character `$` (U+0024)
+ --> tests/lex/errors.bnl:4:9
+  |
+4 | let d = $
+  |         ^
+
+error: character literal must contain exactly one character
+ --> tests/lex/errors.bnl:5:9
+  |
+5 | let e = 'কি'
+  |         ^^^^
+  = help: use double quotes for text: "কি"
+
+error: empty character literal
+ --> tests/lex/errors.bnl:6:9
+  |
+6 | let f = ''
+  |         ^^
+
+error: unknown escape `\q`
+ --> tests/lex/errors.bnl:7:14
+  |
+7 | let g = "bad \q escape"
+  |              ^^
+  = help: valid escapes: \n \t \r \0 \\ \" \' \{ \} \u{...}
+
+error: empty `{}` in string
+ --> tests/lex/errors.bnl:8:16
+  |
+8 | let h = "empty {} braces"
+  |                ^^
+  = help: write `{{}}` for literal braces, or put a value inside: `{name}`
+
+error: unmatched `}` in string
+ --> tests/lex/errors.bnl:9:16
+  |
+9 | let i = "stray } brace"
+  |                ^
+  = help: write `}}` for a literal `}`
+
+error: invalid digit for a base 2 number
+  --> tests/lex/errors.bnl:10:13
+   |
+10 | let j = 0b102
+   |             ^
+
+error: integer suffix `u8` on a float number
+  --> tests/lex/errors.bnl:11:12
+   |
+11 | let k = 1.5u8
+   |            ^^
+
+error: unterminated string
+  --> tests/lex/errors.bnl:12:9
+   |
+12 | let l = "unterminated
+   |         ^ string starts here
+   = help: add a closing `"`
+

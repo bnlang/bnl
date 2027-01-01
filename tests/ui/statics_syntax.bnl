@@ -1,0 +1,7 @@
+// `static` mistakes found while reading the file.
+
+static NO_TYPE = 5
+
+function main() {
+    static INSIDE: u32 = 0
+}

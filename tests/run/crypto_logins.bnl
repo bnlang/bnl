@@ -1,0 +1,89 @@
+// exit: 0
+// What database logins use: SHA-1, MD5 and PBKDF2 against published test vectors (FIPS 180-4,
+// RFC 1321, RFC 7914) and vectors made by another implementation; RSA-OAEP with a public key
+// from PEM (the expected result decrypts with OpenSSL). Each check prints one line, "ok" or
+// what went wrong.
+
+import alloc.list { List }
+import core.encoding { toHex }
+import core.crypto.sha1
+import core.crypto.sha1 { Sha1 }
+import core.crypto.md5
+import core.crypto.md5 { Md5 }
+import core.crypto.pbkdf2
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.keys
+
+function expect(name: &str, got: &[]u8, expected: &str) {
+    let hex = toHex(got)
+    if hex.text() == expected { println("ok    {name}") } else { println("FAIL  {name}: {hex}") }
+}
+
+function main(): ! {
+    var long = string.new()
+    for i in 0..1000 { long.push("a") }
+    let texts = ["", "abc", "message digest", "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"]
+    let sha1s = [
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709", "a9993e364706816aba3e25717850c26c9cd0d89d",
+        "c12252ceda8be8994d5fa0290a47231c1d16aae3", "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+    ]
+    let md5s = [
+        "d41d8cd98f00b204e9800998ecf8427e", "900150983cd24fb0d6963f7d28e17f72",
+        "f96b697d7cb7938d525a2f31aaf161d0", "8215ef0796a20bcaaae116d3876c664a",
+    ]
+    for i in 0..texts.len() {
+        let a = sha1.hash(texts[i].bytes())
+        expect("sha1 \"{texts[i]}\"", &a, sha1s[i])
+        let b = md5.hash(texts[i].bytes())
+        expect("md5 \"{texts[i]}\"", &b, md5s[i])
+    }
+    let a = sha1.hash(long.bytes())
+    expect("sha1 1000 bytes", &a, "291e9a6c66994949b57ba5e650361e98fc36b1ba")
+    let b = md5.hash(long.bytes())
+    expect("md5 1000 bytes", &b, "cabe45dcc9ae5b66ba86600cca6b8ba8")
+
+    // in pieces of every size from 1 to 70
+    for size in 1..71 {
+        var h = Sha1.new()
+        var m = Md5.new()
+        var at: usize = 0
+        while at < long.len() {
+            let end = if at + size < long.len() { at + size } else { long.len() }
+            h.update(&long.bytes()[at..end])
+            m.update(&long.bytes()[at..end])
+            at = end
+        }
+        let x = h.finish()
+        let y = m.finish()
+        if toHex(&x).text() != "291e9a6c66994949b57ba5e650361e98fc36b1ba" || toHex(&y).text() != "cabe45dcc9ae5b66ba86600cca6b8ba8" {
+            println("FAIL  pieces of {size}")
+        }
+    }
+    println("ok    in pieces of 1 to 70 bytes")
+
+    let p = "password".bytes()
+    let s = "salt".bytes()
+    let k1 = pbkdf2.derive(Algorithm.Sha256, p, s, 1, 32)?
+    expect("pbkdf2 sha256 1", k1.items(), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+    let k2 = pbkdf2.derive(Algorithm.Sha256, p, s, 2, 32)?
+    expect("pbkdf2 sha256 2", k2.items(), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+    let k3 = pbkdf2.derive(Algorithm.Sha256, p, s, 4096, 32)?
+    expect("pbkdf2 sha256 4096", k3.items(), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
+    let k4 = pbkdf2.derive(Algorithm.Sha256, "passwd".bytes(), s, 1, 64)?
+    expect("pbkdf2 sha256 64 bytes (RFC 7914)", k4.items(), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+    let k5 = pbkdf2.derive(Algorithm.Sha512, p, s, 2, 70)?
+    expect("pbkdf2 sha512 70 bytes", k5.items(), "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e473e311ad827")
+    pbkdf2.derive(Algorithm.Sha256, p, s, 0, 32) or err { println("ok    0 iterations refused: {err}") }
+
+    let d = hash.digest(Algorithm.Sha1, "abc".bytes())
+    expect("hash.digest Sha1", d.items(), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    let key = keys.rsaPublicKeyFromPem(PUBLIC_KEY)?
+    var seed: [20]u8 = [0; 20]
+    for i in 0..20 { seed[i] = i as u8 }
+    let c = key.encryptOaep(Algorithm.Sha1, "secret password\0".bytes(), &seed)?
+    expect("RSA-OAEP SHA-1, 2048 bits", c.items(), "b483cfde2912d433419bccc8b62d696be4a2ff9380f4f9bc2cf42dc0f3980285173ceeed08bc610b62e67223a04cbcc8eafde660947fa44d0faa74543d658bd7507cc9a48041f1eb7b37fa0b911fe2cf32979b66fe1bae82283986a407d779443e1c952904eb58b616942fc3b1d36f4717ee6d80a6954433d771dddf9c1cc2334e41da0b224896e61af3aecb6697368a384c9e26ae6b62a11ee03a7a5df8c7d16adff31fa7162be172f3a62a144d4063c455c4878268b19da9f980a714c58f039f4d1aba3ae75ae1dfdd7821bea7c19fc460dc3bbfb2b06c8824300b0ce39970f125011f3050f3423d0fc01aaa0dd1e90548c17e13d2a9ba504bc565a63bfa4d")
+    key.encryptOaep(Algorithm.Sha256, &[0; 191], &[0; 32]) or err { println("ok    too long a message refused") }
+}
+
+const PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtikOedo29tR3oVEtat1c\n5b1ZhL0C3uL+Lq/KLqAvPvnLObIcgbPiwq+PSLp+ZabpcCJ2tC5TCNCr6lssQ3CQ\neyogWE3nPPUo6FMKQ3GMfcWwE1cYLbIO0yU9qJQAVTcf16bl3Abvkm4mMkOtQ2QO\nkG7TxqqAd0iMdQ3BvtgJWuNWOQihfD9Rd7bpqDDibo8DNkw7mrDgfQO75uuFicIL\nahPdOK8FOCnuTEjS74s3HbnbwPSlXNAxV4HH+r8/Ka5Q0lQcFRwX+s1mIGpUo/Q5\nOYH/uWvwaCdBdCK8FElqQEXmYNnla8NxXruCc/9eCUOeMU8yaDHagt1gx4/iBVpB\n+QIDAQAB\n-----END PUBLIC KEY-----"

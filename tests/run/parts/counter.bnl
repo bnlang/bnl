@@ -1,0 +1,12 @@
+// A module in several files (used by ../module_parts.bnl): counter.bnl and the files in
+// counter/ share their private items.
+
+public import app.parts.counter.step { Counter }
+
+// Not `public`: counter/step.bnl uses it.
+function start(): i32 { return 10 }
+
+// Reads a private field of Counter (in counter/step.bnl).
+public function value(c: &Counter): i32 {
+    return c.count
+}

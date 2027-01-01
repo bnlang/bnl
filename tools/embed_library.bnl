@@ -1,0 +1,94 @@
+// Writes src/compiler/resolve/library_files.bnl: the files of src/library/ as text constants, so
+// that bnl needs no files next to it. The build runs it when a library file
+// changes; it writes the file only if its content changes.
+//
+//     bnl run tools/embed_library.bnl -- src/library src/compiler/resolve/library_files.bnl
+
+import std.fs
+import std.process
+import alloc.list { List }
+import alloc.sort { sort }
+import core.text
+
+function main(): i32 {
+    let args = process.args()
+    if args.len() != 3 {
+        eprintln("usage: bnl run tools/embed_library.bnl -- LIBRARY_DIR OUTPUT")
+        return 2
+    }
+    let root = args.at(1)
+    var files: List[string] = List.new()
+    collect(root, "", &mut files)
+    var names: List[&str] = List.new()
+    for i in 0..files.len() { names.push(files.items()[i].text()) }
+    sort(names.itemsMut())
+
+    var out = string.from("// Copyright 2026 Mamun and the Bnlang contributors.\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\n// Generated from src/library/ by tools/embed_library.bnl (run by the build): do not edit.\n")
+    out.push("// The library built into bnl: the path of each file under src/library/, and its text.\n\n")
+    out.push("public const LIBRARY_PATHS: [{names.len()}]&str = [\n")
+    for n in names { out.push("    \"{n}\",\n") }
+    out.push("]\n\npublic const LIBRARY_TEXTS: [{names.len()}]&str = [\n")
+    for n in names {
+        var bytes = fs.readBytes("{root}/{n}") or err {
+            eprintln("error: cannot read `{root}/{n}`")
+            return 1
+        }
+        out.push("    \"")
+        for b in bytes { escape(&mut out, b) }
+        out.push("\",\n")
+    }
+    out.push("]\n\n")
+    out.push("// The text of library/<path> (e.g. \"std/fs.bnl\"), or null.\n")
+    out.push("public function libraryFile(path: &str): &str? {{\n")
+    out.push("    for i, p in LIBRARY_PATHS {{\n")
+    out.push("        if p == path {{ return LIBRARY_TEXTS[i] }}\n")
+    out.push("    }}\n")
+    out.push("    return null\n")
+    out.push("}}\n")
+
+    let output = args.at(2)
+    var old = fs.readFile(output) or err { string.new() }
+    if old.text() != out.text() {
+        fs.writeFile(output, out.text()) or err {
+            eprintln("error: cannot write `{output}`")
+            return 1
+        }
+    }
+    return 0
+}
+
+// The .bnl files under `root/rel`, as paths relative to `root`.
+function collect(root: &str, rel: &str, out: &mut List[string]) {
+    let dir = if rel.len() == 0 { string.from(root) } else { "{root}/{rel}" }
+    var entries = fs.listDir(dir.text()) or err { List.new() }
+    for i in 0..entries.len() {
+        let e = entries.items()[i].text()
+        let path = if rel.len() == 0 { string.from(e) } else { "{rel}/{e}" }
+        if text.endsWith(path.text(), ".bnl") {
+            out.push(path)
+        } else if !text.contains(e, ".") {
+            collect(root, path.text(), out)
+        }
+    }
+}
+
+// One byte of a file inside a string literal.
+function escape(out: &mut string, b: u8) {
+    if b == '\\' as u8 {
+        out.push("\\\\")
+    } else if b == '"' as u8 {
+        out.push("\\\"")
+    } else if b == '{' as u8 {
+        out.push("{{{{") // a literal `{` is written `{{`
+    } else if b == '}' as u8 {
+        out.push("}}}}")
+    } else if b == '\n' as u8 {
+        out.push("\\n")
+    } else if b == '\r' as u8 {
+        out.push("\\r")
+    } else if b == '\t' as u8 {
+        out.push("\\t")
+    } else {
+        out.pushByte(b)
+    }
+}

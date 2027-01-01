@@ -1,0 +1,3 @@
+error: cannot open tests/inline/no such file.txt: file not found
+  failed at std/fs.bnl:179 (library)
+  passed up at -e:2

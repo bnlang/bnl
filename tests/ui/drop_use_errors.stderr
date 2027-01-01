@@ -1,0 +1,15 @@
+error: `drop` cannot be called directly
+  --> tests/ui/drop_use_errors.bnl:10:5
+   |
+10 |     f.drop()
+   |     ^^^^^^^^
+   = note: it runs by itself when the value goes away (the end of its block), exactly once
+
+error: cannot move `g.name` out of a value of type `File`, which has a cleanup
+  --> tests/ui/drop_use_errors.bnl:12:13
+   |
+12 |     let n = g.name
+   |             ^^^^^^ moved here
+   = note: its `drop` runs when the value goes away, and needs all of it
+
+bnl0: 2 errors

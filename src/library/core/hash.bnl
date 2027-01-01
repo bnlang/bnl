@@ -1,0 +1,71 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Hash: a number computed from a value, the same for equal values. `Map` uses it to find
+// keys quickly. Numbers, `bool`, `char` and text (`&str`) have it; structs, enums and arrays
+// of such parts get one made by the compiler. Implement it for your own types (hashing
+// their fields with `combine`) to choose which parts count.
+
+public interface Hash {
+    function hash(self): u64
+}
+
+// Mixes a 64-bit number so that nearby inputs give unrelated results (SplitMix64).
+public function mix(value: u64): u64 {
+    var x = value
+    x = (x ^ (x >> 30)).wrappingMul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrappingMul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+// The hash of two hashes, for values made of several parts: combine(hash(a), hash(b)).
+public function combine(a: u64, b: u64): u64 {
+    return mix(a ^ b.wrappingAdd(0x9e3779b97f4a7c15).wrappingAdd(a << 6).wrappingAdd(a >> 2))
+}
+
+// The hash of a number, quickly: one multiplication (by 2^64 / the golden ratio), its high
+// half folded into the low one (Map uses the low bits, and keeps the top 7 too).
+public function hashNumber(value: u64): u64 {
+    let x = value.wrappingMul(0x9e3779b97f4a7c15)
+    return x ^ (x >> 32)
+}
+
+// The hash of some bytes: 8 at a time, then mixed.
+public function hashBytes(bytes: &[]u8): u64 {
+    let n = bytes.len()
+    var h: u64 = 0xcbf29ce484222325 ^ n as u64
+    var i: usize = 0
+    let p = bytes.ptr()
+    unsafe {
+        while i + 8 <= n {
+            // a little-endian word from bytes (one load where the processor allows it)
+            let w = *p.add(i) as u64 | (*p.add(i + 1) as u64) << 8 | (*p.add(i + 2) as u64) << 16 | (*p.add(i + 3) as u64) << 24 |
+                    (*p.add(i + 4) as u64) << 32 | (*p.add(i + 5) as u64) << 40 | (*p.add(i + 6) as u64) << 48 | (*p.add(i + 7) as u64) << 56
+            h = (h ^ w).wrappingMul(0x100000001b3)
+            h ^= h >> 29
+            i += 8
+        }
+    }
+    var last: u64 = 0
+    var shift: u64 = 0
+    while i < n {
+        unsafe { last |= (*p.add(i) as u64) << shift }
+        shift += 8
+        i += 1
+    }
+    return mix(h ^ last)
+}
+
+implement Hash for str { function hash(self): u64 { return hashBytes(self.bytes()) } }
+implement Hash for bool { function hash(self): u64 { return hashNumber(if *self { 1 } else { 0 }) } }
+implement Hash for char { function hash(self): u64 { return hashNumber(*self as u32 as u64) } }
+implement Hash for i8 { function hash(self): u64 { return hashNumber(*self as i64 as u64) } }
+implement Hash for i16 { function hash(self): u64 { return hashNumber(*self as i64 as u64) } }
+implement Hash for i32 { function hash(self): u64 { return hashNumber(*self as i64 as u64) } }
+implement Hash for i64 { function hash(self): u64 { return hashNumber(*self as u64) } }
+implement Hash for isize { function hash(self): u64 { return hashNumber(*self as u64) } }
+implement Hash for u8 { function hash(self): u64 { return hashNumber(*self as u64) } }
+implement Hash for u16 { function hash(self): u64 { return hashNumber(*self as u64) } }
+implement Hash for u32 { function hash(self): u64 { return hashNumber(*self as u64) } }
+implement Hash for u64 { function hash(self): u64 { return hashNumber(*self) } }
+implement Hash for usize { function hash(self): u64 { return hashNumber(*self as u64) } }

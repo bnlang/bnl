@@ -1,0 +1,43 @@
+// arch: !wasm32 (needs threads: not in WebAssembly)
+// exit: 0
+// ধাপ ৬ছ: থ্রেড — বাংলা কীওয়ার্ডে
+আমদানি alloc.list { List }
+আমদানি std.thread
+আমদানি std.thread { Thread }
+আমদানি std.sync { Mutex, Receiver }
+
+ফাংশন যোগফল(শুরু: i64, শেষ: i64): i64 {
+    চলক মোট: i64 = 0
+    প্রতি i মধ্যে শুরু..শেষ { মোট += i }
+    ফেরত মোট
+}
+
+ফাংশন main() {
+    চলক কর্মীরা: List[Thread[i64]] = List.new()
+    প্রতি k মধ্যে 0..4 {
+        ধরি থেকে = k যেমন i64 * 1000
+        কর্মীরা.push(thread.spawn(সরান () => যোগফল(থেকে, থেকে + 1000)))
+    }
+    চলক মোট: i64 = 0
+    যতক্ষণ ধরি কর্মী = কর্মীরা.pop() { মোট += কর্মী.join() }
+    লাইনলিখুন("মোট {মোট}")
+
+    ধরি গণনা = Mutex.new(0)
+    চলক সবাই: List[Thread[()]] = List.new()
+    প্রতি k মধ্যে 0..4 {
+        ধরি নিজের = গণনা.share()
+        সবাই.push(thread.spawn(সরান () => {
+            চলক g = নিজের.lock()
+            *g.getMut() += 1
+        }))
+    }
+    যতক্ষণ ধরি কর্মী = সবাই.pop() { কর্মী.join() }
+    ধরি ফল = গণনা.lock()
+    লাইনলিখুন("গণনা {*ফল.get()}")
+
+    ধরি বার্তা: Receiver[string] = Receiver.new()
+    ধরি পাঠক = বার্তা.sender()
+    ধরি পাঠানো = thread.spawn(সরান () => { পাঠক.send(string.from("নমস্কার")) })
+    যদি ধরি m = বার্তা.receive() { লাইনলিখুন(m.text()) }
+    পাঠানো.join()
+}

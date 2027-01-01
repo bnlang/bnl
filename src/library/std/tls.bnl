@@ -1,0 +1,416 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// TLS 1.3 over TCP: an encrypted, checked connection (what https:// uses). The handshake
+// is done by core.tls; this puts it on a TcpStream and gives a Reader and Writer.
+//
+//     import std.tls
+//     let config = tls.Config.new()                        // the system's roots; keep and reuse
+//     var s = tls.connect("example.com:443", &config)?  // checks the certificate
+//     writeText(&mut s, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")?
+//     let n = s.read(&mut buffer)?
+//     s.close()                                            // close_notify, then the TCP close
+//
+// A server: a ServerConfig with the certificate chain and private key (PEM files), then
+// tls.accept for each connection (http.Server.bindTls does this for HTTPS):
+//
+//     let config = tls.ServerConfig.load("fullchain.pem", "privkey.pem")?
+//     var listener = TcpListener.bind("0.0.0.0:443")?
+//     var s = tls.accept(listener.accept()?, &config)?
+//     // later, renewed certificates (connections from then on use them):
+//     config.reload("fullchain.pem", "privkey.pem")?
+
+import alloc.list { List }
+import core.io { Reader, Writer }
+import core.text
+import core.tls { Connection, Identity, ClientAuth }
+import core.x509 { Certificate, Pool }
+import std.sync { Mutex }
+import std.fs
+import std.net { TcpStream, AsyncTcpStream }
+import std.time { Duration }
+import std.time
+import std.random
+import std.certs
+
+// How connections are made. Make it once and use it for many connections (reading the
+// system's roots takes a few milliseconds).
+public struct Config {
+    public roots: Pool           // the certificates trusted to sign servers' certificates
+    public alpn: List[string]    // protocols to offer, e.g. "http/1.1" (none at first)
+    public timeout: Duration     // for connecting, and for each read and write
+    public verify: bool          // false only for tests: then any certificate is accepted
+
+    // The system's roots (std.certs.roots()), no ALPN, a 30 second timeout.
+    public function new(): Config {
+        return Config { roots: certs.roots(), alpn: List.new(), timeout: Duration.seconds(30), verify: true }
+    }
+
+    // Trusting only `roots` (a private CA, a test).
+    public function withRoots(roots: Pool): Config {
+        return Config { roots: roots, alpn: List.new(), timeout: Duration.seconds(30), verify: true }
+    }
+}
+
+// Connects to "host:port" and does the TLS handshake for `host`.
+public function connect(address: &str, config: &Config): TlsStream! {
+    var host = string.new()
+    var colon: usize = 0
+    if let at = text.findLast(address, ":") { colon = at }
+    if colon == 0 { return error(Error.of(ErrorKind.InvalidInput, "an address needs a port: {address}")) }
+    host.push(&address[0..colon])
+    var conn = TcpStream.connectTimeout(address, config.timeout)?
+    return wrap(conn, host.text(), config)?
+}
+
+// Does the TLS handshake for `host` on a connection already made.
+public function wrap(conn: TcpStream, host: &str, config: &Config): TlsStream! {
+    var c = conn
+    c.setReadTimeout(config.timeout)
+    c.setWriteTimeout(config.timeout)
+    var alpn: List[&str] = List.new()
+    for p in config.alpn.iter() { alpn.push(p.text()) }
+    let random = random.bytes(96)
+    var engine = Connection.new(host, alpn.items(), config.verify, time.utcNow().toUnix(), random.items())?
+    var stream = TlsStream { conn: c, engine: engine, closed: false }
+    stream.handshake(&config.roots, "the server")?
+    return stream
+}
+
+// What a TLS server shows and asks. Make it once; `share()` gives another handle to the
+// same settings (for another thread): `reload` and the other changes are seen by all.
+public struct ServerConfig {
+    settings: Mutex[ServerSettings]
+
+    // With one certificate chain and its key.
+    public function new(identity: Identity): ServerConfig {
+        var ids: List[Identity] = List.new()
+        ids.push(identity)
+        return ServerConfig {
+            settings: Mutex.new(ServerSettings {
+                identities: ids, alpn: List.new(), clientAuth: ClientAuth.None, clientRoots: Pool.new(),
+                timeout: Duration.seconds(30),
+            }),
+        }
+    }
+
+    // From PEM files: the certificate chain (its own first: Let's Encrypt's fullchain.pem)
+    // and the private key (privkey.pem). Fails if the key is not the certificate's.
+    public function load(chainFile: &str, keyFile: &str): ServerConfig! {
+        return ServerConfig.new(loadIdentity(chainFile, keyFile)?)
+    }
+
+    public function share(self): ServerConfig { return ServerConfig { settings: self.settings.share() } }
+
+    // Another certificate (another site on the same address): the one whose name the
+    // client asks for (SNI) is shown; the first if none fits.
+    public function add(self, identity: Identity) {
+        var g = self.settings.lock()
+        g.getMut().identities.push(identity)
+    }
+
+    // Loads the files again (renewed certificates) and uses them, in place of all the
+    // identities, for new connections. On a failure the old ones stay.
+    public function reload(self, chainFile: &str, keyFile: &str): ! {
+        let id = loadIdentity(chainFile, keyFile)?
+        var g = self.settings.lock()
+        g.getMut().identities.clear()
+        g.getMut().identities.push(id)
+    }
+
+    // The application protocols answered by ALPN, preferred first ("h2", "http/1.1").
+    public function addAlpn(self, protocol: &str) {
+        var g = self.settings.lock()
+        for p in g.get().alpn.iter() {
+            if p.text() == protocol { return }
+        }
+        g.getMut().alpn.push(string.from(protocol))
+    }
+
+    // Asks clients for certificates, checked against `roots` (ClientAuth.Request: those
+    // without one are let in; Require: they are refused). TlsStream.peerCertificates()
+    // then has the client's.
+    public function askClients(self, mode: ClientAuth, roots: Pool) {
+        var g = self.settings.lock()
+        g.getMut().clientAuth = mode
+        g.getMut().clientRoots = roots
+    }
+
+    // How long the handshake and each read and write may take.
+    public function setTimeout(self, timeout: Duration) {
+        var g = self.settings.lock()
+        g.getMut().timeout = timeout
+    }
+}
+
+struct ServerSettings {
+    identities: List[Identity]
+    alpn: List[string]
+    clientAuth: ClientAuth
+    clientRoots: Pool
+    timeout: Duration
+}
+
+// A certificate chain and its private key from PEM files.
+public function loadIdentity(chainFile: &str, keyFile: &str): Identity! {
+    let chain = fs.readFile(chainFile)?
+    let key = fs.readFile(keyFile)?
+    return Identity.fromPem(chain.text(), key.text()) or err {
+        return error(Error.of(err.kind, "{chainFile}, {keyFile}: {err.message}"))
+    }
+}
+
+// Does the server's side of the TLS handshake on a connection a listener accepted.
+public function accept(conn: TcpStream, config: &ServerConfig): TlsStream! {
+    var c = conn
+    var roots = Pool.new()
+    var engine = {
+        let g = config.settings.lock()
+        let s = g.get()
+        c.setReadTimeout(s.timeout)
+        c.setWriteTimeout(s.timeout)
+        var alpn: List[&str] = List.new()
+        for p in s.alpn.iter() { alpn.push(p.text()) }
+        if s.clientAuth != ClientAuth.None {
+            for r in s.clientRoots {
+                let again = Certificate.fromDer(r.der()) or err { continue }
+                roots.add(again)
+            }
+        }
+        let random = random.bytes(128)
+        Connection.server(s.identities.items(), alpn.items(), s.clientAuth, time.utcNow().toUnix(), random.items())?
+    }
+    var stream = TlsStream { conn: c, engine: engine, closed: false }
+    stream.handshake(&roots, "the client")?
+    return stream
+}
+
+// An encrypted connection: a Reader and a Writer.
+public struct TlsStream {
+    conn: TcpStream
+    engine: Connection
+    closed: bool
+
+    // The protocol chosen by ALPN ("" if none).
+    public function alpn(self): &str { return self.engine.alpn.text() }
+
+    // "TLS_AES_128_GCM_SHA256", ...
+    public function cipherSuite(self): &str { return self.engine.cipherSuite() }
+
+    // "TLS 1.3" or "TLS 1.2".
+    public function version(self): &str { return self.engine.version() }
+
+    // The peer's certificates, its own first (on a server: the client's, if it was asked
+    // and sent one).
+    public function peerCertificates(self): &[]Certificate { return self.engine.peerCertificates() }
+
+    // On a server: the name the client asked for (SNI; "" if none).
+    public function serverName(self): &str { return self.engine.serverName() }
+
+    // The TCP connection under it (for timeouts, addresses).
+    public function tcp(mut self): &mut TcpStream { return &mut self.conn }
+
+    // Whether decrypted bytes are waiting to be read (a read gives them without waiting).
+    public function buffered(self): bool { return self.engine.plainLen() > 0 }
+
+    // Says goodbye (close_notify) and closes the connection.
+    public function close(mut self) {
+        if self.closed { return }
+        self.closed = true
+        self.engine.close()
+        self.send() or err {}
+        self.conn.close()
+    }
+
+    function handshake(mut self, roots: &Pool, peer: &str): ! {
+        self.send()?
+        var buffer: [16384]u8 = [0; 16384]
+        while !self.engine.isConnected() {
+            let n = self.conn.read(&mut buffer) or err {
+                if err.is(ErrorKind.ConnectionReset) || err.is(ErrorKind.ConnectionAborted) {
+                    return error(Error.of(ErrorKind.ConnectionAborted, "{peer} closed the connection during the TLS handshake"))
+                }
+                return error(err)
+            }
+            if n == 0 {
+                return error(Error.of(ErrorKind.ConnectionAborted, "{peer} closed the connection during the TLS handshake"))
+            }
+            let result = self.engine.receive(&buffer[0..n], roots)
+            self.send() or err {}
+            result?
+        }
+    }
+
+    // Sends what the engine has for the peer.
+    function send(mut self): ! {
+        if !self.engine.hasOutput() { return }
+        let out = self.engine.takeOutput()
+        var at: usize = 0
+        while at < out.len() {
+            let n = self.conn.write(&out.items()[at..])?
+            if n == 0 { return error(Error.of(ErrorKind.BrokenPipe, "the connection closed while sending")) }
+            at += n
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+implement Reader for TlsStream {
+    // Decrypted bytes; 0 at the end (the server's close_notify, or the connection closed
+    // between records).
+    function read(mut self, buffer: &mut []u8): usize! {
+        if buffer.len() == 0 { return 0 }
+        var raw: [16384]u8 = [0; 16384]
+        while self.engine.plainLen() == 0 {
+            if self.engine.isPeerClosed() || self.closed { return 0 }
+            let n = self.conn.read(&mut raw)?
+            if n == 0 { return 0 }
+            let result = self.engine.receive(&raw[0..n], &Pool.new())
+            self.send() or err {} // a KeyUpdate answer, or an alert
+            result?
+        }
+        return self.engine.takePlain(buffer)
+    }
+}
+
+implement Writer for TlsStream {
+    function write(mut self, data: &[]u8): usize! {
+        self.engine.write(data)?
+        self.send()?
+        return data.len()
+    }
+
+    function flush(mut self): ! { self.send()? }
+}
+
+// ---- async TLS (for async functions, with std.task) ---------------------------------------
+
+// Connects to "host:port" with TLS, for async functions (other tasks run while it waits).
+// No time limit of its own: use `task.timeout(...)`.
+public async function connectAsync(address: &str, config: &Config): AsyncTlsStream! {
+    var host = string.new()
+    var colon: usize = 0
+    if let at = text.findLast(address, ":") { colon = at }
+    if colon == 0 { return error(Error.of(ErrorKind.InvalidInput, "an address needs a port: {address}")) }
+    host.push(&address[0..colon])
+    let conn = await AsyncTcpStream.connect(address)?
+    return await wrapAsync(conn, host.text(), config)?
+}
+
+// TLS over a connection made already (the client side).
+public async function wrapAsync(conn: AsyncTcpStream, host: &str, config: &Config): AsyncTlsStream! {
+    var alpn: List[&str] = List.new()
+    for p in config.alpn.iter() { alpn.push(p.text()) }
+    let random = random.bytes(96)
+    var engine = Connection.new(host, alpn.items(), config.verify, time.utcNow().toUnix(), random.items())?
+    var stream = AsyncTlsStream { conn: conn, engine: engine, closed: false }
+    await stream.handshake(&config.roots, "the server")?
+    return stream
+}
+
+// The server side of TLS over a connection `AsyncTcpListener.accept` gave.
+public async function acceptAsync(conn: AsyncTcpStream, config: &ServerConfig): AsyncTlsStream! {
+    var roots = Pool.new()
+    var engine = {
+        let g = config.settings.lock()
+        let s = g.get()
+        var alpn: List[&str] = List.new()
+        for p in s.alpn.iter() { alpn.push(p.text()) }
+        if s.clientAuth != ClientAuth.None {
+            for r in s.clientRoots {
+                let again = Certificate.fromDer(r.der()) or err { continue }
+                roots.add(again)
+            }
+        }
+        let random = random.bytes(128)
+        Connection.server(s.identities.items(), alpn.items(), s.clientAuth, time.utcNow().toUnix(), random.items())?
+    }
+    var stream = AsyncTlsStream { conn: conn, engine: engine, closed: false }
+    await stream.handshake(&roots, "the client")?
+    return stream
+}
+
+// A TLS connection for async functions (see TlsStream).
+public struct AsyncTlsStream {
+    conn: AsyncTcpStream
+    engine: Connection
+    closed: bool
+
+    public function alpn(self): &str { return self.engine.alpn.text() }
+    public function cipherSuite(self): &str { return self.engine.cipherSuite() }
+    public function version(self): &str { return self.engine.version() }
+    public function peerCertificates(self): &[]Certificate { return self.engine.peerCertificates() }
+    public function serverName(self): &str { return self.engine.serverName() }
+    public function tcp(mut self): &mut AsyncTcpStream { return &mut self.conn }
+
+    // Reads what has come (at least 1 byte); 0: the other side closed.
+    public async function read(mut self, buffer: &mut []u8): usize! {
+        if buffer.len() == 0 { return 0 }
+        var raw: [16384]u8 = [0; 16384]
+        while self.engine.plainLen() == 0 {
+            if self.engine.isPeerClosed() || self.closed { return 0 }
+            let n = await self.conn.read(&mut raw)?
+            if n == 0 { return 0 }
+            let result = self.engine.receive(&raw[0..n], &Pool.new())
+            await self.send() or err {} // a KeyUpdate answer, or an alert
+            result?
+        }
+        return self.engine.takePlain(buffer)
+    }
+
+    // Reads until the other side closes (InvalidData past `limit` bytes).
+    public async function readToEnd(mut self, limit: usize): List[u8]! {
+        var out: List[u8] = List.new()
+        var buffer: [16384]u8 = [0; 16384]
+        for {
+            let n = await self.read(&mut buffer)?
+            if n == 0 { return out }
+            if out.len() + n > limit { return error(Error.of(ErrorKind.InvalidData, "more than {limit} bytes came")) }
+            out.pushAll(&buffer[0..n])
+        }
+    }
+
+    // Writes all of `data`.
+    public async function writeAll(mut self, data: &[]u8): ! {
+        self.engine.write(data)?
+        await self.send()?
+    }
+
+    // Says goodbye (close_notify) and closes the connection.
+    public async function close(mut self) {
+        if self.closed { return }
+        self.closed = true
+        self.engine.close()
+        await self.send() or err {}
+        self.conn.close()
+    }
+
+    async function handshake(mut self, roots: &Pool, peer: &str): ! {
+        await self.send()?
+        var buffer: [16384]u8 = [0; 16384]
+        while !self.engine.isConnected() {
+            let n = await self.conn.read(&mut buffer) or err {
+                if err.is(ErrorKind.ConnectionReset) || err.is(ErrorKind.ConnectionAborted) {
+                    return error(Error.of(ErrorKind.ConnectionAborted, "{peer} closed the connection during the TLS handshake"))
+                }
+                return error(err)
+            }
+            if n == 0 {
+                return error(Error.of(ErrorKind.ConnectionAborted, "{peer} closed the connection during the TLS handshake"))
+            }
+            let result = self.engine.receive(&buffer[0..n], roots)
+            await self.send() or err {}
+            result?
+        }
+    }
+
+    async function send(mut self): ! {
+        if !self.engine.hasOutput() { return }
+        let out = self.engine.takeOutput()
+        await self.conn.writeAll(out.items())?
+    }
+
+    // Dropped without `close`: the connection is closed (without a goodbye).
+    function drop(mut self) { self.conn.close() }
+}

@@ -1,0 +1,114 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// ARM Cortex-M processors (microcontrollers; `--target thumbv7em-none`): the processor's own
+// instructions, its timer (SysTick) and its interrupt controller (NVIC). These are the same
+// on every Cortex-M chip. The chip's own hardware (GPIO pins, serial ports, ...) is at the
+// addresses its reference manual gives: use `volatileRead` / `volatileWrite` (core.mem).
+//
+//     import core.cortexm
+//
+//     @interrupt("SysTick")
+//     function tick() { ... }          // called by the hardware, every 100 ms below
+//
+//     function main() {
+//         cortexm.startSysTick(2_500_000) // 25 MHz / 10
+//         for { cortexm.waitForInterrupt() }
+//     }
+
+import core.mem { volatileRead, volatileWrite }
+
+// In the start code (bnl's assembly for Cortex-M).
+@os("none")
+extern "C" function bnl_wait_for_interrupt()
+@os("none")
+extern "C" function bnl_enable_interrupts()
+@os("none")
+extern "C" function bnl_disable_interrupts()
+@os("none")
+extern "C" function bnl_barrier()
+
+// Sleeps until an interrupt comes (WFI); its `@interrupt` function runs first.
+@os("none")
+public function waitForInterrupt() {
+    unsafe { bnl_wait_for_interrupt() }
+}
+
+// Lets interrupts through (they are, when the program starts).
+@os("none")
+public function enableInterrupts() {
+    unsafe { bnl_enable_interrupts() }
+}
+
+// Holds interrupts back until `enableInterrupts`: for work an interrupt handler must not
+// see half done.
+@os("none")
+public function disableInterrupts() {
+    unsafe { bnl_disable_interrupts() }
+}
+
+// Waits until every memory access before it has finished (DSB, ISB): after changing how the
+// hardware is set up, before relying on it.
+@os("none")
+public function barrier() {
+    unsafe { bnl_barrier() }
+}
+
+// ---- SysTick: the processor's timer ----
+
+@os("none")
+const SYST_CSR: usize = 0xE000E010 // control and status
+@os("none")
+const SYST_RVR: usize = 0xE000E014 // reload value
+@os("none")
+const SYST_CVR: usize = 0xE000E018 // current value
+
+// Starts SysTick: every `ticks` cycles of the processor's clock (at most 16777216), the
+// `@interrupt("SysTick")` function runs.
+@os("none")
+public function startSysTick(ticks: u32) {
+    if ticks == 0 || ticks > 0x1000000 { panic("startSysTick: ticks must be 1 to 16777216") }
+    unsafe {
+        volatileWrite(SYST_RVR as *mut u32, ticks - 1)
+        volatileWrite(SYST_CVR as *mut u32, 0)
+        volatileWrite(SYST_CSR as *mut u32, 7) // on, with its interrupt, at the processor's clock
+    }
+}
+
+@os("none")
+public function stopSysTick() {
+    unsafe { volatileWrite(SYST_CSR as *mut u32, 0) }
+}
+
+// Has SysTick reached 0 since the last time this was asked? (For waiting without an
+// interrupt function: `startSysTick`, then this in a loop.)
+@os("none")
+public function sysTickPassed(): bool {
+    unsafe { return volatileRead(SYST_CSR as *const u32) & 0x10000 != 0 }
+}
+
+// ---- NVIC: the chip's interrupts (IRQ0, IRQ1, ...) ----
+
+@os("none")
+const NVIC_ISER: usize = 0xE000E100 // set enable: one bit per interrupt
+@os("none")
+const NVIC_ICER: usize = 0xE000E180 // clear enable
+@os("none")
+const NVIC_ISPR: usize = 0xE000E200 // set pending
+
+// Lets the chip's interrupt `irq` through to its `@interrupt("IRQn")` function.
+@os("none")
+public function enableIrq(irq: u32) {
+    unsafe { volatileWrite((NVIC_ISER + 4 * (irq / 32) as usize) as *mut u32, (1 as u32) << (irq % 32)) }
+}
+
+@os("none")
+public function disableIrq(irq: u32) {
+    unsafe { volatileWrite((NVIC_ICER + 4 * (irq / 32) as usize) as *mut u32, (1 as u32) << (irq % 32)) }
+}
+
+// Makes interrupt `irq` happen, as if the hardware had asked for it (for testing a handler).
+@os("none")
+public function triggerIrq(irq: u32) {
+    unsafe { volatileWrite((NVIC_ISPR + 4 * (irq / 32) as usize) as *mut u32, (1 as u32) << (irq % 32)) }
+}

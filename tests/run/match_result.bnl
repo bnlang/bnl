@@ -1,0 +1,46 @@
+// exit: 0
+// `match` on a value that may fail: `.Ok(value)`, `.Error(err)`, inner patterns and `if`.
+enum Bad { Empty, TooLong(i32) }
+function digit(c: char): i32! {
+    if c < '0' || c > '9' { return error("not a digit: {c}") }
+    return (c as u8 - '0' as u8) as i32
+}
+function typed(s: &str): string!Bad {
+    if s.len() == 0 { return error(Bad.Empty) }
+    if s.len() > 3 { return error(Bad.TooLong(s.len() as i32)) }
+    return string.from(s)
+}
+function save(ok: bool): ! {
+    if !ok { return error("disk full") }
+}
+function main() {
+    for c in ['7', 'x'] {
+        match digit(c) {
+            .Ok(d) => println("digit {d}"),
+            .Error(e) => println("bad: {e.message}"),
+        }
+    }
+    for s in ["ab", "", "abcdef"] {
+        let text = match typed(s) {
+            .Ok(t) => t,
+            .Error(Bad.Empty) => string.from("(empty)"),
+            .Error(Bad.TooLong(n)) => string.from("(too long: {n})"),
+        }
+        println(text)
+    }
+    match save(false) {
+        .Ok => println("saved"),
+        .Error(e) => println("not saved: {e}"),
+    }
+    let r = digit('5')
+    match r {
+        .Ok(d) if d > 3 => println("big {d}"),
+        .Ok(d) => println("small {d}"),
+        .Error(_) => println("none"),
+    }
+    let n = match digit('q') {
+        .Ok(d) => d,
+        other => -1,
+    }
+    println("n {n}")
+}

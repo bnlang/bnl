@@ -1,0 +1,59 @@
+subject CN=example.test, O=Bnlang Test, C=BD
+issuer CN=Test Intermediate, O=Bnlang Test, C=BD
+common name true version 3 serial 03eb
+valid 1735689600 .. 2051222400 now true
+key true 65 bytes, ca false
+  dns example.test
+  dns *.wild.test
+  example.test -> true
+  EXAMPLE.test. -> true
+  a.wild.test -> true
+  wild.test -> false
+  a.b.wild.test -> false
+  127.0.0.1 -> true
+  ::1 -> true
+  [::1] -> true
+  0:0:0:0:0:0:0:1 -> true
+  127.0.0.2 -> false
+  other.test -> false
+  .wild.test -> false
+intermediate: ca true path length 0 key true signed by root true
+leaf signed by intermediate true, by root false
+fingerprint 64 hex digits
+pem round trip true
+broken: DER: an element goes past the end
+cut: DER: an element goes past the end
+no pem: no CERTIFICATE in the PEM text
+open block: PEM: a CERTIFICATE block is not closed
+leaf: ok
+wildcard: ok
+IP address: ok
+IPv6 address: ok
+no host check: ok
+other name: the certificate is for example.test, *.wild.test, not other.test
+two labels under a wildcard: the certificate is for example.test, *.wild.test, not a.b.wild.test
+other IP: the certificate is for example.test, *.wild.test, not 10.0.0.1
+no names: the certificate is for no names, not noname.test
+expired: the certificate expired on 2021-01-01
+not yet valid: the certificate is not valid until 2034-01-01
+no intermediate: the certificate's issuer (CN=Test Intermediate, O=Bnlang Test, C=BD) is not trusted
+no root: the certificate's issuer (CN=Test Intermediate, O=Bnlang Test, C=BD) is not trusted
+intermediate as root: ok
+client certificate: the certificate is not for servers
+unknown critical extension: the certificate has a critical extension Bnlang does not know (1.3.6.1.4.1.99999.1)
+signed with RSA-PSS: ok
+signed with SHA-1: a certificate (CN=sha1.test, O=Bnlang Test, C=BD) is signed with a weak hash (SHA-1 or MD5)
+issuer not a CA: an intermediate certificate (CN=Not A CA, O=Bnlang Test, C=BD) is not a CA
+path length: an intermediate certificate (CN=Test Intermediate, O=Bnlang Test, C=BD) allows fewer CAs below it
+name constraints: permitted: ok
+name constraints: outside: an intermediate certificate (CN=Constrained CA, O=Bnlang Test, C=BD) does not allow the names of the certificate
+name constraints: excluded: an intermediate certificate (CN=Constrained CA, O=Bnlang Test, C=BD) does not allow the names of the certificate
+impostor first: ok
+impostor only: the signature on a certificate (CN=example.test, O=Bnlang Test, C=BD) is not valid
+P-521 root: ok
+self-signed, trusted: ok
+self-signed, not trusted: the certificate's issuer (CN=self.test, O=Bnlang Test, C=BD) is not trusted
+changed signature: the signature on a certificate (CN=example.test, O=Bnlang Test, C=BD) is not valid
+as a client: an intermediate certificate (CN=Test Intermediate, O=Bnlang Test, C=BD) is not for clients
+mozilla: 113 of 113 read, 110 self-signatures checked (the rest are SHA-1), 74 RSA, 39 EC
+system roots: true

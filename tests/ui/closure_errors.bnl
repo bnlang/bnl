@@ -1,0 +1,18 @@
+// What closures may and may not do with the variables they use.
+function adder(n: i32): function(i32): i32 {
+    return (x) => x + n
+}
+
+function main() {
+    var count = 0
+    let inc = () => { count += 1 }
+    println("{count}")
+    inc()
+    let s = string.from("a")
+    let keep = move () => s.len()
+    println(s.text())
+    let t = string.from("b")
+    let take = () => {
+        let u = t
+    }
+}

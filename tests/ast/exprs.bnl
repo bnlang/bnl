@@ -1,0 +1,40 @@
+// Expressions: precedence, casts, literals, struct values, indexing, match, errors, text.
+
+function main() {
+    let a = 1 + 2 * 3 - 4 / 2 % 3
+    let b = x < y && y <= z || !done
+    let c = a & b | c ^ d << 2 >> 1
+    let d = -x as u8 + y as i64
+    var e = &mut v
+    e = *p
+    total += 1_000u32
+    bits <<= 2
+    let f = 1.5e3f32 + ৪২ + 0xFF + 'ক' + '\n' + true
+    let p = Point { x: 1, y }
+    let q = geometry.Point { x: 0, y: 0 }
+    let s = Self { x: 1 }
+    let r = items[0] + items[1..] + items[..n] + items[a..=b] + items[..]
+    let g = max[i32, u8](1, 2)
+    let arr = [1, 2, 3,]
+    let zeros = [0; 16]
+    let none = null
+    let t = "plain \"quoted\" \\ \n"
+    let raw = r"raw {not a value}"
+    let msg = "x = {x}, sum = {a + b}, {{literal}} \u{0985} {"inner {y}"}"
+    let color = .Red
+    let v = read()? or err { return 1 }
+    let w = parse(text).or(0)
+    unsafe { *ptr = 1 }
+    return error("bad")
+    return match shape {
+        .Circle(r) if r > 1.0 => r
+        Shape.Rect(w, _) | .Empty => 0
+        Self.Empty => 1
+        1..=9 | -5..0 => 2
+        'a' => 3
+        "text" => 4
+        LIMIT => 5
+        name => 6
+        _ => 7
+    }
+}

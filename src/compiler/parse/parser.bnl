@@ -1,0 +1,262 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The parser: tokens -> syntax tree. English and Bangla keywords are the same token kinds.
+// The Parser's functions are in parser/: items, statements, expressions.
+
+import alloc.list { List }
+import app.basic.diagnostics { Diagnostics }
+import app.basic.utf8 { decode, view, isIdentStart, isIdentContinue, normalizeIdentifier }
+import app.lex.token { Token, TokenKind, Keywords, BANGLA, INTERPOLATED, isReservedKeyword, isKeyword, keywordIndex, attributeIndex, attributeEnglish }
+import app.lex.lexer { Lexer, unescape }
+import app.ast.ast { Ast, Word, WORD_OR, WORD_ATTRIBUTE, TypeAliasDecl, parseFormat, Module, Span, Range, NONE, join, emptyRange, namedType, newLocal, newPattern,
+                     TypeKind, TypeExpr, ExprNode, Expr, StmtNode, Stmt, UnaryOp, BinaryOp, LocalVar,
+                     Pattern, PatternKind, MatchArm, FieldInit, Attribute, Param, SelfKind,
+                     GenericParam, FunctionDecl, FieldDecl, VariantDecl, StructDecl, InterfaceDecl,
+                     ImplDecl, ImportItem, ImportDecl, ConstDecl, CLOSURE_NONE, CLOSURE_ARROW, CLOSURE_FULL }
+import app.parse.parser.items
+import app.parse.parser.statements
+import app.parse.parser.expressions
+
+@os("windows")
+@link("ucrtbase") // the C runtime that is part of Windows 10 and 11
+extern "C" function strtod(text: *const u8, end: *mut *mut u8): f64
+
+@os("macos") // from libSystem
+extern "C" function strtod(text: *const u8, end: *mut *mut u8): f64
+
+@os("linux")
+@link("c.so.6") // the system's C library (bnl on Linux loads it anyway: LLVM uses it)
+extern "C" function strtod(text: *const u8, end: *mut *mut u8): f64
+
+// Binary operator precedence; higher binds tighter. 0 = not a binary operator.
+function precedence(k: TokenKind): i32 {
+    return match k {
+        .PipePipe => 1,
+        .AmpAmp => 2,
+        .EqEq | .BangEq | .Lt | .LtEq | .Gt | .GtEq => 3,
+        .Pipe => 4,
+        .Caret => 5,
+        .Amp => 6,
+        .Shl | .Shr => 7,
+        .Plus | .Minus => 8,
+        .Star | .Slash | .Percent => 9,
+        _ => 0,
+    }
+}
+
+function binaryOp(k: TokenKind): BinaryOp {
+    return match k {
+        .PipePipe => BinaryOp.Or,
+        .AmpAmp => BinaryOp.And,
+        .EqEq => BinaryOp.Eq,
+        .BangEq => BinaryOp.Ne,
+        .Lt => BinaryOp.Lt,
+        .LtEq => BinaryOp.Le,
+        .Gt => BinaryOp.Gt,
+        .GtEq => BinaryOp.Ge,
+        .Pipe => BinaryOp.BitOr,
+        .Caret => BinaryOp.BitXor,
+        .Amp => BinaryOp.BitAnd,
+        .Shl => BinaryOp.Shl,
+        .Shr => BinaryOp.Shr,
+        .Plus => BinaryOp.Add,
+        .Minus => BinaryOp.Sub,
+        .Star => BinaryOp.Mul,
+        .Slash => BinaryOp.Div,
+        .Percent => BinaryOp.Rem,
+        _ => BinaryOp.None,
+    }
+}
+
+// `=` and compound assignments, or null.
+function assignOp(k: TokenKind): BinaryOp? {
+    return match k {
+        .Eq => BinaryOp.None,
+        .PlusEq => BinaryOp.Add,
+        .MinusEq => BinaryOp.Sub,
+        .StarEq => BinaryOp.Mul,
+        .SlashEq => BinaryOp.Div,
+        .PercentEq => BinaryOp.Rem,
+        .AmpEq => BinaryOp.BitAnd,
+        .PipeEq => BinaryOp.BitOr,
+        .CaretEq => BinaryOp.BitXor,
+        .ShlEq => BinaryOp.Shl,
+        .ShrEq => BinaryOp.Shr,
+        _ => null,
+    }
+}
+
+struct IntValue {
+    value: u64
+    overflow: bool
+}
+
+// Normalized digits from the lexer ("42", "0xff", "0b1010", "0o17").
+function parseInt(digits: &str): IntValue {
+    let d = digits.bytes()
+    var radix: u64 = 10
+    var i: usize = 0
+    if d.len() > 2 && d[0] == '0' as u8 {
+        if d[1] == 'x' as u8 { radix = 16 }
+        if d[1] == 'o' as u8 { radix = 8 }
+        if d[1] == 'b' as u8 { radix = 2 }
+        if radix != 10 { i = 2 }
+    }
+    var v: u64 = 0
+    var overflow = false
+    let max: u64 = 0xFFFFFFFFFFFFFFFF
+    while i < d.len() {
+        let c = d[i]
+        let digit = if c >= '0' as u8 && c <= '9' as u8 { (c - '0' as u8) as u64 } else { (c - 'a' as u8 + 10) as u64 }
+        if v > (max - digit) / radix { overflow = true }
+        v = v.wrappingMul(radix).wrappingAdd(digit)
+        i += 1
+    }
+    return IntValue { value: v, overflow }
+}
+
+function parseFloat(digits: &str): f64 {
+    var text: List[u8] = List.withCapacity(digits.len() + 1)
+    text.pushAll(digits.bytes())
+    text.push(0)
+    var v = 0.0
+    unsafe { v = strtod(text.items().ptr(), 0 as *mut *mut u8) }
+    return v
+}
+
+// Moves `items` to the end of `to`; returns where they are.
+function store[T: Copy](to: &mut List[T], items: List[T]): Range {
+    let r = Range { start: to.len() as u32, count: items.len() as u32 }
+    to.pushAll(items.items())
+    return r
+}
+
+function spanOf(t: &Token): Span { return Span { lo: t.lo, hi: t.hi } }
+
+public struct Parser {
+    tokens: &[]Token
+    src: &[]u8 // the whole file (also for the parser of a value inside a string)
+    base: u32  // the position of src[0]
+    ast: &mut Ast
+    diag: &mut Diagnostics
+    keywords: &Keywords
+    pos: usize
+    noStruct: bool // see parseExprNoStruct
+    inString: bool // parsing a value inside a string: its end is the `}`
+    noArrow: bool  // a match guard: `(x) =>` there is the guard and the arm, not a closure
+    outerTypeParams: Range // the type parameters of the function being parsed (closures share them)
+    externJs: bool // the function being parsed is `extern "js"`
+
+    public function new(tokens: &[]Token, src: &[]u8, base: u32, ast: &mut Ast, diag: &mut Diagnostics,
+                        keywords: &Keywords): Parser {
+        if ast.recordWords {
+            for t in tokens {
+                if isKeyword(t.kind) { ast.words.push(Word { lo: t.lo, hi: t.hi, index: keywordIndex(t.kind) as u32 }) }
+            }
+        }
+        return Parser {
+            tokens, src, base, ast, diag, keywords, pos: 0, noStruct: false, inString: false, noArrow: false,
+            outerTypeParams: emptyRange(), externJs: false,
+        }
+    }
+
+    // ---- token helpers --------------------------------------------------------------------
+
+    function peek(self, k: usize): &Token { return tokenAt(self.tokens, self.pos + k) }
+
+    function kind(self, k: usize): TokenKind { return self.peek(k).kind }
+    function at(self, k: TokenKind): bool { return self.peek(0).kind == k }
+    function peekSpan(self): Span { return spanOf(self.peek(0)) }
+
+    function advance(mut self): &Token {
+        let t = &self.tokens[self.pos]
+        if self.pos + 1 < self.tokens.len() { self.pos += 1 }
+        return t
+    }
+
+    function eat(mut self, k: TokenKind): bool {
+        if !self.at(k) { return false }
+        self.advance()
+        return true
+    }
+
+    function prevSpan(self): Span {
+        if self.pos > 0 { return spanOf(&self.tokens[self.pos - 1]) }
+        return self.peekSpan()
+    }
+
+    function skipNewlines(mut self) {
+        while self.at(TokenKind.Newline) || self.at(TokenKind.Semi) { self.advance() }
+    }
+
+    // The symbol of a token's value (a name, or the text of a literal).
+    function sym(mut self, t: &Token): u32 { return self.ast.intern(t.value.text()) }
+
+    // A name token: its symbol, and the parser moves past it.
+    function takeName(mut self): u32 {
+        let t = self.advance()
+        return self.sym(t)
+    }
+
+    function describe(self, t: &Token): string {
+        return match t.kind {
+            .Eof => string.from(if self.inString { "`}}` (the end of the value)" } else { "end of file" }),
+            .Newline => string.from("a line break"),
+            .Ident => "name `{t.value.text()}`",
+            .IntLit => string.from("a number"),
+            .StringLit | .RawStringLit => string.from("a string"),
+            // The token as written, so Bangla keywords are shown in Bangla.
+            _ => "`{view(&self.src[(t.lo - self.base) as usize..(t.hi - self.base) as usize])}`",
+        }
+    }
+
+    function errorExpected(mut self, what: &str) {
+        var found = self.describe(self.peek(0))
+        let s = self.peekSpan()
+        self.diag.error(s.lo, s.hi, "expected {what}, found {found.text()}")
+    }
+
+    function error(mut self, s: Span, message: &str) { self.diag.error(s.lo, s.hi, message) }
+
+    function expect(mut self, k: TokenKind, what: &str): bool {
+        if self.eat(k) { return true }
+        self.errorExpected(what)
+        return false
+    }
+
+    // Skips to the end of the current statement, keeping nested brackets balanced.
+    function recoverToLineEnd(mut self) {
+        var depth = 0
+        while !self.at(TokenKind.Eof) {
+            if depth == 0 && (self.at(TokenKind.Newline) || self.at(TokenKind.Semi)) { return }
+            if depth == 0 && self.at(TokenKind.RBrace) { return }
+            if self.at(TokenKind.LBrace) || self.at(TokenKind.LParen) || self.at(TokenKind.LBracket) { depth += 1 }
+            // A stray `)` or `]` belongs to the broken statement: never go below 0, or the line
+            // ends after it would be skipped too.
+            if (self.at(TokenKind.RBrace) || self.at(TokenKind.RParen) || self.at(TokenKind.RBracket)) && depth > 0 {
+                depth -= 1
+            }
+            self.advance()
+        }
+    }
+
+    function errorExpr(mut self, s: Span): u32 { return self.ast.addExpr(s, ExprNode.Error) }
+    function exprSpan(self, id: u32): Span { return self.ast.span(id) }
+
+    // `true` while struct literals are allowed again (inside ( ), [ ] and { }); returns the
+    // old value, to give back to `restore`.
+    function allowStruct(mut self): bool {
+        let saved = self.noStruct
+        self.noStruct = false
+        return saved
+    }
+
+    function restore(mut self, saved: bool) { self.noStruct = saved }
+}
+
+// Token i (the last one, the end, past it).
+function tokenAt(tokens: &[]Token, i: usize): &Token {
+    if i < tokens.len() { return &tokens[i] }
+    return &tokens[tokens.len() - 1]
+}

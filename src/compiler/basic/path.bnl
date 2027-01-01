@@ -1,0 +1,91 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// File paths as text: `/` and `\` both separate folders; paths are shown with `/` on every
+// system.
+
+import alloc.list { List }
+
+function isSeparator(b: u8): bool { return b == '/' as u8 || b == '\\' as u8 }
+
+// The length of the root: "C:/" -> 3, "C:" -> 2, "/" -> 1, "dir/x" -> 0.
+function rootLength(p: &[]u8): usize {
+    var n: usize = 0
+    if p.len() >= 2 && p[1] == ':' as u8 { n = 2 }
+    if n < p.len() && isSeparator(p[n]) { n += 1 }
+    return n
+}
+
+// `.` removed, `dir/..` removed, `/` between parts: "a/./b/../c.bnl" -> "a/c.bnl".
+public function normalize(path: &str): string {
+    let p = path.bytes()
+    let root = rootLength(p)
+    var out = string.new()
+    for i in 0..root {
+        out.pushByte(if isSeparator(p[i]) { '/' as u8 } else { p[i] })
+    }
+    var parts: List[&str] = List.new()
+    var start = root
+    for i in root..p.len() + 1 {
+        if i < p.len() && !isSeparator(p[i]) { continue }
+        let part = &path[start..i]
+        start = i + 1
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." {
+            if let last = parts.last() {
+                if last != ".." {
+                    parts.pop()
+                    continue
+                }
+            }
+            if root > 0 { continue } // `..` above the root is the root
+        }
+        parts.push(part)
+    }
+    for i, part in parts {
+        if i > 0 { out.push("/") }
+        out.push(part)
+    }
+    if out.len() == 0 && p.len() > 0 { out.push(".") }
+    return out
+}
+
+// The folder part: "a/b/c.bnl" -> "a/b", "c.bnl" -> "".
+public function parent(path: &str): &str {
+    let p = path.bytes()
+    let root = rootLength(p)
+    var i = p.len()
+    while i > root && !isSeparator(p[i - 1]) { i -= 1 }
+    if i <= root { return &path[0..root] }
+    return &path[0..i - 1]
+}
+
+// The file name: "a/b/util.bnl" -> "util.bnl".
+public function fileName(path: &str): &str {
+    let p = path.bytes()
+    var start = p.len()
+    while start > rootLength(p) && !isSeparator(p[start - 1]) { start -= 1 }
+    return &path[start..p.len()]
+}
+
+// The file name without its extension: "a/b/util.bnl" -> "util".
+public function stem(path: &str): &str {
+    let p = path.bytes()
+    var start = p.len()
+    while start > 0 && !isSeparator(p[start - 1]) { start -= 1 }
+    var dot = p.len()
+    for i in start..p.len() {
+        if p[i] == '.' as u8 { dot = i }
+    }
+    if dot == start { return &path[start..p.len()] } // ".bnl": a name, not an extension
+    return &path[start..dot]
+}
+
+// `a/b`: `b` inside folder `a` (just `b` if `a` is empty or `b` starts at a root).
+public function join(a: &str, b: &str): string {
+    if a.len() == 0 || rootLength(b.bytes()) > 0 { return string.from(b) }
+    var out = string.from(a)
+    if !isSeparator(a.bytes()[a.len() - 1]) { out.push("/") }
+    out.push(b)
+    return out
+}

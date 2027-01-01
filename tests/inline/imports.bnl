@@ -1,0 +1,5 @@
+import core.text
+let words = text.split("one two three", " ")
+for w in words {
+    println(w)
+}

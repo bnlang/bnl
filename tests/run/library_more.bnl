@@ -1,0 +1,108 @@
+// exit: 0
+// The library's text, math and command-line helpers; `string` compared and as a Map key.
+import core.text
+import alloc.map { Map }
+import alloc.sort { sort, sortBy }
+import core.math
+import std.args
+import alloc.list { List }
+
+function textMathArgs() {
+    var r = text.replace("a-b-c", "-", " + ")
+    println(r.text())
+    var j = text.join(&["x", "y", "z"], ", ")
+    var u = text.toUpper("Bnlang বাংলা")
+    var rep = text.repeat("ab", 3)
+    println("{j} | {u} | {rep} | {text.count("banana", "an")} | [{text.trimStart("  hi ")}]")
+    if let f = text.parseFloat("-12.5e-1") { println("parsed {f}") }
+    println("{text.parseFloat("1.") != null} {text.parseFloat("abc") == null}")
+    println("min {math.min(3, 7)} max {math.max(2.5, 1.5)} clamp {math.clamp(15, 0, 10)} abs {math.abs(-4)} {math.abs(-2.5)}")
+    println("sqrt {math.sqrt(2.0)} {math.sqrt(144.0)} floor {math.floor(-2.5)} ceil {math.ceil(2.1)} round {math.round(-2.5)}")
+    println("exp {math.exp(1.0)} log {math.log(math.E)} log10 {math.log10(1000.0)} pow {math.pow(2.0, 10.0)} {math.pow(2.0, 0.5)}")
+    println("sin {math.sin(math.PI / 6.0)} cos {math.cos(math.PI / 3.0)} tan {math.tan(math.PI / 4.0)} atan2 {math.atan2(1.0, 1.0) * 4.0}")
+    println("asin {math.asin(1.0) * 2.0} acos {math.acos(-1.0)} nan {math.isNan(math.sqrt(-1.0))} inf {math.isInfinite(math.INFINITY)}")
+    var a = args.from(&["prog", "-v", "--out=x.txt", "in1.txt", "--level", "3", "--bogus", "-", "--", "-not-option"])
+    let v = a.flag("verbose", "v")
+    var out = string.from("a.txt")
+    if let o = a.value("out", "o") { out = o }
+    var level = string.from("1")
+    if let l = a.value("level", "") { level = l }
+    let rest = a.rest()
+    var views: List[&str] = List.new()
+    for x in rest { views.push(x.text()) }
+    var restText = text.join(views.items(), " ")
+    println("verbose {v} out {out} level {level} rest [{restText}]")
+    if let bad = a.unknown() { println("unknown {bad}") }
+}
+
+function strings() {
+    let a = string.from("apple")
+    let b = string.from("apple")
+    let c = "{a}s"
+    println("{a == b} {a != c} {a < c} {c > b}")
+    var m: Map[string, i32] = Map.new()
+    m.set(string.from("one"), 1)
+    m.set(string.from("two"), 2)
+    m.set(c, 3)
+    if let v = m.get(string.from("apples")) { println("apples {v}") }
+    println("{m.len()} {m.has(string.from("one"))} {m.has(string.from("three"))}")
+    println("{a} still usable, {b}")
+}
+
+struct Person {
+    name: string
+    age: i32
+}
+
+function sorting() {
+    var names: List[string] = List.new()
+    for n in ["pear", "apple", "fig", "banana"] { names.push(string.from(n)) }
+    sort(names.itemsMut())
+    var views: List[&str] = List.new()
+    for n in names { views.push(n.text()) }
+    var joined = text.join(views.items(), " ")
+    println(joined.text())
+    var people: List[Person] = List.new()
+    people.push(Person { name: string.from("Rahim"), age: 40 })
+    people.push(Person { name: string.from("Karim"), age: 25 })
+    people.push(Person { name: string.from("Mina"), age: 31 })
+    sortBy(people.itemsMut(), (a, b) => a.age < b.age)
+    for p in people { print("{p.name.text()} {p.age}; ") }
+    println("")
+    var counts: Map[string, i32] = Map.new()
+    for w in ["a", "b", "a", "c", "a"] {
+        let key = string.from(w)
+        let n = counts.getOr(string.from(w), 0)
+        counts.set(key, n + 1)
+    }
+    counts.remove(string.from("b"))
+    println("a={counts.getOr(string.from("a"), 0)} b={counts.getOr(string.from("b"), 0)} size={counts.len()}")
+}
+
+// "{x:...}" formats, characters, text where a `string` is wanted.
+function formats() {
+    let pi = 3.14159265
+    let n = 42
+    println("[{pi:.2}] [{pi:8.3}] [{-pi:<9.1}] [{pi:09.2}] [{2.5 as f32:.3}]")
+    println("[{"Mina":10}] [{"Mina":>10}] [{"Mina":^10}] [{"বাংলা":>7}]")
+    println("[{n:5}] [{n:<5}] [{n:05}] [{-n:05}] [{if n > 1 { "big" } else { "small" }:>6}]")
+    var count = 0
+    for c in text.chars("aé বাংলা") { count += 1 }
+    println("{count} chars, {text.charCount("বাংলা")} in বাংলা")
+    if let k = text.charOf(0x0995) { println("{k} = {k as u32}") }
+    var names: List[string] = List.new()
+    names.push("Mina")
+    var ages: Map[string, i32] = Map.new()
+    ages.set("Mina", 31)
+    println("{ages.getOr("Mina", 0)} {names.items()[0] == "Mina"} {"Zed" > names.items()[0]}")
+    var s = string.from("hello world")
+    s.truncate(5)
+    println(s.text())
+}
+
+function main() {
+    textMathArgs()
+    strings()
+    sorting()
+    formats()
+}

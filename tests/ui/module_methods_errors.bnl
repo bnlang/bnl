@@ -1,0 +1,11 @@
+// `implement Type { ... }` adds functions only to a struct of the same module.
+
+import app.modules.box.inner { Box }
+import app.modules.sheet
+
+implement Box { // Box is of another module
+    function open(self): i32 { return self.hidden }
+}
+
+function main() {
+}

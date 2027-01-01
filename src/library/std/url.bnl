@@ -1,0 +1,398 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// URLs: "http://example.com:8080/path?x=1#top" taken apart and put together, percent
+// encoding ("a b" -> "a%20b"), query strings ("x=1&name=Mina").
+//
+//     import std.url { Url }
+//     import std.url
+//     let u = Url.parse("http://example.com/search?q=bnl%20lang")?
+//     println("{u.host} {u.port} {u.path}")          // example.com 80 /search
+//     for p in url.queryParams(u.query.text())?.items() { println("{p.name} = {p.value}") }
+//     let next = u.join("../about")?              // a link on that page
+
+import alloc.list { List }
+
+// A URL, taken apart. `path` and `query` stay percent-encoded, as they were written.
+public struct Url {
+    public scheme: string    // "http", "https", ... (lowercase)
+    public user: string      // "name:password" before @, or empty
+    public host: string      // "example.com", "192.168.1.1", "::1" (no brackets); lowercase
+    public port: u16         // the port written, else the scheme's (80 http, 443 https, 0 unknown)
+    public path: string      // "/search" ("/" when none is written)
+    public query: string     // after ?, without it ("q=bnl")
+    public fragment: string  // after #, without it
+
+    // Takes "scheme://[user@]host[:port][/path][?query][#fragment]" apart. Fails with
+    // InvalidInput if there is no scheme or host, or the port is not a number below 65536.
+    public function parse(text: &str): Url! {
+        let t = text.bytes()
+        var i: usize = 0
+        while i < t.len() && t[i] != ':' as u8 {
+            let c = t[i]
+            let ok = isAlpha(c) || (i > 0 && (isDigit(c) || c == '+' as u8 || c == '-' as u8 || c == '.' as u8))
+            if !ok { return error(bad(text)) }
+            i += 1
+        }
+        if i == 0 || i + 2 >= t.len() || t[i + 1] != '/' as u8 || t[i + 2] != '/' as u8 { return error(bad(text)) }
+        var u = Url {
+            scheme: lower(&t[0..i]), user: string.new(), host: string.new(), port: 0,
+            path: string.new(), query: string.new(), fragment: string.new(),
+        }
+        i += 3
+        // the authority: up to / ? #
+        let start = i
+        while i < t.len() && t[i] != '/' as u8 && t[i] != '?' as u8 && t[i] != '#' as u8 { i += 1 }
+        u.setAuthority(&t[start..i], text)?
+        let pathStart = i
+        while i < t.len() && t[i] != '?' as u8 && t[i] != '#' as u8 { i += 1 }
+        pushBytes(&mut u.path, &t[pathStart..i])
+        if u.path.len() == 0 { u.path.push("/") }
+        if i < t.len() && t[i] == '?' as u8 {
+            i += 1
+            let q = i
+            while i < t.len() && t[i] != '#' as u8 { i += 1 }
+            pushBytes(&mut u.query, &t[q..i])
+        }
+        if i < t.len() && t[i] == '#' as u8 { pushBytes(&mut u.fragment, &t[i + 1..]) }
+        for c in u.path.bytes() {
+            if c <= ' ' as u8 || c == 127 { return error(bad(text)) }
+        }
+        return u
+    }
+
+    function setAuthority(mut self, a: &[]u8, text: &str): ! {
+        var hostStart: usize = 0
+        for k in 0..a.len() {
+            if a[k] == '@' as u8 { hostStart = k + 1 } // the last @
+        }
+        if hostStart > 0 { pushBytes(&mut self.user, &a[0..hostStart - 1]) }
+        let h = &a[hostStart..]
+        var hostEnd = h.len()
+        var portAt = h.len()
+        if h.len() > 0 && h[0] == '[' as u8 { // [IPv6]
+            var close = h.len()
+            for k in 0..h.len() {
+                if h[k] == ']' as u8 && close == h.len() { close = k }
+            }
+            if close == h.len() { return error(bad(text)) }
+            self.host = lower(&h[1..close])
+            if close + 1 < h.len() {
+                if h[close + 1] != ':' as u8 { return error(bad(text)) }
+                portAt = close + 2
+            }
+        } else {
+            for k in 0..h.len() {
+                if h[k] == ':' as u8 && hostEnd == h.len() {
+                    hostEnd = k
+                    portAt = k + 1
+                }
+            }
+            self.host = lower(&h[0..hostEnd])
+        }
+        if self.host.len() == 0 { return error(bad(text)) }
+        for c in self.host.bytes() {
+            if c <= ' ' as u8 || c == '/' as u8 || c == '\\' as u8 || c == '@' as u8 { return error(bad(text)) }
+        }
+        self.port = defaultPort(self.scheme.text())
+        if portAt < h.len() {
+            var port: u32 = 0
+            for c in &h[portAt..] {
+                if !isDigit(c) || port > 65535 { return error(bad(text)) }
+                port = port * 10 + (c - '0' as u8) as u32
+            }
+            if port > 65535 { return error(bad(text)) }
+            self.port = port as u16
+        }
+    }
+
+    // "example.com:8080", "[::1]:80": what a connection goes to.
+    public function hostPort(self): string {
+        var out = string.new()
+        let v6 = contains(self.host.bytes(), ':' as u8)
+        if v6 { out.push("[") }
+        out.push(self.host.text())
+        if v6 { out.push("]") }
+        out.push(":")
+        out.add(self.port)
+        return out
+    }
+
+    // The host as an HTTP Host header gives it: the port only when it is not the scheme's.
+    public function hostHeader(self): string {
+        var out = string.new()
+        let v6 = contains(self.host.bytes(), ':' as u8)
+        if v6 { out.push("[") }
+        out.push(self.host.text())
+        if v6 { out.push("]") }
+        if self.port != defaultPort(self.scheme.text()) {
+            out.push(":")
+            out.add(self.port)
+        }
+        return out
+    }
+
+    // The path and query, as an HTTP request asks for them: "/search?q=bnl".
+    public function target(self): string {
+        var out = string.from(self.path.text())
+        if self.query.len() > 0 {
+            out.push("?")
+            out.push(self.query.text())
+        }
+        return out
+    }
+
+    // Another URL that `reference` (a link on this page) means: "https://other.org/x",
+    // "//cdn.example.com/a.js", "/about", "../up", "page2", "?page=2", "#part".
+    public function join(self, reference: &str): Url! {
+        let r = reference.bytes()
+        var hasScheme = false
+        for k in 0..r.len() {
+            let c = r[k]
+            if c == ':' as u8 {
+                hasScheme = k > 0
+                break
+            }
+            if !(isAlpha(c) || (k > 0 && (isDigit(c) || c == '+' as u8 || c == '-' as u8 || c == '.' as u8))) { break }
+        }
+        if hasScheme { return Url.parse(reference)? }
+        if r.len() >= 2 && r[0] == '/' as u8 && r[1] == '/' as u8 { return Url.parse("{self.scheme}:{reference}")? }
+        var u = self.copy()
+        u.fragment.clear()
+        // the reference's own parts
+        var end = r.len()
+        var fragmentAt = r.len()
+        for k in 0..r.len() {
+            if r[k] == '#' as u8 && fragmentAt == r.len() { fragmentAt = k }
+        }
+        if fragmentAt < r.len() {
+            pushBytes(&mut u.fragment, &r[fragmentAt + 1..])
+            end = fragmentAt
+        }
+        var queryAt = end
+        for k in 0..end {
+            if r[k] == '?' as u8 && queryAt == end { queryAt = k }
+        }
+        let path = &r[0..queryAt]
+        if queryAt < end || path.len() > 0 {
+            u.query.clear()
+            if queryAt < end { pushBytes(&mut u.query, &r[queryAt + 1..end]) }
+        }
+        if path.len() == 0 { return u }
+        var merged = string.new()
+        if path[0] == '/' as u8 {
+            pushBytes(&mut merged, path)
+        } else { // next to the last / of this path
+            let p = self.path.bytes()
+            var slash: usize = 0
+            for k in 0..p.len() {
+                if p[k] == '/' as u8 { slash = k + 1 }
+            }
+            pushBytes(&mut merged, &p[0..slash])
+            pushBytes(&mut merged, path)
+        }
+        u.path = removeDots(merged.bytes())
+        return u
+    }
+
+    public function copy(self): Url {
+        return Url {
+            scheme: self.scheme.copy(), user: self.user.copy(), host: self.host.copy(), port: self.port,
+            path: self.path.copy(), query: self.query.copy(), fragment: self.fragment.copy(),
+        }
+    }
+}
+
+// "http://example.com:8080/path?x=1#top" (the port only when it is not the scheme's).
+implement Display for Url {
+    function format(self, out: &mut string) {
+        out.push(self.scheme.text())
+        out.push("://")
+        if self.user.len() > 0 {
+            out.push(self.user.text())
+            out.push("@")
+        }
+        let host = self.hostHeader()
+        out.push(host.text())
+        out.push(self.path.text())
+        if self.query.len() > 0 {
+            out.push("?")
+            out.push(self.query.text())
+        }
+        if self.fragment.len() > 0 {
+            out.push("#")
+            out.push(self.fragment.text())
+        }
+    }
+}
+
+// The usual port of a scheme: 80 for http (and ws), 443 for https (and wss), else 0.
+public function defaultPort(scheme: &str): u16 {
+    if scheme == "http" || scheme == "ws" { return 80 }
+    if scheme == "https" || scheme == "wss" { return 443 }
+    if scheme == "ftp" { return 21 }
+    return 0
+}
+
+// Removes "." and ".." parts (RFC 3986 5.2.4): "/a/b/../c/./d" -> "/a/c/d".
+function removeDots(p: &[]u8): string {
+    var parts: List[string] = List.new()
+    var i: usize = if p.len() > 0 && p[0] == '/' as u8 { 1 } else { 0 }
+    var trailing = false // ends with "/"
+    for {
+        var end = i
+        while end < p.len() && p[end] != '/' as u8 { end += 1 }
+        var part = string.new()
+        pushBytes(&mut part, &p[i..end])
+        let last = end >= p.len()
+        if part == ".." {
+            parts.pop()
+            trailing = last
+        } else if part == "." {
+            trailing = last
+        } else if last && part.len() == 0 {
+            trailing = true
+        } else {
+            parts.push(part)
+            trailing = false
+        }
+        if last { break }
+        i = end + 1
+    }
+    var out = string.new()
+    for part in parts {
+        out.push("/")
+        out.push(part.text())
+    }
+    if trailing || out.len() == 0 { out.push("/") }
+    return out
+}
+
+// ---- Percent encoding ---------------------------------------------------------
+
+// `text` with every byte other than A-Z a-z 0-9 - . _ ~ written as %XX: for a part of a
+// path or a query value ("a b&c" -> "a%20b%26c").
+public function encode(text: &str): string {
+    let digits = "0123456789ABCDEF".bytes()
+    var out = string.new()
+    for c in text.bytes() {
+        if isAlpha(c) || isDigit(c) || c == '-' as u8 || c == '.' as u8 || c == '_' as u8 || c == '~' as u8 {
+            out.pushByte(c)
+        } else {
+            out.pushByte('%' as u8)
+            out.pushByte(digits[(c >> 4) as usize])
+            out.pushByte(digits[(c & 15) as usize])
+        }
+    }
+    return out
+}
+
+// %XX back to bytes ("a%20b" -> "a b"). Fails (InvalidData) on a bad % or if the result is
+// not UTF-8.
+public function decode(text: &str): string! { return decodeWith(text, false)? }
+
+function decodeWith(text: &str, plusIsSpace: bool): string! {
+    let t = text.bytes()
+    var bytes: List[u8] = List.withCapacity(t.len())
+    var i: usize = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '%' as u8 {
+            if i + 2 >= t.len() { return error(Error.of(ErrorKind.InvalidData, "a % without two hex digits")) }
+            let high = hexValue(t[i + 1])
+            let low = hexValue(t[i + 2])
+            if high > 15 || low > 15 { return error(Error.of(ErrorKind.InvalidData, "a % without two hex digits")) }
+            bytes.push((high << 4) | low)
+            i += 3
+            continue
+        }
+        bytes.push(if plusIsSpace && c == '+' as u8 { ' ' as u8 } else { c })
+        i += 1
+    }
+    if let s = string.fromBytes(bytes) { return s }
+    return error(Error.of(ErrorKind.InvalidData, "the decoded text is not UTF-8"))
+}
+
+// ---- Query strings ------------------------------------------------------------
+
+// A name and value of a query string or a form.
+public struct Param {
+    public name: string
+    public value: string
+}
+
+// "x=1&name=Mina+Khan&empty=&flag" as names and values, decoded (+ is a space).
+public function queryParams(query: &str): List[Param]! {
+    var out: List[Param] = List.new()
+    let t = query.bytes()
+    var i: usize = 0
+    while i < t.len() {
+        var end = i
+        while end < t.len() && t[end] != '&' as u8 { end += 1 }
+        var eq = end
+        for k in i..end {
+            if t[k] == '=' as u8 && eq == end { eq = k }
+        }
+        if end > i {
+            let name = decodeWith(&query[i..eq], true)?
+            let value = if eq < end { decodeWith(&query[eq + 1..end], true)? } else { string.new() }
+            out.push(Param { name: name, value: value })
+        }
+        i = end + 1
+    }
+    return out
+}
+
+// The first value of `name` in a query string, decoded; null if it is not there.
+public function queryValue(query: &str, name: &str): string? {
+    let params = queryParams(query) or err { return null }
+    for p in params {
+        if p.name == name { return p.value.copy() }
+    }
+    return null
+}
+
+// Names and values as a query string: "x=1&name=Mina%20Khan".
+public function makeQuery(params: &[]Param): string {
+    var out = string.new()
+    for p in params {
+        if out.len() > 0 { out.push("&") }
+        let n = encode(p.name.text())
+        let v = encode(p.value.text())
+        out.push(n.text())
+        out.push("=")
+        out.push(v.text())
+    }
+    return out
+}
+
+// ---- Small helpers --------------------------------------------------------------
+
+function isAlpha(c: u8): bool { return (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) }
+function isDigit(c: u8): bool { return c >= '0' as u8 && c <= '9' as u8 }
+
+function hexValue(c: u8): u8 {
+    if isDigit(c) { return c - '0' as u8 }
+    if c >= 'a' as u8 && c <= 'f' as u8 { return c - 'a' as u8 + 10 }
+    if c >= 'A' as u8 && c <= 'F' as u8 { return c - 'A' as u8 + 10 }
+    return 255
+}
+
+function lower(b: &[]u8): string {
+    var out = string.new()
+    for c in b { out.pushByte(if c >= 'A' as u8 && c <= 'Z' as u8 { c + 32 } else { c }) }
+    return out
+}
+
+function pushBytes(out: &mut string, b: &[]u8) {
+    for c in b { out.pushByte(c) }
+}
+
+function contains(b: &[]u8, x: u8): bool {
+    for c in b {
+        if c == x { return true }
+    }
+    return false
+}
+
+function bad(text: &str): Error { return Error.of(ErrorKind.InvalidInput, "not a URL: {text}") }

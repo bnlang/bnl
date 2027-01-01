@@ -1,0 +1,15 @@
+error: `==` cannot compare values of type `H`
+ --> tests/ui/struct_equals.bnl:5:15
+  |
+5 |     println("{a == a}")
+  |               ^^^^^^
+  = note: values are compared part by part, and a part of this type cannot be (or it owns memory, as a `List` does)
+
+error: `<` cannot compare values of type `[2]{integer}`
+ --> tests/ui/struct_equals.bnl:7:15
+  |
+7 |     println("{p < p}")
+  |               ^^^^^
+  = note: `==` and `!=` compare them; `<` and `>` work on numbers, `char` and text
+
+bnl0: 2 errors

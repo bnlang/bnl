@@ -1,0 +1,20 @@
+ok    sha1 ""
+ok    md5 ""
+ok    sha1 "abc"
+ok    md5 "abc"
+ok    sha1 "message digest"
+ok    md5 "message digest"
+ok    sha1 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+ok    md5 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+ok    sha1 1000 bytes
+ok    md5 1000 bytes
+ok    in pieces of 1 to 70 bytes
+ok    pbkdf2 sha256 1
+ok    pbkdf2 sha256 2
+ok    pbkdf2 sha256 4096
+ok    pbkdf2 sha256 64 bytes (RFC 7914)
+ok    pbkdf2 sha512 70 bytes
+ok    0 iterations refused: pbkdf2: iterations must be at least 1
+ok    hash.digest Sha1
+ok    RSA-OAEP SHA-1, 2048 bits
+ok    too long a message refused

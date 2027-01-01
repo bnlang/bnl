@@ -1,0 +1,59 @@
+error: `যোগ` is defined more than once
+ --> tests/ui/alias_names.bnl:6:10
+  |
+6 | function যোগ() {}
+  |          ^^^
+  = help: give each function, type, interface and constant of a file a different name
+
+error: field `title` is defined more than once (counting `@alias` names)
+  --> tests/ui/alias_names.bnl:10:20
+   |
+10 |     @alias("name") title: string
+   |                    ^^^^^
+
+error: `User` already has a function `বয়স`
+  --> tests/ui/alias_names.bnl:14:14
+   |
+14 |     function বয়স(self): u32 { return 2 }
+   |              ^^^
+
+error: variant `Red` is defined more than once (counting `@alias` names)
+  --> tests/ui/alias_names.bnl:17:37
+   |
+17 | enum Color { @alias("Red") Crimson, Red }
+   |                                     ^^^
+
+error: the type alias `Loop` refers to itself
+  --> tests/ui/alias_names.bnl:19:6
+   |
+19 | type Loop = Loop2
+   |      ^^^^
+
+error: `i32` is a built-in type name
+  --> tests/ui/alias_names.bnl:21:6
+   |
+21 | type i32 = u8
+   |      ^^^
+
+error: unknown type `Missing`
+  --> tests/ui/alias_names.bnl:22:12
+   |
+22 | type Bad = Missing
+   |            ^^^^^^^
+   = help: available types: int uint i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize byte float f32 f64 bool char, and structs defined in this file
+
+error: the number 300 does not fit in `u8`
+  --> tests/ui/alias_names.bnl:26:21
+   |
+26 |     let x: Number = 300
+   |                     ^^^
+   = note: `u8` holds 0 to 255
+
+error: struct `User` has no field `nam`
+  --> tests/ui/alias_names.bnl:28:15
+   |
+28 |     println(u.nam)
+   |               ^^^
+   = help: its fields are: name (নাম), title (name)
+
+bnl0: 9 errors

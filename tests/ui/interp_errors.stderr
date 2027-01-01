@@ -1,0 +1,36 @@
+error: this makes a `string` (text that owns its memory), but `&str` is needed here
+  --> tests/ui/interp_errors.bnl:15:22
+   |
+15 |     let text: &str = "code {s.code}"
+   |                      ^^^^^^^^^^^^^^^
+   = help: keep the string in a variable (`let text = "..."`) and use `text.text()`
+
+error: cannot find `nothing` here
+  --> tests/ui/interp_errors.bnl:16:15
+   |
+16 |     println("{nothing}")
+   |               ^^^^^^^
+   = help: declare it first, e.g. `let nothing = ...`
+
+error: `for ... in` goes over an array, a slice, a range or an iterator, not an integer
+  --> tests/ui/interp_errors.bnl:17:14
+   |
+17 |     for x in 10 { }
+   |              ^^
+   = help: count with a range: `for i in 0..n`
+
+error: `for ... in` goes over an array, a slice, a range or an iterator, not a value of type `&str`
+  --> tests/ui/interp_errors.bnl:18:14
+   |
+18 |     for c in "abc" { }
+   |              ^^^^^
+   = help: go over its bytes with `.bytes()`: `for b in text.bytes() { ... }`
+
+error: mismatched types: `&str` == an integer
+  --> tests/ui/interp_errors.bnl:19:8
+   |
+19 |     if "a" == 1 { }
+   |        ^^^^^^^^
+   = help: both sides must have the same type
+
+bnl0: 5 errors

@@ -1,0 +1,44 @@
+error: cannot find module `app.modules.nothing`
+ --> tests/ui/import_errors.bnl:3:8
+  |
+3 | import app.modules.nothing
+  |        ^^^^^^^^^^^^^^^^^^^
+  = note: there is no file `tests/ui/modules/nothing.bnl`
+
+error: cannot find module `"./modules/also_missing.bnl"`
+ --> tests/ui/import_errors.bnl:4:8
+  |
+4 | import "./modules/also_missing.bnl"
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: there is no file `tests/ui/modules/also_missing.bnl`
+
+error: cannot find module `std.nothing`
+ --> tests/ui/import_errors.bnl:5:8
+  |
+5 | import std.nothing
+  |        ^^^^^^^^^^^
+  = note: the library has no `std/nothing.bnl`
+
+error: `std` is a part of the library: name one of its modules
+ --> tests/ui/import_errors.bnl:6:8
+  |
+6 | import std
+  |        ^^^
+  = help: e.g. `import std.list`
+
+error: cannot import `json`
+ --> tests/ui/import_errors.bnl:7:8
+  |
+7 | import json
+  |        ^^^^
+  = help: files of this program are `app.<name>` (the file <name>.bnl next to the main file), or a path: `import "./json.bnl"`; the library is `std.<name>`
+  = note: a package `json` must be a dependency in bnl.toml: `bnl add json --git URL` or `bnl add json --path FOLDER`
+
+error: `app` is this program: name one of its files
+ --> tests/ui/import_errors.bnl:8:8
+  |
+8 | import app
+  |        ^^^
+  = help: write `import app.<name>` for the file <name>.bnl next to the main file
+
+bnl0: 6 errors

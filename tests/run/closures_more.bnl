@@ -1,0 +1,65 @@
+// exit: 0
+// Closures stored in fields, capturing `self`, in generic functions, nested, in arrays.
+import alloc.list { List }
+
+struct Noisy {
+    name: &str
+    function drop(mut self) { println("drop {self.name}") }
+}
+
+struct Counter {
+    step: i32
+    next: function(i32): i32
+}
+
+struct Box2 {
+    total: i32
+    function addAll(mut self, xs: &[]i32) {
+        let each = (x: i32) => { self.total += x }
+        for x in xs { each(x) }
+    }
+}
+
+function mapAll[T: Copy](xs: &[]T, f: function(T): T): List[T] {
+    var out: List[T] = List.new()
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+function twice[T: Copy](x: T, f: function(T): T): T {
+    let g = (y: T) => f(f(y))
+    return g(x)
+}
+
+function make(label: &str): function(): i32 {
+    let n = Noisy { name: label }
+    return move () => { let k = n.name.len() as i32
+        return k }
+}
+
+function main() {
+    let c = Counter { step: 3, next: (x) => x + 100 }
+    println("{c.next(c.step)}")
+    var b = Box2 { total: 0 }
+    b.addAll(&[1, 2, 3, 4])
+    println("total {b.total}")
+    let ys = mapAll(&[1, 2, 3], (x) => x * x)
+    for y in ys { print("{y} ") }
+    println("")
+    println("{twice(5, (x) => x * 3)}")
+    let outer = 10
+    let f = (x: i32) => {
+        let g = (y: i32) => y + outer
+        return g(x) * 2
+    }
+    println("{f(1)}")
+    let m = make("noisy")
+    println("len {m()}")
+    let fs = [(x: i32) => x + 1, (x: i32) => x + 2]
+    println("{fs[1](10)}")
+    ধরি দ্বিগুণ = (x: i32) => x * 2
+    println("{দ্বিগুণ(21)}")
+    ধরি যোগ = ফাংশন(a: i32, b: i32): i32 { ফেরত a + b }
+    println("{যোগ(40, 2)}")
+    println("end")
+}

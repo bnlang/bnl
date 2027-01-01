@@ -1,0 +1,83 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// RISC-V processors without an operating system (microcontrollers; `--target riscv32imc-none`):
+// what every RISC-V chip has in machine mode: its interrupt switches (mstatus, mie) and its
+// cycle counter. The timer and interrupt controller around the processor are the chip's own
+// (CLINT, PLIC, an ESP32's interrupt matrix, ...): their addresses are in its reference
+// manual (`volatileRead` / `volatileWrite`, core.mem), and its package uses them.
+//
+//     import core.riscv
+//
+//     @interrupt("MachineTimer")
+//     function tick() { ... }          // called by the hardware
+//
+//     function main() {
+//         riscv.enableMachineInterrupt(riscv.MACHINE_TIMER)
+//         for { riscv.waitForInterrupt() }
+//     }
+
+// Interrupt numbers (mcause) of the processor's own interrupts, as `@interrupt` names them:
+public const MACHINE_SOFTWARE: u32 = 3 // "MachineSoftware"
+public const MACHINE_TIMER: u32 = 7    // "MachineTimer"
+public const MACHINE_EXTERNAL: u32 = 11 // "MachineExternal"; a chip's own: "IRQ16", ...
+
+// In the start code (bnl's assembly for RISC-V).
+@os("none")
+extern "C" function bnl_wait_for_interrupt()
+@os("none")
+extern "C" function bnl_enable_interrupts()
+@os("none")
+extern "C" function bnl_disable_interrupts()
+@os("none")
+extern "C" function bnl_barrier()
+@os("none")
+extern "C" function bnl_riscv_mie_set(bits: u32)
+@os("none")
+extern "C" function bnl_riscv_mie_clear(bits: u32)
+@os("none")
+extern "C" function bnl_riscv_cycles(): u32
+
+// Sleeps until an interrupt comes (WFI); its `@interrupt` function runs first.
+@os("none")
+public function waitForInterrupt() {
+    unsafe { bnl_wait_for_interrupt() }
+}
+
+// Lets interrupts through (mstatus.MIE; on when the program starts). Each kind is also
+// switched on by itself: enableMachineInterrupt.
+@os("none")
+public function enableInterrupts() {
+    unsafe { bnl_enable_interrupts() }
+}
+
+// Holds interrupts back until `enableInterrupts`.
+@os("none")
+public function disableInterrupts() {
+    unsafe { bnl_disable_interrupts() }
+}
+
+// Waits until every memory access before it has finished (FENCE, FENCE.I).
+@os("none")
+public function barrier() {
+    unsafe { bnl_barrier() }
+}
+
+// Lets interrupt `number` (0 to 31: MACHINE_TIMER, ..., or a chip's own) through (its bit in mie).
+@os("none")
+public function enableMachineInterrupt(number: u32) {
+    if number > 31 { panic("enableMachineInterrupt: 0 to 31") }
+    unsafe { bnl_riscv_mie_set(1 << number) }
+}
+
+@os("none")
+public function disableMachineInterrupt(number: u32) {
+    if number > 31 { panic("disableMachineInterrupt: 0 to 31") }
+    unsafe { bnl_riscv_mie_clear(1 << number) }
+}
+
+// The processor's cycle counter (mcycle, its low 32 bits): counts every clock cycle.
+@os("none")
+public function cycles(): u32 {
+    return unsafe { bnl_riscv_cycles() }
+}

@@ -1,0 +1,40 @@
+// exit: 0
+// Box (one owner) and shared (several owners); if let through a reference.
+import alloc.box { Box }
+import alloc.shared { shared }
+
+struct Noisy {
+    name: &str
+    function drop(mut self) { println("drop {self.name}") }
+}
+
+struct Node {
+    value: i32
+    next: Box[Node]?
+}
+
+function sum(n: &Node): i32 {
+    var total = n.value
+    if let next = &n.next { total += sum(next.get()) }
+    return total
+}
+
+function main() {
+    var b = Box.new(5)
+    *b.getMut() += 1
+    println("box {*b.get()}")
+    let list = Node { value: 1, next: Box.new(Node { value: 2, next: Box.new(Node { value: 3, next: null }) }) }
+    println("sum {sum(&list)}")
+    let nb = Box.new(Noisy { name: "boxed" })
+    let n = nb.take()
+    println("taken {n.name}")
+    let a = shared.new(Noisy { name: "shared" })
+    let c = a.share()
+    println("owners {a.owners()} {c.get().name}")
+    {
+        let d = c.share()
+        println("owners {d.owners()}")
+    }
+    println("owners {a.owners()}")
+    println("end")
+}

@@ -1,0 +1,8 @@
+digit 7
+bad: not a digit: x
+ab
+(empty)
+(too long: 6)
+not saved: disk full
+big 5
+n -1

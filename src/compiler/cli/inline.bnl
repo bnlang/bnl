@@ -1,0 +1,142 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// `bnl run -e CODE` and `bnl run -` (the code from standard input): a program written on the
+// command line. Code without `function main` gets one around its statements:
+//
+//     import std.fs                          import std.fs; function main(): ! {
+//     let t = fs.readFile("a.txt")?    ->    let t = fs.readFile("a.txt")?
+//     println("{t.len()}")                   println("{t.len()}")
+//                                            }
+//
+// The added text goes after the last token before the statements, and on a line after the
+// code (or, with declarations after the statements, after the last one), so every line keeps
+// its number. Code that starts with a statement gets a line before it that messages do not
+// count (SourceFile.hiddenLines).
+
+import alloc.list { List }
+import app.basic.diagnostics { Diagnostics }
+import app.lex.lexer { Lexer }
+import app.lex.token { Token, TokenKind, Keywords }
+
+public struct InlineProgram {
+    public text: List[u8]       // the program to build
+    public hiddenLines: u32     // lines before the code that messages do not count
+    public error: string        // what is wrong with the code, or ""
+}
+
+const MAIN_START = "function main(): ! {{"
+
+// One top-level piece: from one line break (or `;`) to the next, outside brackets.
+struct Piece {
+    first: usize // token indexes
+    last: usize
+    declaration: bool
+}
+
+// The program to build from `code`.
+public function inlineProgram(code: &str): InlineProgram {
+    var out = InlineProgram { text: List.new(), hiddenLines: 0, error: string.new() }
+    var quiet = Diagnostics.new(false) // the build reports what is wrong with the tokens
+    let keywords = Keywords.new()
+    var lexer = Lexer.new(code.bytes(), 0, &mut quiet, &keywords)
+    let tokens = lexer.tokenize()
+    let t = tokens.items()
+    let pieces = piecesOf(t)
+    var first: usize? = null
+    var last: usize = 0
+    for i, p in pieces {
+        if p.declaration {
+            if isMain(t, &p) {
+                out.text.pushAll(code.bytes())
+                return out
+            }
+        } else {
+            if first == null { first = i }
+            last = i
+        }
+    }
+    let start = first or { // declarations only: built as it is
+        out.text.pushAll(code.bytes())
+        return out
+    }
+    for i in start..last + 1 {
+        if pieces.items()[i].declaration {
+            out.error.push("put the declarations (function, struct, const, ...) before or after the statements, not between them")
+            return out
+        }
+    }
+    let b = code.bytes()
+    let closeAt = t[pieces.items()[last].last].hi as usize
+    let firstToken = pieces.items()[start].first
+    if firstToken == 0 {
+        out.text.pushAll(MAIN_START.bytes())
+        out.text.push('\n' as u8)
+        out.hiddenLines = 1
+        out.text.pushAll(&b[0..closeAt])
+    } else {
+        // after the token before the statements (a `;` or the end of a declaration)
+        var k = firstToken - 1
+        while k > 0 && t[k].kind == TokenKind.Newline { k -= 1 }
+        let openAt = t[k].hi as usize
+        out.text.pushAll(&b[0..openAt])
+        out.text.pushAll("; ".bytes()) // ends the declaration's line
+        out.text.pushAll(MAIN_START.bytes())
+        out.text.pushAll(&b[openAt..closeAt])
+    }
+    if last + 1 == pieces.len() { // nothing after the statements: `}` on a line after the code
+        out.text.pushAll(&b[closeAt..])
+        out.text.pushAll("\n}}\n".bytes())
+    } else { // declarations after them: `}` after the last statement, on its line
+        out.text.pushAll(" }}".bytes())
+        out.text.pushAll(&b[closeAt..])
+    }
+    return out
+}
+
+// The top-level pieces of the tokens: a piece that starts with `.` continues the one before.
+function piecesOf(t: &[]Token): List[Piece] {
+    var pieces: List[Piece] = List.new()
+    var depth: i32 = 0
+    var start: usize? = null
+    var i: usize = 0
+    while i < t.len() {
+        let k = t[i].kind
+        let ends = depth == 0 && (k == TokenKind.Newline || k == TokenKind.Semi || k == TokenKind.Eof)
+        if ends {
+            if let s = start {
+                if t[s].kind == TokenKind.Dot && pieces.len() > 0 {
+                    let n = pieces.len() - 1
+                    pieces.itemsMut()[n].last = i - 1
+                } else {
+                    pieces.push(Piece { first: s, last: i - 1, declaration: startsDeclaration(t, s) })
+                }
+                start = null
+            }
+        } else {
+            if start == null { start = i }
+            if k == TokenKind.LParen || k == TokenKind.LBracket || k == TokenKind.LBrace { depth += 1 }
+            if k == TokenKind.RParen || k == TokenKind.RBracket || k == TokenKind.RBrace { depth -= 1 }
+        }
+        i += 1
+    }
+    return pieces
+}
+
+// Whether the piece at token `s` declares something (it stays outside main).
+function startsDeclaration(t: &[]Token, s: usize): bool {
+    let k = t[s].kind
+    if k == TokenKind.KwAsync { return s + 1 < t.len() && t[s + 1].kind == TokenKind.KwFunction }
+    return k == TokenKind.KwFunction || k == TokenKind.KwStruct || k == TokenKind.KwEnum ||
+           k == TokenKind.KwInterface || k == TokenKind.KwImplement || k == TokenKind.KwType ||
+           k == TokenKind.KwPublic || k == TokenKind.KwImport || k == TokenKind.KwConst ||
+           k == TokenKind.KwStatic || k == TokenKind.KwExtern || k == TokenKind.At
+}
+
+// Whether the piece is `function main` (or `public` / `async` ones).
+function isMain(t: &[]Token, p: &Piece): bool {
+    var i = p.first
+    while i <= p.last && (t[i].kind == TokenKind.KwPublic || t[i].kind == TokenKind.KwAsync) { i += 1 }
+    return i + 1 <= p.last && t[i].kind == TokenKind.KwFunction && t[i + 1].kind == TokenKind.Ident &&
+           t[i + 1].value.text() == "main"
+}

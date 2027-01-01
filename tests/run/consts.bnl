@@ -1,0 +1,30 @@
+// exit: 1
+// Constants are computed while compiling. Order does not matter at the top level.
+
+const AREA = WIDTH * HEIGHT
+const WIDTH = 8
+const HEIGHT: i32 = 5
+const MASK: u32 = 1 << 5 | 1
+const BIG: i64 = 1 << 40
+const RATE = 1.5
+const LETTER = 'ক'
+const READY = WIDTH > 4 && !false
+const NEG = -128i8
+
+function main(): i32 {
+    if AREA != 40 { return 10 }
+    if MASK != 33 { return 11 }
+    if BIG >> 40 != 1 { return 12 }
+    if RATE * 2.0 != 3.0 { return 13 }
+    if LETTER as u32 != 0x0995 { return 14 }
+    if !READY { return 15 }
+    if NEG as i32 != -128 { return 16 }
+
+    const STEP = 3
+    var total = 0
+    for i in 0..STEP {
+        total += i                          // 0 + 1 + 2
+    }
+    if total != 3 { return 17 }
+    return 1
+}

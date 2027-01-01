@@ -1,0 +1,87 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The headers of HTTP requests and responses. A part of std.http (std/http.bnl names what
+// it shares): `import std.http` to use it.
+
+import alloc.list { List }
+import std.http.message { sameName }
+import std.http.client { get }
+
+// A header: "Content-Type: text/html".
+public struct Header {
+    public name: string
+    public value: string
+}
+
+// The headers of a request or response, in order. Names are compared without caring about
+// upper and lower case ("content-type" finds "Content-Type").
+public struct Headers {
+    entries: List[Header]
+
+    public function new(): Headers { return Headers { entries: List.new() } }
+
+    // The value of the first header called `name`, or null.
+    public function get(self, name: &str): &str? {
+        for h in self.entries {
+            if sameName(h.name.text(), name) { return h.value.text() }
+        }
+        return null
+    }
+
+    public function has(self, name: &str): bool {
+        for h in self.entries {
+            if sameName(h.name.text(), name) { return true }
+        }
+        return false
+    }
+
+    // Sets the header: replaces every header called `name`.
+    public function set(mut self, name: &str, value: &str) {
+        self.remove(name)
+        self.add(name, value)
+    }
+
+    // Adds a header (another with the same name may be there: Set-Cookie, ...).
+    public function add(mut self, name: &str, value: &str) {
+        self.entries.push(Header { name: string.from(name), value: string.from(value) })
+    }
+
+    // Removes every header called `name`.
+    public function remove(mut self, name: &str) {
+        var k: usize = 0
+        while k < self.entries.len() {
+            if sameName(self.entries.items()[k].name.text(), name) {
+                self.entries.remove(k)
+            } else {
+                k += 1
+            }
+        }
+    }
+
+    public function len(self): usize { return self.entries.len() }
+
+    // Every header, in order.
+    public function items(self): &[]Header { return self.entries.items() }
+
+    // Whether header `name` holds `token` in its comma-separated list (any case):
+    // `hasToken("Connection", "close")`.
+    public function hasToken(self, name: &str, token: &str): bool {
+        for h in self.entries {
+            if !sameName(h.name.text(), name) { continue }
+            let v = h.value.bytes()
+            var i: usize = 0
+            while i <= v.len() {
+                var end = i
+                while end < v.len() && v[end] != ',' as u8 { end += 1 }
+                var a = i
+                var b = end
+                while a < b && (v[a] == ' ' as u8 || v[a] == '\t' as u8) { a += 1 }
+                while b > a && (v[b - 1] == ' ' as u8 || v[b - 1] == '\t' as u8) { b -= 1 }
+                if sameName(&h.value.text()[a..b], token) { return true }
+                i = end + 1
+            }
+        }
+        return false
+    }
+}

@@ -1,0 +1,115 @@
+// Structs passed by value to and from C (`@repr("C")`), C function pointers, Bnlang
+// functions C calls (`extern "C"` with a body) and `@export`. The C side is structs.c.
+
+@repr("C")
+struct Small { a: i32, b: i32 }
+@repr("C")
+struct Pair { a: i64, b: i64 }
+@repr("C")
+struct Mixed { a: i32, b: f32, c: f64 }
+@repr("C")
+struct V2 { x: f32, y: f32 }
+@repr("C")
+struct V3 { x: f32, y: f32, z: f32 }
+@repr("C")
+struct V4d { x: f64, y: f64, z: f64, w: f64 }
+@repr("C")
+struct Big { v: [10]i32 }
+@repr("C")
+struct Tiny { a: u8, b: u8, c: u8 }
+@repr("C")
+struct Nested { inner: Small, tag: u8 }
+
+extern "C" function make_small(s: i32): Small
+extern "C" function sum_small(v: Small): i64
+extern "C" function make_pair(s: i32): Pair
+extern "C" function sum_pair(v: Pair): i64
+extern "C" function make_mixed(s: i32): Mixed
+extern "C" function sum_mixed(v: Mixed): f64
+extern "C" function make_v2(s: f32): V2
+extern "C" function sum_v2(v: V2): f32
+extern "C" function make_v3(s: f32): V3
+extern "C" function sum_v3(v: V3): f32
+extern "C" function make_v4d(s: f64): V4d
+extern "C" function sum_v4d(v: V4d): f64
+extern "C" function make_big(s: i32): Big
+extern "C" function sum_big(v: Big): i64
+extern "C" function make_tiny(s: i32): Tiny
+extern "C" function sum_tiny(v: Tiny): i32
+extern "C" function make_nested(s: i32): Nested
+extern "C" function sum_nested(v: Nested): i32
+extern "C" function spill(a: Pair, b: Pair, c: Pair, d: Pair, e: i32): i64
+extern "C" function widen(a: i8, b: u16, c: bool): i32
+extern "C" function narrow(x: i32): i8
+extern "C" function apply_small(f: extern "C" function(Small, i32): i64, v: Small, k: i32): i64
+extern "C" function apply_mixed(f: extern "C" function(Mixed): Mixed, v: Mixed): Mixed
+extern "C" function apply_big(f: extern "C" function(Big, V3): Big, v: Big, w: V3): Big
+extern "C" function call_exports(): i32
+
+// Called by C through its address.
+extern "C" function onSmall(v: Small, k: i32): i64 {
+    return (v.a + v.b) as i64 * k as i64
+}
+
+extern "C" function onMixed(v: Mixed): Mixed {
+    return Mixed { a: v.a * 2, b: v.b * 2.0, c: v.c * 2.0 }
+}
+
+extern "C" function onBig(v: Big, w: V3): Big {
+    var out = v
+    for i in 0..10 { out.v[i] = v.v[i] * 2 + (w.x + w.y + w.z) as i32 }
+    return out
+}
+
+// Called by C by name.
+@export("bnl_scale")
+function scale(p: Pair, k: i32): i64 {
+    return (p.a * 10 + p.b) * k as i64
+}
+
+@export("bnl_swap")
+function swap(v: V2): V2 {
+    return V2 { x: v.y, y: v.x }
+}
+
+function hundredths(x: f64): i64 { return (x * 100.0) as i64 }
+
+function main() {
+    unsafe {
+        let s = make_small(7)
+        println("small {s.a} {s.b} {sum_small(s)} {sum_small(Small { a: 3, b: 4 })}")
+        let p = make_pair(5)
+        println("pair {p.a} {p.b} {sum_pair(p)}")
+        let m = make_mixed(3)
+        println("mixed {m.a} {hundredths(m.b as f64)} {hundredths(m.c)} {hundredths(sum_mixed(m))}")
+        let v2 = make_v2(1.5)
+        println("v2 {hundredths(v2.x as f64)} {hundredths(v2.y as f64)} {hundredths(sum_v2(v2) as f64)}")
+        let v3 = make_v3(2.0)
+        println("v3 {hundredths(v3.z as f64)} {hundredths(sum_v3(v3) as f64)}")
+        let v4 = make_v4d(1.25)
+        println("v4d {hundredths(v4.w)} {hundredths(sum_v4d(v4))}")
+        let b = make_big(4)
+        println("big {b.v[0]} {b.v[9]} {sum_big(b)}")
+        let t = make_tiny(9)
+        println("tiny {t.a} {t.b} {t.c} {sum_tiny(t)}")
+        let n = make_nested(6)
+        println("nested {n.inner.a} {n.inner.b} {n.tag} {sum_nested(n)}")
+        println("spill {spill(make_pair(1), make_pair(2), make_pair(3), make_pair(4), 9)}")
+        println("widen {widen(-5, 60000, true)} {narrow(300)} {narrow(-129)}")
+
+        println("callback small {apply_small(onSmall, Small { a: 2, b: 3 }, 4)}")
+        let cm = apply_mixed(onMixed, Mixed { a: 5, b: 1.5, c: 0.75 })
+        println("callback mixed {cm.a} {hundredths(cm.b as f64)} {hundredths(cm.c)}")
+        let cb = apply_big(onBig, make_big(1), V3 { x: 1.0, y: 2.0, z: 3.0 })
+        println("callback big {cb.v[0]} {cb.v[9]}")
+
+        // A C function's address: kept in a variable, compared with 0, called.
+        let f: extern "C" function(Pair): i64 = sum_pair
+        println("address {f(Pair { a: 1 << 33, b: 2 })} {f as usize != 0}")
+        let g = onSmall
+        println("own address {g(Small { a: 1, b: 1 }, 5)}")
+        println("exports {call_exports()}")
+    }
+    // A Bnlang function C calls is a normal function in Bnlang too: no `unsafe` needed.
+    println("direct {onSmall(Small { a: 10, b: 20 }, 2)} {scale(Pair { a: 1, b: 2 }, 3)}")
+}

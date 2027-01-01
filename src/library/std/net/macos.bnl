@@ -1,0 +1,236 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// macOS: sockets through the C library (libSystem); errors are errno numbers, given as
+// minus them. A part of std.net (net.bnl and net/: one module).
+
+import alloc.list { List }
+import core.bytes
+import std.libc
+import std.net { IpAddress }
+import std.net.addrinfo { addressInfo }
+
+// ---- macOS -------------------------------------------------------------------------------
+// The C library (libSystem); errors are errno numbers, given as minus them.
+
+@os("macos")
+const AF_INET6: i32 = 30
+@os("macos")
+const SOL_SOCKET: i32 = 0xFFFF
+@os("macos")
+const SO_REUSEADDR: i32 = 4
+@os("macos")
+const SO_BROADCAST: i32 = 0x20
+@os("macos")
+const SO_ERROR: i32 = 0x1007
+@os("macos")
+const IN_PROGRESS: isize = 36 // EINPROGRESS
+
+@os("macos")
+function errno(): isize {
+    unsafe { return 0 - *libc.errnoAddress() as isize }
+}
+
+@os("macos")
+function systemSocket(family: i32, kind: i32): isize {
+    var s: i32 = 0
+    unsafe { s = libc.socket(family, kind, 0) }
+    if s < 0 { return errno() }
+    noSignals(s as isize)
+    return s as isize
+}
+
+// No SIGPIPE (which ends the program) when writing to a closed connection; and not passed
+// to programs it starts.
+@os("macos")
+function noSignals(h: isize) {
+    var one: i32 = 1
+    unsafe {
+        libc.setsockopt(h as i32, 0xFFFF, 0x1022, &one as *const i32 as *const u8, 4) // SO_NOSIGPIPE
+        libc.fcntl(h as i32, 2, 1) // F_SETFD, FD_CLOEXEC
+    }
+}
+
+@os("macos")
+function systemClose(h: isize) {
+    unsafe { libc.close(h as i32) }
+}
+
+@os("macos")
+function systemConnect(h: isize, address: &[]u8): isize {
+    unsafe {
+        if libc.connect(h as i32, address.ptr(), address.len() as u32) != 0 { return errno() }
+    }
+    return 0
+}
+
+@os("macos")
+function systemBind(h: isize, address: &[]u8): isize {
+    unsafe {
+        if libc.bind(h as i32, address.ptr(), address.len() as u32) != 0 { return errno() }
+    }
+    return 0
+}
+
+@os("macos")
+function systemListen(h: isize, backlog: i32): isize {
+    unsafe {
+        if libc.listen(h as i32, backlog) != 0 { return errno() }
+    }
+    return 0
+}
+
+@os("macos")
+function systemAccept(h: isize): isize {
+    var s: i32 = 0
+    unsafe { s = libc.accept(h as i32, 0 as *mut u8, 0 as *mut u32) }
+    if s < 0 { return errno() }
+    noSignals(s as isize)
+    return s as isize
+}
+
+@os("macos")
+function systemReceive(h: isize, buffer: &mut []u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = libc.recvfrom(h as i32, buffer.ptr() as *mut u8, buffer.len(), 0, 0 as *mut u8, 0 as *mut u32) }
+        if n >= 0 { return n }
+        let e = errno()
+        if e != -4 { return e }
+    }
+}
+
+@os("macos")
+function systemSend(h: isize, data: &[]u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = libc.sendto(h as i32, data.ptr(), data.len(), 0, 0 as *const u8, 0) }
+        if n >= 0 { return n }
+        let e = errno()
+        if e != -4 { return e }
+    }
+}
+
+@os("macos")
+function systemSendTo(h: isize, data: &[]u8, address: &[]u8): isize {
+    var n: isize = 0
+    unsafe { n = libc.sendto(h as i32, data.ptr(), data.len(), 0, address.ptr(), address.len() as u32) }
+    if n < 0 { return errno() }
+    return n
+}
+
+@os("macos")
+function systemReceiveFrom(h: isize, buffer: &mut []u8, from: &mut [128]u8): isize {
+    var length: u32 = 128
+    for {
+        var n: isize = 0
+        unsafe { n = libc.recvfrom(h as i32, buffer.ptr() as *mut u8, buffer.len(), 0, from.ptr() as *mut u8, &mut length as *mut u32) }
+        if n >= 0 { return n }
+        let e = errno()
+        if e != -4 { return e }
+    }
+}
+
+@os("macos")
+function systemShutdown(h: isize, how: i32): isize {
+    unsafe {
+        if libc.shutdown(h as i32, how) != 0 { return errno() }
+    }
+    return 0
+}
+
+@os("macos")
+function systemSetOption(h: isize, level: i32, name: i32, value: i32): isize {
+    var v = value
+    unsafe {
+        if libc.setsockopt(h as i32, level, name, &v as *const i32 as *const u8, 4) != 0 { return errno() }
+    }
+    return 0
+}
+
+@os("macos")
+function connectOutcome(h: isize): isize { return systemGetOption(h, SOL_SOCKET, SO_ERROR) }
+
+@os("macos")
+function systemGetOption(h: isize, level: i32, name: i32): isize {
+    var v: i32 = 0
+    var length: u32 = 4
+    unsafe {
+        if libc.getsockopt(h as i32, level, name, &mut v as *mut i32 as *mut u8, &mut length as *mut u32) != 0 { return errno() }
+    }
+    return v as isize
+}
+
+@os("macos")
+function systemAddress(h: isize, peer: bool, out: &mut [128]u8): isize {
+    var length: u32 = 128
+    var r: i32 = 0
+    unsafe {
+        if peer { r = libc.getpeername(h as i32, out.ptr() as *mut u8, &mut length as *mut u32) } else { r = libc.getsockname(h as i32, out.ptr() as *mut u8, &mut length as *mut u32) }
+    }
+    if r != 0 { return errno() }
+    return 0
+}
+
+@os("macos")
+function systemPoll(h: isize, forWrite: bool, millis: i32): isize {
+    var fd: [8]u8 = [0; 8]
+    bytes.putU32Le(&mut fd, 0, h as u32)
+    bytes.putU16Le(&mut fd, 4, if forWrite { 4 } else { 1 }) // POLLOUT / POLLIN
+    var r: i32 = 0
+    unsafe { r = libc.poll(fd.ptr() as *mut u8, 1, millis) }
+    if r < 0 { return errno() }
+    return r as isize
+}
+
+@os("macos")
+function systemSetBlocking(h: isize, blocking: bool): isize {
+    var flags: i32 = 0
+    unsafe { flags = libc.fcntl(h as i32, 3, 0) } // F_GETFL
+    if flags < 0 { return errno() }
+    let wanted = if blocking { flags & !4 } else { flags | 4 } // O_NONBLOCK
+    unsafe {
+        if libc.fcntl(h as i32, 4, wanted) < 0 { return errno() } // F_SETFL
+    }
+    return 0
+}
+
+@os("macos")
+function udpQuirks(h: isize) {}
+
+// sockaddr starts with its length and family, a byte each.
+@os("macos")
+function putFamily(out: &mut [128]u8, family: i32, length: usize) {
+    out[0] = length as u8
+    out[1] = family as u8
+}
+
+@os("macos")
+function familyOf(raw: &[128]u8): i32 { return raw[1] as i32 }
+
+@os("macos")
+function errorKind(code: isize): ErrorKind {
+    return match 0 - code {
+        61 => ErrorKind.ConnectionRefused,
+        54 => ErrorKind.ConnectionReset,
+        53 => ErrorKind.ConnectionAborted,
+        60 => ErrorKind.TimedOut,
+        48 => ErrorKind.AddressInUse,
+        49 => ErrorKind.AddressNotAvailable,
+        51 | 65 => ErrorKind.NetworkUnreachable,
+        57 => ErrorKind.NotConnected,
+        32 => ErrorKind.BrokenPipe,
+        1 | 13 => ErrorKind.PermissionDenied,
+        35 => ErrorKind.WouldBlock,
+        4 => ErrorKind.Interrupted,
+        22 => ErrorKind.InvalidInput,
+        2 => ErrorKind.NotFound,      // a local socket's path
+        102 => ErrorKind.Unsupported, // EOPNOTSUPP: a file system without local sockets
+        _ => ErrorKind.Other,
+    }
+}
+
+@os("macos")
+function systemLookup(host: &str, out: &mut List[IpAddress]): ! {
+    addressInfo(host, out)?
+}

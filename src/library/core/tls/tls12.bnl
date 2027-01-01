@@ -1,0 +1,237 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// TLS (core.tls): the functions of Connection for TLS 1.2 (client).
+
+import alloc.list { List }
+import core.bytes
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.hmac
+import core.crypto.gcm { AesGcm }
+import core.crypto.chacha { ChaCha20Poly1305 }
+import core.crypto.x25519
+import core.crypto.ecdsa
+import core.crypto.ecdsa { Curve }
+import core.x509 { Certificate, Pool }
+import core.tls { Connection, CERTIFICATE, CERTIFICATE_REQUEST, CHANGE_CIPHER_SPEC, CLIENT_KEY_EXCHANGE, CONNECTED, FINISHED, HANDSHAKE, MAX_PLAIN, SCHEMES, SERVER_HELLO_DONE, SERVER_KEY_EXCHANGE, WAIT12_CERTIFICATE, WAIT12_CHANGE_CIPHER, WAIT12_FINISHED, WAIT12_HELLO_DONE, WAIT12_KEY_EXCHANGE, makeNonce, prf, pushRecord, pushU24 }
+
+implement Connection {
+    // ---- TLS 1.2 (client) ----
+
+    function message12(mut self, contentType: u8, message: List[u8], roots: &Pool): ! {
+        let body = &message.items()[4..]
+        if contentType == CERTIFICATE && self.state == WAIT12_CERTIFICATE {
+            // a list of certificates, each with a 3-byte length
+            if body.len() < 3 { return error(self.failWith(50, "a broken Certificate message")) }
+            let listLength = ((body[0] as usize) << 16) | ((body[1] as usize) << 8) | body[2] as usize
+            if 3 + listLength != body.len() { return error(self.failWith(50, "a broken Certificate message")) }
+            var at: usize = 3
+            while at < body.len() {
+                if at + 3 > body.len() { return error(self.failWith(50, "a broken certificate entry")) }
+                let size = ((body[at] as usize) << 16) | ((body[at + 1] as usize) << 8) | body[at + 2] as usize
+                at += 3
+                if size == 0 || at + size > body.len() { return error(self.failWith(50, "a broken certificate entry")) }
+                let c = Certificate.fromDer(&body[at..at + size]) or err { return error(self.failWith(42, "the server's certificate cannot be read: {err.message}")) }
+                self.chain.push(c)
+                at += size
+            }
+            self.checkChain(roots)?
+            self.transcript.pushAll(message.items())
+            self.state = WAIT12_KEY_EXCHANGE
+        } else if contentType == SERVER_KEY_EXCHANGE && self.state == WAIT12_KEY_EXCHANGE {
+            self.serverKeyExchange(body)?
+            self.transcript.pushAll(message.items())
+            self.state = WAIT12_HELLO_DONE
+        } else if contentType == CERTIFICATE_REQUEST && self.state == WAIT12_HELLO_DONE && !self.certificateRequested {
+            self.certificateRequested = true
+            self.transcript.pushAll(message.items())
+        } else if contentType == SERVER_HELLO_DONE && self.state == WAIT12_HELLO_DONE {
+            if body.len() != 0 { return error(self.failWith(50, "a broken ServerHelloDone")) }
+            self.transcript.pushAll(message.items())
+            self.clientKeyExchange()?
+            self.state = WAIT12_CHANGE_CIPHER
+        } else if contentType == FINISHED && self.state == WAIT12_FINISHED {
+            let th = hash.digest(self.algorithm, self.transcript.items())
+            let expected = prf(self.algorithm, self.master.items(), "server finished", th.items(), 12)
+            if !bytes.equalSecret(expected.items(), body) { return error(self.failWith(51, "the server's Finished is not valid")) }
+            bytes.wipe(self.master.itemsMut())
+            self.transcript.clear()
+            self.state = CONNECTED
+        } else {
+            return error(self.failWith(10, "the server sent handshake message {contentType} out of order"))
+        }
+    }
+
+    // ECDHE parameters signed by the server's certificate key.
+    function serverKeyExchange(mut self, b: &[]u8): ! {
+        if b.len() < 4 || b[0] != 3 { return error(self.failWith(40, "the server's key exchange is not ECDHE with a named curve")) }
+        let group = bytes.u16Be(b, 1)
+        if group != 0x001d && group != 0x0017 && group != 0x0018 { return error(self.failWith(47, "the server chose key exchange group {group}, which was not offered")) }
+        let pointLength = b[3] as usize
+        let paramsEnd = 4 + pointLength
+        if paramsEnd + 4 > b.len() { return error(self.failWith(50, "a broken ServerKeyExchange")) }
+        let scheme = bytes.u16Be(b, paramsEnd)
+        let sigLength = bytes.u16Be(b, paramsEnd + 2) as usize
+        if paramsEnd + 4 + sigLength != b.len() { return error(self.failWith(50, "a broken ServerKeyExchange")) }
+        // the signature kind must fit the suite (ECDSA or RSA) and have been offered
+        let ecdsaSuite = self.suite == 0xC02B || self.suite == 0xC02C || self.suite == 0xCCA9
+        let ecdsaScheme = scheme == 0x0403 || scheme == 0x0503 || scheme == 0x0603
+        var offered = false
+        for s in SCHEMES {
+            if s == scheme { offered = true }
+        }
+        if !offered || ecdsaSuite != ecdsaScheme { return error(self.failWith(47, "the server signed with scheme {scheme}, which does not fit")) }
+        if self.chain.items()[0].hasRsaKey() == ecdsaSuite { return error(self.failWith(42, "the server's certificate key does not fit the cipher suite")) }
+        var signed: List[u8] = List.new()
+        signed.pushAll(&self.random)
+        signed.pushAll(&self.serverRandom)
+        signed.pushAll(&b[0..paramsEnd])
+        if !self.chain.items()[0].checkTls12Signature(scheme, signed.items(), &b[paramsEnd + 4..]) {
+            return error(self.failWith(51, "the server's key exchange signature is not valid"))
+        }
+        self.peerGroup = group
+        self.peerKey.clear()
+        self.peerKey.pushAll(&b[4..paramsEnd])
+    }
+
+    // Our side: Certificate (empty) if asked, ClientKeyExchange, ChangeCipherSpec, Finished.
+    function clientKeyExchange(mut self): ! {
+        if self.certificateRequested {
+            let empty: [7]u8 = [CERTIFICATE, 0, 0, 3, 0, 0, 0]
+            self.transcript.pushAll(&empty)
+            pushRecord(&mut self.output, HANDSHAKE, 0x0303, &empty)
+        }
+        var ours: List[u8] = List.new()
+        var premaster: List[u8] = List.new()
+        if self.peerGroup == 0x001d {
+            if self.peerKey.len() != 32 { return error(self.failWith(47, "a broken X25519 key from the server")) }
+            ours.pushAll(&x25519.publicKey(&self.keySecret))
+            let shared = x25519.sharedSecret(&self.keySecret, self.peerKey.items()) or err { return error(self.failWith(47, err.message.text())) }
+            premaster.pushAll(&shared)
+        } else {
+            let curve = if self.peerGroup == 0x0017 { Curve.P256 } else { Curve.P384 }
+            // the scalar: from our key secret, below the order (its top bit cleared)
+            let derived = hmac.compute(Algorithm.Sha384, &self.keySecret, "bnl ecdhe".bytes())
+            var scalar: List[u8] = List.new()
+            scalar.pushAll(&derived.items()[0..ecdsa.size(curve)])
+            scalar.itemsMut()[0] = scalar.items()[0] & 0x7F
+            ours = ecdsa.publicKeyOf(curve, scalar.items())?
+            premaster = ecdsa.sharedSecret(curve, scalar.items(), self.peerKey.items()) or err {
+                return error(self.failWith(47, "the server's key: {err.message}"))
+            }
+            bytes.wipe(scalar.itemsMut())
+        }
+        bytes.wipe(&mut self.keySecret)
+        var m: List[u8] = List.new()
+        m.push(CLIENT_KEY_EXCHANGE)
+        pushU24(&mut m, 1 + ours.len())
+        m.push(ours.len() as u8)
+        m.pushAll(ours.items())
+        self.transcript.pushAll(m.items())
+        pushRecord(&mut self.output, HANDSHAKE, 0x0303, m.items())
+        // the master secret and the keys
+        if self.extendedMaster {
+            let th = hash.digest(self.algorithm, self.transcript.items())
+            self.master = prf(self.algorithm, premaster.items(), "extended master secret", th.items(), 48)
+        } else {
+            var randoms: List[u8] = List.new()
+            randoms.pushAll(&self.random)
+            randoms.pushAll(&self.serverRandom)
+            self.master = prf(self.algorithm, premaster.items(), "master secret", randoms.items(), 48)
+        }
+        bytes.wipe(premaster.itemsMut())
+        let keyLength: usize = if self.suite == 0xC02B || self.suite == 0xC02F { 16 } else { 32 }
+        let ivLength: usize = if self.usesChaCha() { 12 } else { 4 }
+        var seed: List[u8] = List.new()
+        seed.pushAll(&self.serverRandom)
+        seed.pushAll(&self.random)
+        var block = prf(self.algorithm, self.master.items(), "key expansion", seed.items(), 2 * keyLength + 2 * ivLength)
+        let k = block.items()
+        var clientKey: List[u8] = List.new()
+        clientKey.pushAll(&k[0..keyLength])
+        var serverKey: List[u8] = List.new()
+        serverKey.pushAll(&k[keyLength..2 * keyLength])
+        self.writing.key = clientKey
+        self.reading.key = serverKey
+        self.writing.iv = [0; 12]
+        self.reading.iv = [0; 12]
+        for i in 0..ivLength {
+            self.writing.iv[i] = k[2 * keyLength + i]
+            self.reading.iv[i] = k[2 * keyLength + ivLength + i]
+        }
+        bytes.wipe(block.itemsMut())
+        self.writing.sequence = 0
+        self.reading.sequence = 0
+        let ccs: [1]u8 = [1]
+        pushRecord(&mut self.output, CHANGE_CIPHER_SPEC, 0x0303, &ccs)
+        self.writing.active = true
+        let th = hash.digest(self.algorithm, self.transcript.items())
+        let verifyData = prf(self.algorithm, self.master.items(), "client finished", th.items(), 12)
+        var f: List[u8] = List.new()
+        f.push(FINISHED)
+        pushU24(&mut f, 12)
+        f.pushAll(verifyData.items())
+        self.transcript.pushAll(f.items())
+        self.seal(HANDSHAKE, f.items())
+    }
+
+    function usesChaCha(self): bool { return self.suite == 0x1303 || self.suite == 0xCCA8 || self.suite == 0xCCA9 }
+
+    // A TLS 1.2 record: AES-GCM with an explicit nonce, or ChaCha20-Poly1305 (RFC 7905).
+    function seal12(mut self, contentType: u8, content: &[]u8) {
+        let sequence = self.writing.sequence
+        self.writing.sequence += 1
+        var aad: List[u8] = List.new()
+        bytes.pushU64Be(&mut aad, sequence)
+        aad.push(contentType)
+        bytes.pushU16Be(&mut aad, 0x0303)
+        bytes.pushU16Be(&mut aad, content.len() as u16)
+        let chacha = self.usesChaCha()
+        let length = content.len() + 16 + (if chacha { 0 } else { 8 })
+        self.output.push(contentType)
+        bytes.pushU16Be(&mut self.output, 0x0303)
+        bytes.pushU16Be(&mut self.output, length as u16)
+        if chacha {
+            let nonce = makeNonce(&self.writing.iv, sequence)
+            let c = ChaCha20Poly1305.new(self.writing.key.items()) or err { panic("TLS: a bad key length") }
+            c.seal(&nonce, aad.items(), content, &mut self.output) or err { panic("TLS: seal") }
+        } else {
+            var nonce: [12]u8 = [0; 12]
+            for i in 0..4 { nonce[i] = self.writing.iv[i] }
+            for i in 0..8 { nonce[4 + i] = (sequence >> (56 - 8 * i) as u64) as u8 }
+            self.output.pushAll(&nonce[4..12])
+            let c = AesGcm.new(self.writing.key.items()) or err { panic("TLS: a bad key length") }
+            c.seal(&nonce, aad.items(), content, &mut self.output) or err { panic("TLS: seal") }
+        }
+    }
+
+    function open12(mut self, head: &[5]u8, body: &[]u8): List[u8]! {
+        let sequence = self.reading.sequence
+        self.reading.sequence += 1
+        let chacha = self.usesChaCha()
+        let overhead: usize = if chacha { 16 } else { 24 }
+        if body.len() < overhead { return error(self.failWith(20, "a record from the server is too short")) }
+        var aad: List[u8] = List.new()
+        bytes.pushU64Be(&mut aad, sequence)
+        aad.push(head[0])
+        bytes.pushU16Be(&mut aad, 0x0303)
+        bytes.pushU16Be(&mut aad, (body.len() - overhead) as u16)
+        var out: List[u8] = List.new()
+        var ok = true
+        if chacha {
+            let nonce = makeNonce(&self.reading.iv, sequence)
+            let c = ChaCha20Poly1305.new(self.reading.key.items())?
+            c.open(&nonce, aad.items(), body, &mut out) or err { ok = false }
+        } else {
+            var nonce: [12]u8 = [0; 12]
+            for i in 0..4 { nonce[i] = self.reading.iv[i] }
+            for i in 0..8 { nonce[4 + i] = body[i] }
+            let c = AesGcm.new(self.reading.key.items())?
+            c.open(&nonce, aad.items(), &body[8..], &mut out) or err { ok = false }
+        }
+        if !ok { return error(self.failWith(20, "a record from the server could not be decrypted (it was changed on the way)")) }
+        if out.len() > MAX_PLAIN { return error(self.failWith(22, "a record from the server is too long")) }
+        return out
+    }
+}

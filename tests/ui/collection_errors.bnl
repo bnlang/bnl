@@ -1,0 +1,15 @@
+// `m[key]` and literals used wrongly.
+function mapErrors() {
+    let m: Map[&str, i64] = Map.new()
+    m["a"] = 1
+    var n: Map[&str, i64] = Map.new()
+    n["a"] += 1
+    n[3] = 1
+    var s: Map[&str, string] = Map.new()
+    s["x"] = string.from("ok")
+    let v = s["x"]
+}
+function literalErrors() {
+    let m = ["a": 1]
+    let l: List[i64] = ["x"]
+}

@@ -1,0 +1,57 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The command line's options (parsed in main.bnl), and small helpers every command uses.
+
+import alloc.list { List }
+import app.basic.diagnostics { Diagnostics }
+import app.codegen.target { Target, hostTarget }
+import core.text
+
+public struct Options {
+    public command: &str
+    public input: &str
+    public output: &str
+    public color: &str
+    public emit: &str
+    public target: Target
+    public chip: &str               // --target NAME that is a chip (a package's chips/NAME.chip)
+    public cpu: &str                // --cpu: the processor to make code for ("": the baseline)
+    public release: bool
+    public debug: bool              // --debug
+    public hosted: bool             // --runtime c
+    public links: List[&str]        // --link: more files for the linker
+    public flash: &str              // --flash, --ram: a microcontroller's memory, "ADDRESS:SIZE"
+    public ram: &str
+    public programArgs: List[&str]  // after `--`: given to the program by `run`
+    public offline: bool            // --offline, --locked: see app.package.prepare
+    public locked: bool
+    public name: &str               // `add` and `update`: the package (`add`: NAME or NAME@VERSION)
+    public git: &str                // `add --git URL`, `add --path FOLDER`
+    public folder: &str
+    public includeDirs: List[&str]  // bind: -I
+    public defines: List[&str]      // bind: -D
+    public to: &str                 // translate: "bn" or "en"
+    public write: bool              // translate, fmt --write: change the files
+    public checkOnly: bool          // fmt --check
+    public inputs: List[&str]       // translate: the files and folders
+    public json: bool               // --message-format=json
+    public stdinFile: string        // --stdin-file PATH: that file's text comes from standard input
+    public port: &str               // --port: the board's serial port, for `run`
+    public tool: bool               // `add --tool`: into [tools], not [dependencies]
+    public code: string             // run -e CODE, run - (standard input): the program (input: "-e" or "-")
+}
+
+// Reports `message` as the error that ends the command: exit code 1.
+public function failed(diag: &mut Diagnostics, message: &str): i32 {
+    diag.errorHere(message)
+    diag.flush()
+    diag.finish()
+    return 1
+}
+
+// `p` as the system writes paths: with `\` on Windows.
+public function shownPath(p: &str): string {
+    if hostTarget().isWindows() { return text.replace(p, "/", "\\") }
+    return string.from(p)
+}

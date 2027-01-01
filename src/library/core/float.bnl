@@ -1,0 +1,494 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Floating-point numbers as text, exactly: `parse` gives the f64 nearest to the decimal
+// number written (ties to even), however many digits it has; `format` gives the shortest
+// text that parses back to the same f64 ("0.1", "1e+21", "5e-324").
+//
+//     import core.float
+//     let x = float.parse("2.2250738585072014e-308")   // f64? (null if not a number)
+//     println(float.format(0.1 + 0.2))                 // 0.30000000000000004
+//
+// The written form: an optional sign, digits with an optional fraction, an optional
+// exponent ("e" or "E", a sign, digits). `parseJson` takes only what JSON allows (no "+",
+// no leading zeros, digits on both sides of the point).
+
+import alloc.list { List }
+import core.math
+
+// The f64 nearest to the number in `text`, or null if `text` is not a number. Too big for
+// f64: an infinity; too small: zero (with the sign).
+public function parse(text: &str): f64? { return parseWith(text.bytes(), false) }
+
+// Like `parse`, but only JSON's number grammar.
+public function parseJson(text: &str): f64? { return parseWith(text.bytes(), true) }
+
+// The shortest text that parses back to `x`: "12", "0.1", "-1.5e-7", "1e+21" (the exponent
+// form below 1e-6 and from 1e21). "NaN", "Infinity", "-Infinity" for those.
+public function format(x: f64): string {
+    var out = string.new()
+    formatTo(&mut out, x)
+    return out
+}
+
+// `format`, added to `out`.
+public function formatTo(out: &mut string, x: f64) {
+    let b = math.bits(x)
+    if x != x { out.push("NaN"); return }
+    if (b & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000 {
+        out.push(if (b >> 63) != 0 { "-Infinity" } else { "Infinity" })
+        return
+    }
+    if (b >> 63) != 0 { out.push("-") }
+    let a = math.fromBits(b & 0x7FFFFFFFFFFFFFFF)
+    if a == 0.0 { out.push("0"); return }
+    // integers below 2^53: as they are
+    if a < 9007199254740992.0 && a == (a as u64) as f64 && a < 1e21 {
+        out.push("{a as u64}")
+        return
+    }
+    // the exact decimal digits of a, then the fewest that still give a back
+    var digits: List[u8] = List.new()
+    var point = exactDigits(a, &mut digits)
+    var n: usize = 1
+    var best: List[u8] = List.new()
+    var bestPoint = point
+    while n <= 17 {
+        var d: List[u8] = List.new()
+        var p = point
+        roundDigits(digits.items(), n, &mut d, &mut p)
+        if let back = fromDigits(d.items(), p - d.len() as i32, false) {
+            if math.bits(back) == math.bits(a) {
+                best = d
+                bestPoint = p
+                break
+            }
+        }
+        n += 1
+    }
+    if best.len() == 0 { // 17 digits always round-trip; not reached
+        roundDigits(digits.items(), 17, &mut best, &mut bestPoint)
+    }
+    writeDecimal(out, best.items(), bestPoint)
+}
+
+// digits d1 d2 ... dk with the value 0.d1d2...dk × 10^point, written as `format` says.
+function writeDecimal(out: &mut string, d: &[]u8, point: i32) {
+    let k = d.len() as i32
+    if point >= k && point <= 21 {
+        for c in d { out.pushByte('0' as u8 + c) }
+        for i in 0..(point - k) as usize { out.pushByte('0' as u8) }
+    } else if point > 0 && point <= 21 {
+        for i in 0..d.len() {
+            if i as i32 == point { out.pushByte('.' as u8) }
+            out.pushByte('0' as u8 + d[i])
+        }
+    } else if point > -6 && point <= 0 {
+        out.push("0.")
+        for i in 0..(-point) as usize { out.pushByte('0' as u8) }
+        for c in d { out.pushByte('0' as u8 + c) }
+    } else {
+        out.pushByte('0' as u8 + d[0])
+        if d.len() > 1 {
+            out.pushByte('.' as u8)
+            for i in 1..d.len() { out.pushByte('0' as u8 + d[i]) }
+        }
+        let e = point - 1
+        if e >= 0 { out.push("e+{e}") } else { out.push("e{e}") }
+    }
+}
+
+// The exact decimal digits of a (positive, finite): into `out` (no leading or trailing
+// zeros), with a = 0.d1d2... × 10^point.
+function exactDigits(a: f64, out: &mut List[u8]): i32 {
+    let b = math.bits(a)
+    let field = ((b >> 52) & 0x7FF) as i32
+    var m = b & 0xFFFFFFFFFFFFF
+    var e: i32 = 0
+    if field == 0 { e = -1074 } else { m = m | (1u64 << 52); e = field - 1075 }
+    // a = m × 2^e
+    var big = Big.of(m)
+    var fractionDigits: i32 = 0
+    if e >= 0 {
+        big.shiftLeft(e as usize)
+    } else {
+        // m × 2^e = m × 5^-e / 10^-e
+        for i in 0..(-e) as usize { big.mulSmall(5) }
+        fractionDigits = -e
+    }
+    // decimal digits of big, last first
+    var reversed: List[u8] = List.new()
+    while !big.isZero() {
+        var r = big.divSmall(1000000000)
+        for i in 0..9 {
+            reversed.push((r % 10) as u8)
+            r = r / 10
+        }
+    }
+    while reversed.len() > 0 && reversed.items()[reversed.len() - 1] == 0 { let _ = reversed.pop() }
+    let total = reversed.len() as i32
+    var i = reversed.len()
+    while i > 0 {
+        i -= 1
+        out.push(reversed.items()[i])
+    }
+    while out.len() > 0 && out.items()[out.len() - 1] == 0 { let _ = out.pop() }
+    return total - fractionDigits
+}
+
+// `digits` rounded to `n` digits (half to even), into `out`; `point` grows if 9.99 → 10.0.
+function roundDigits(digits: &[]u8, n: usize, out: &mut List[u8], point: &mut i32) {
+    if digits.len() <= n {
+        out.pushAll(digits)
+        return
+    }
+    for i in 0..n { out.push(digits[i]) }
+    let next = digits[n]
+    var up = next > 5
+    if next == 5 {
+        var rest = false
+        for i in n + 1..digits.len() {
+            if digits[i] != 0 { rest = true }
+        }
+        up = rest || (digits[n - 1] % 2 == 1)
+    }
+    if up {
+        var i = n
+        var carry = true
+        while carry && i > 0 {
+            i -= 1
+            if out.items()[i] == 9 {
+                out.set(i, 0)
+            } else {
+                out.set(i, out.items()[i] + 1)
+                carry = false
+            }
+        }
+        if carry {
+            out.insert(0, 1)
+            let _ = out.pop()
+            *point += 1
+        }
+    }
+    while out.len() > 1 && out.items()[out.len() - 1] == 0 { let _ = out.pop() }
+}
+
+const MAX_DIGITS: usize = 800
+
+function parseWith(b: &[]u8, json: bool): f64? {
+    var i: usize = 0
+    var negative = false
+    if i < b.len() && (b[i] == '-' as u8 || (!json && b[i] == '+' as u8)) {
+        negative = b[i] == '-' as u8
+        i += 1
+    }
+    var digits: List[u8] = List.new()
+    var exponent: i64 = 0     // value = digits × 10^exponent
+    var dropped = false       // nonzero digits beyond MAX_DIGITS
+    let intStart = i
+    while i < b.len() && b[i] >= '0' as u8 && b[i] <= '9' as u8 {
+        let d = b[i] - '0' as u8
+        if digits.len() == 0 && d == 0 {
+            // leading zero
+        } else if digits.len() < MAX_DIGITS {
+            digits.push(d)
+        } else {
+            exponent += 1
+            if d != 0 { dropped = true }
+        }
+        i += 1
+    }
+    let intDigits = i - intStart
+    if json && (intDigits == 0 || (intDigits > 1 && b[intStart] == '0' as u8)) { return null }
+    var fracDigits: usize = 0
+    if i < b.len() && b[i] == '.' as u8 {
+        i += 1
+        while i < b.len() && b[i] >= '0' as u8 && b[i] <= '9' as u8 {
+            let d = b[i] - '0' as u8
+            if digits.len() == 0 && d == 0 {
+                exponent -= 1
+            } else if digits.len() < MAX_DIGITS {
+                digits.push(d)
+                exponent -= 1
+            } else if d != 0 {
+                dropped = true
+            }
+            fracDigits += 1
+            i += 1
+        }
+        if json && fracDigits == 0 { return null }
+    }
+    if intDigits + fracDigits == 0 { return null }
+    if i < b.len() && (b[i] == 'e' as u8 || b[i] == 'E' as u8) {
+        i += 1
+        var expNegative = false
+        if i < b.len() && (b[i] == '-' as u8 || b[i] == '+' as u8) {
+            expNegative = b[i] == '-' as u8
+            i += 1
+        }
+        let start = i
+        var e: i64 = 0
+        while i < b.len() && b[i] >= '0' as u8 && b[i] <= '9' as u8 {
+            if e < 100000 { e = e * 10 + (b[i] - '0' as u8) as i64 }
+            i += 1
+        }
+        if i == start { return null }
+        exponent += if expNegative { -e } else { e }
+    }
+    if i != b.len() { return null }
+    if dropped { // a digit 1 past the last kept one: enough to round right
+        digits.push(1)
+        exponent -= 1
+    }
+    if digits.len() == 0 { return if negative { -0.0 } else { 0.0 } }
+    let v = fromDigits(digits.items(), exponent as i32, negative)
+    return v
+}
+
+const POWERS: [23]f64 = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                         1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+// digits (no leading zeros) × 10^exponent, rounded to the nearest f64.
+function fromDigits(digits: &[]u8, exponent: i32, negative: bool): f64? {
+    if digits.len() == 0 { return 0.0 }
+    let magnitude = digits.len() as i32 + exponent // the value is below 10^magnitude
+    if magnitude > 310 { return if negative { -math.fromBits(0x7FF0000000000000) } else { math.fromBits(0x7FF0000000000000) } }
+    if magnitude < -326 { return if negative { -0.0 } else { 0.0 } }
+    // exact in f64: up to 15 digits and a power of ten up to 22 (Clinger's fast path)
+    if digits.len() <= 15 && exponent >= -22 && exponent <= 22 {
+        var m: u64 = 0
+        for d in digits { m = m * 10 + d as u64 }
+        var v = m as f64
+        if exponent >= 0 { v = v * POWERS[exponent as usize] } else { v = v / POWERS[(-exponent) as usize] }
+        return if negative { -v } else { v }
+    }
+    var n = Big.zero()
+    for d in digits {
+        n.mulSmall(10)
+        n.addSmall(d as u32)
+    }
+    var q: u64 = 0
+    var binary: i32 = 0
+    var sticky = false
+    if exponent >= 0 {
+        for i in 0..exponent as usize { n.mulSmall(10) }
+        let length = n.bitLength()
+        if length <= 64 {
+            q = n.low64()
+        } else {
+            let shift = length - 64
+            sticky = n.anyBelow(shift)
+            n.shiftRight(shift)
+            q = n.low64()
+            binary = shift as i32
+        }
+    } else {
+        // n / 10^k: shift n so the quotient has 58 bits or more
+        var d = Big.of(1)
+        for i in 0..(-exponent) as usize { d.mulSmall(10) }
+        var s: i32 = d.bitLength() as i32 - n.bitLength() as i32 + 60
+        if s < 0 { s = 0 }
+        n.shiftLeft(s as usize)
+        // binary long division for a quotient below 2^62
+        var bit: i32 = 62
+        while bit >= 0 {
+            var t = d.copy()
+            t.shiftLeft(bit as usize)
+            if n.compare(&t) >= 0 {
+                n.subtract(&t)
+                q = q | (1u64 << bit as u64)
+            }
+            bit -= 1
+        }
+        sticky = !n.isZero()
+        binary = -s
+    }
+    let v = assemble(q, binary, sticky)
+    return if negative { -v } else { v }
+}
+
+// (q + a little more if sticky) × 2^binary, rounded to an f64 (ties to even).
+function assemble(q: u64, binary: i32, sticky: bool): f64 {
+    if q == 0 { return 0.0 }
+    var length: i32 = 64
+    while (q >> (length - 1) as u64) == 0 { length -= 1 }
+    let top = length - 1 + binary // the exponent of the leading bit
+    if top > 1023 { return math.fromBits(0x7FF0000000000000) }
+    var keep: i32 = 53
+    if top < -1022 { keep = 53 - (-1022 - top) }
+    if keep < 0 { return 0.0 }
+    let drop = length - keep
+    var m: u64 = 0
+    var scale = binary
+    if drop > 0 {
+        m = if drop >= 64 { 0 } else { q >> drop as u64 }
+        let rest = if drop >= 64 { q } else { q & ((1u64 << drop as u64) - 1) }
+        let half = 1u64 << (drop - 1) as u64
+        if rest > half || (rest == half && (sticky || (m & 1) == 1)) { m += 1 }
+        scale = binary + drop
+    } else {
+        m = q << (-drop) as u64
+        scale = binary + drop
+    }
+    if m == (1u64 << 53) {
+        m = m >> 1
+        scale += 1
+    }
+    if m >= (1u64 << 52) {
+        let biased = scale + 52 + 1023
+        if biased >= 2047 { return math.fromBits(0x7FF0000000000000) }
+        return math.fromBits(((biased as u64) << 52) | (m - (1u64 << 52)))
+    }
+    return math.fromBits(m)
+}
+
+// A natural number (u32 limbs, lowest first), only what the conversions need.
+struct Big {
+    limbs: List[u32]
+
+    function zero(): Big { return Big { limbs: List.new() } }
+
+    function of(v: u64): Big {
+        var b = Big.zero()
+        if v != 0 { b.limbs.push(v as u32) }
+        if (v >> 32) != 0 { b.limbs.push((v >> 32) as u32) }
+        return b
+    }
+
+    function copy(self): Big {
+        var b = Big.zero()
+        b.limbs.pushAll(self.limbs.items())
+        return b
+    }
+
+    function isZero(self): bool { return self.limbs.len() == 0 }
+
+    function trim(mut self) {
+        while self.limbs.len() > 0 && self.limbs.items()[self.limbs.len() - 1] == 0 { let _ = self.limbs.pop() }
+    }
+
+    function mulSmall(mut self, k: u32) {
+        var carry: u64 = 0
+        for i in 0..self.limbs.len() {
+            let t = self.limbs.items()[i] as u64 * k as u64 + carry
+            self.limbs.set(i, t as u32)
+            carry = t >> 32
+        }
+        if carry != 0 { self.limbs.push(carry as u32) }
+    }
+
+    function addSmall(mut self, k: u32) {
+        var carry = k as u64
+        var i: usize = 0
+        while carry != 0 {
+            if i == self.limbs.len() { self.limbs.push(0) }
+            let t = self.limbs.items()[i] as u64 + carry
+            self.limbs.set(i, t as u32)
+            carry = t >> 32
+            i += 1
+        }
+    }
+
+    // Divides by k; the remainder.
+    function divSmall(mut self, k: u32): u32 {
+        var r: u64 = 0
+        var i = self.limbs.len()
+        while i > 0 {
+            i -= 1
+            let t = (r << 32) | self.limbs.items()[i] as u64
+            self.limbs.set(i, (t / k as u64) as u32)
+            r = t % k as u64
+        }
+        self.trim()
+        return r as u32
+    }
+
+    function bitLength(self): usize {
+        if self.limbs.len() == 0 { return 0 }
+        let top = self.limbs.items()[self.limbs.len() - 1]
+        var n: usize = 32
+        while (top >> (n - 1) as u32) == 0 { n -= 1 }
+        return 32 * (self.limbs.len() - 1) + n
+    }
+
+    function low64(self): u64 {
+        var v: u64 = 0
+        if self.limbs.len() > 0 { v = self.limbs.items()[0] as u64 }
+        if self.limbs.len() > 1 { v = v | ((self.limbs.items()[1] as u64) << 32) }
+        return v
+    }
+
+    // Whether any of the lowest `bits` bits is 1.
+    function anyBelow(self, bits: usize): bool {
+        for i in 0..bits / 32 {
+            if i < self.limbs.len() && self.limbs.items()[i] != 0 { return true }
+        }
+        let rest = bits % 32
+        let at = bits / 32
+        if rest > 0 && at < self.limbs.len() && (self.limbs.items()[at] & ((1u32 << rest as u32) - 1)) != 0 { return true }
+        return false
+    }
+
+    function shiftLeft(mut self, bits: usize) {
+        if self.isZero() || bits == 0 { return }
+        let words = bits / 32
+        let rest = (bits % 32) as u32
+        var out: List[u32] = List.withCapacity(self.limbs.len() + words + 1)
+        for i in 0..words { out.push(0) }
+        var carry: u32 = 0
+        for x in self.limbs {
+            if rest == 0 {
+                out.push(x)
+            } else {
+                out.push((x << rest) | carry)
+                carry = x >> (32 - rest)
+            }
+        }
+        if carry != 0 { out.push(carry) }
+        self.limbs = out
+    }
+
+    function shiftRight(mut self, bits: usize) {
+        let words = bits / 32
+        let rest = (bits % 32) as u32
+        if words >= self.limbs.len() { self.limbs.clear(); return }
+        var out: List[u32] = List.new()
+        let l = self.limbs.items()
+        for i in words..l.len() {
+            var v = l[i] >> rest
+            if rest > 0 && i + 1 < l.len() { v = v | (l[i + 1] << (32 - rest)) }
+            out.push(v)
+        }
+        self.limbs = out
+        self.trim()
+    }
+
+    function compare(self, other: &Big): i32 {
+        if self.limbs.len() != other.limbs.len() { return if self.limbs.len() < other.limbs.len() { -1 } else { 1 } }
+        var i = self.limbs.len()
+        while i > 0 {
+            i -= 1
+            let a = self.limbs.items()[i]
+            let b = other.limbs.items()[i]
+            if a != b { return if a < b { -1 } else { 1 } }
+        }
+        return 0
+    }
+
+    // self - other (other not above self).
+    function subtract(mut self, other: &Big) {
+        var borrow: u64 = 0
+        for i in 0..self.limbs.len() {
+            let y = (if i < other.limbs.len() { other.limbs.items()[i] as u64 } else { 0 }) + borrow
+            let x = self.limbs.items()[i] as u64
+            if x >= y {
+                self.limbs.set(i, (x - y) as u32)
+                borrow = 0
+            } else {
+                self.limbs.set(i, (x + (1u64 << 32) - y) as u32)
+                borrow = 1
+            }
+        }
+        self.trim()
+    }
+}

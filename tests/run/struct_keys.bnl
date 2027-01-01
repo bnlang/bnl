@@ -1,0 +1,25 @@
+// exit: 0
+// Structs and enums as `Map` keys: `Hash` and `==` made by the compiler.
+struct Point { x: i32, y: i32 }
+struct Key { name: string, at: Point, tag: &str? }
+enum Color { Red, Green, Rgb(u8, u8, u8) }
+
+function main() {
+    var m: Map[Point, &str] = Map.new()
+    m.set(Point { x: 1, y: 2 }, "a")
+    m.set(Point { x: 3, y: 4 }, "b")
+    m.set(Point { x: 1, y: 2 }, "c")
+    println("{m.len()} {m[Point { x: 1, y: 2 }]} {m[Point { x: 9, y: 9 }]}")
+    var k: Map[Key, i32] = Map.new()
+    k.set(Key { name: string.from("x"), at: Point { x: 0, y: 0 }, tag: null }, 1)
+    k.set(Key { name: string.from("x"), at: Point { x: 0, y: 0 }, tag: "t" }, 2)
+    println("{k.len()} {k[Key { name: string.from("x"), at: Point { x: 0, y: 0 }, tag: "t" }]}")
+    var c: Map[Color, i32] = Map.new()
+    c.set(Color.Red, 1)
+    c.set(Color.Rgb(1, 2, 3), 2)
+    c.set(Color.Rgb(1, 2, 4), 3)
+    println("{c.len()} {c[Color.Rgb(1, 2, 3)]} {c[Color.Green]}")
+    var big: Map[Point, i32] = Map.new()
+    for i in 0..10000 { big.set(Point { x: i, y: i * 2 }, i) }
+    println("{big.len()} {big[Point { x: 777, y: 1554 }]}")
+}

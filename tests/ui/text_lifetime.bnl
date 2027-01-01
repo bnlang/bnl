@@ -1,0 +1,15 @@
+// Text made for an argument ("{x}") lives to the end of the block: what the call returns
+// cannot keep it longer.
+function same(t: &str): &str { return t }
+function pick(x: i32): &str {
+    return same("value {x}")
+}
+function main() {
+    let x = 7
+    var keep: &str = ""
+    if x > 1 {
+        keep = same("inner {x}")
+    }
+    println(keep)
+    println(pick(3))
+}

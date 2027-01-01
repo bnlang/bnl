@@ -1,0 +1,95 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Futures: what calling an `async function` gives. The call runs nothing yet: it makes the
+// function's frame (its parameters and the values it keeps across an `await`, on the heap,
+// where they never move) and returns it as a Future. Polling runs it until it waits for
+// something (a timer, the network) or ends.
+//
+//     async function total(a: u32, b: u32): u32 {
+//         await task.sleep(Duration.millis(10))   // other tasks run meanwhile
+//         return a + b
+//     }
+//     let f = total(1, 2)          // nothing ran yet
+//     let n = task.block(f)        // from plain code (std.task); `await f` in async code
+//
+// Dropping a Future that has not ended cancels it: the function stops where it waits, and
+// what it holds is cleaned up. A Future stays on the thread that made it (std.task runs
+// its tasks on one thread).
+//
+// Most code only uses `async function`, `await` and std.task. The rest of this file is for
+// writing runtimes and futures that wait (std.task, std.net's async parts).
+
+import core.mem { forget }
+
+// The coroutine operations (the compiler implements them; `handle` is a Future's frame).
+@intrinsic
+public function coroResume(handle: *mut u8)
+@intrinsic
+public function coroDone(handle: *mut u8): bool
+@intrinsic
+public function coroDestroy(handle: *mut u8)
+@intrinsic
+public function coroPromise[T](handle: *mut u8): *mut T
+
+// In an async function: waits once. Whoever polls it gets "not ready" and polls it again
+// later; arrange to be woken first (std.task's `wakeAt`, `wakeOn`), or it may never be.
+@intrinsic
+public function suspendNow()
+
+@notSend
+public struct Future[T] {
+    handle: *mut u8 // the async function's frame (its coroutine)
+
+    // Runs it until it waits or ends: true when it has ended (`take` gives the result).
+    public function poll(mut self): bool {
+        unsafe {
+            if coroDone(self.handle) { return true }
+            coroResume(self.handle)
+            return coroDone(self.handle)
+        }
+    }
+
+    // Whether it has ended.
+    public function isDone(self): bool {
+        unsafe { return coroDone(self.handle) }
+    }
+
+    // The result, once `poll` gave true; the frame is freed.
+    public function take(move self): T {
+        unsafe {
+            if !coroDone(self.handle) { panic("Future.take: the async function has not ended (poll until it gives true)") }
+            let value = *coroPromise[T](self.handle)
+            coroDestroy(self.handle)
+            forget(self)
+            return value
+        }
+    }
+
+    // Cancels it if it has not ended (its cleanup runs), or drops its result.
+    function drop(mut self) {
+        unsafe {
+            if coroDone(self.handle) { discard(*coroPromise[T](self.handle)) }
+            coroDestroy(self.handle)
+        }
+    }
+}
+
+function discard[T](value: T) {}
+
+// Runs `future` to its end without a runtime: polls it, and between polls calls `idle`. For
+// a microcontroller, where what a future waits for is set by an interrupt (a flag it checks
+// before `suspendNow()`): `idle` can sleep until the next interrupt
+// (`() => cortexm.waitForInterrupt()`). On a computer, std.task's `block` is the runtime.
+public function blockWith[T](future: Future[T], idle: function()): T {
+    var f = future
+    while !f.poll() { idle() }
+    return f.take()
+}
+
+// `blockWith` with nothing between polls.
+public function block[T](future: Future[T]): T {
+    var f = future
+    while !f.poll() {}
+    return f.take()
+}

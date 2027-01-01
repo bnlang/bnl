@@ -1,0 +1,54 @@
+// Errors for generics, interfaces and implement blocks.
+
+interface Area {
+    function area(self): f64
+}
+
+struct Square { side: f64 }
+struct Blob { size: i32 }
+
+implement Area for Square {
+    function area(self): i32 { return 1 }
+}
+
+implement Area for Blob {
+}
+
+implement Area for Square {
+    function area(self): f64 { return self.side }
+}
+
+implement Square for Blob {}
+
+function max[T: Ord](a: T, b: T): T {
+    if a > b { return a }
+    return b
+}
+
+function add[T](a: T, b: T): T {
+    return a + b
+}
+
+function same[T](a: T, b: T): bool {
+    return a == b
+}
+
+function total[S: Area](s: &S): f64 {
+    return s.perimeter()
+}
+
+function nothing[T](): i32 { return 0 }
+
+struct Box[T] { value: T }
+
+function main() {
+    let a = max(Square { side: 1.0 }, Square { side: 2.0 })
+    let b = max(1, 2.5)
+    let c = total(&Blob { size: 1 })
+    let d = nothing()
+    let e: Box = Box { value: 1 }
+    let f: Box[i32, i32] = Box { value: 1 }
+    let g = max[i32, i32](1, 2)
+    let h: Area = Square { side: 1.0 }
+    let i = Box { value: 1 }.value + true
+}

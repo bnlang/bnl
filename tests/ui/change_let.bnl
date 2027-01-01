@@ -1,0 +1,5 @@
+function main(): i32 {
+    let x = 10
+    x = 11
+    return true
+}

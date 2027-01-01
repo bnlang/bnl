@@ -1,0 +1,44 @@
+Const LIMIT
+  type: u32
+  Int 10
+public Const NAMES
+  type: [2]&str
+  Array
+    Str "a"
+    Str "b"
+public Struct Pair[A, B: Ord + Copy]
+  public Field first: A
+  Field second: B
+  Function swap(mut self)
+    Block
+  public Function take(move self): A
+    Block
+      Return
+        Field .first
+          Name self
+  Function get(self, i: usize): &B?
+    Block
+      Return
+        Null
+Enum Shape
+  Variant Circle(radius: f64)
+  Variant Rect(f64, f64)
+  Variant Empty
+Import app.geometry
+public Import alloc.list { List, map as m }
+Import "./util.bnl" as u
+Interface Area
+  public Function area(self): f64
+Implement Area for Shape
+  Function area(self): f64
+    Block
+      Return
+        Float 0.0
+@os("windows") @link("kernel32") Extern Function ExitProcess(code: u32): never
+@intrinsic public Function sizeOf[T](): usize
+Function fail(): !Error
+  Block
+Function maybe(p: *const u8, q: *mut [4]i32, r: &mut []geometry.Point): i32!?
+  Block
+    Return
+      Int 0

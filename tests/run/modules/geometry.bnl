@@ -1,0 +1,51 @@
+// A module used by ../modules.bnl (one file = one module).
+
+public struct Point {
+    public x: i32
+    public y: i32
+
+    public function new(x: i32, y: i32): Point {
+        return Point { x, y }
+    }
+
+    public function dist(self): i32 {
+        return abs(self.x) + abs(self.y)
+    }
+}
+
+// Not `public`: only this file can use it.
+function abs(v: i32): i32 {
+    if v < 0 { return -v }
+    return v
+}
+
+public enum Dir { North, South, East, West }
+
+public interface Describe {
+    function describe(self)
+}
+
+public const STEP = 2
+
+public function moved(p: Point, d: Dir): Point {
+    return match d {
+        .North => Point { x: p.x, y: p.y + STEP }
+        .South => Point { x: p.x, y: p.y - STEP }
+        .East => Point { x: p.x + STEP, y: p.y }
+        .West => Point { x: p.x - STEP, y: p.y }
+    }
+}
+
+// A struct with a private field: other files use its functions.
+public struct Counter {
+    count: i32
+
+    public function new(): Counter { return Counter { count: 0 } }
+    public function bump(mut self) { self.count += 1 }
+    public function get(self): i32 { return self.count }
+}
+
+public function largest[T: Ord](a: T, b: T): T {
+    if a > b { return a }
+    return b
+}

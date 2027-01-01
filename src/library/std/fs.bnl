@@ -1,0 +1,944 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Files and folders: reading and writing whole files by path, making and deleting folders.
+//
+//     import std.fs
+//     let text = fs.readFile("notes.txt")?     // a string
+//     fs.writeFile("out.txt", "hello\n")?
+//
+// Errors are `Error` values with a message that names the path ("cannot open notes.txt:
+// file not found", ...) and a kind (`err.is(ErrorKind.NotFound)`, ...).
+//
+// A File is opened to read or write it a piece at a time (it is a core.io Reader / Writer):
+//
+//     var file = File.create("log.txt")?
+//     io.writeText(&mut file, "started\n")?
+//     // closed when `file` goes away (or by file.close())
+
+import alloc.list { List }
+import core.io { Reader, Writer }
+import std.utf16 { toUtf16, pushUtf16 }
+import core.mem { sliceOf }
+import std.libc
+import std.linux
+import std.wasi
+
+// The whole file as text. Fails if it cannot be read or is not valid UTF-8.
+@alias("ফাইলপড়ুন")
+public function readFile(path: &str): string! {
+    let bytes = readBytes(path)?
+    if let text = string.fromBytes(bytes) { return text } // else fromBytes cleaned the bytes up
+    return error(Error.of(ErrorKind.InvalidData, "{path} is not UTF-8 text (read it with readBytes)"))
+}
+
+// The whole file as bytes.
+@alias("বাইটপড়ুন")
+public function readBytes(path: &str): List[u8]! {
+    let file = openFile(path, READ)?
+    var out: List[u8] = List.new()
+    var buffer: [65536]u8 = [0; 65536]
+    for {
+        let n = systemRead(file, &mut buffer)
+        if n < 0 {
+            systemClose(file)
+            out.free()
+            return error("cannot read {path}")
+        }
+        if n == 0 { break }
+        out.pushAll(&buffer[0..n as usize])
+    }
+    systemClose(file)
+    return out
+}
+
+// Writes `text` as the whole file: creates it, or replaces what was in it.
+@alias("ফাইললিখুন")
+public function writeFile(path: &str, text: &str): ! {
+    writeBytes(path, text.bytes())?
+}
+
+public function writeBytes(path: &str, bytes: &[]u8): ! {
+    let file = openFile(path, WRITE)?
+    let ok = writeAll(file, bytes)
+    systemClose(file)
+    if !ok { return error("cannot write {path}") }
+}
+
+// Adds `text` at the end of the file (creating it if needed).
+@alias("ফাইলেযোগ")
+public function appendFile(path: &str, text: &str): ! {
+    let file = openFile(path, APPEND)?
+    let ok = writeAll(file, text.bytes())
+    systemClose(file)
+    if !ok { return error("cannot write {path}") }
+}
+
+// Whether a file or folder exists at `path`.
+@alias("আছে")
+public function exists(path: &str): bool {
+    return systemExists(path)
+}
+
+// The names of the files and folders in the folder `path` (not "." and ".."), in no
+// particular order.
+@alias("ফোল্ডারদেখুন")
+public function listDir(path: &str): List[string]! {
+    var names: List[string] = List.new()
+    if !systemListDir(path, &mut names) {
+        names.free()
+        return error("cannot read the folder {path}")
+    }
+    return names
+}
+
+// Deletes the file at `path` (a read-only file too).
+@alias("ফাইলমুছুন")
+public function remove(path: &str): ! {
+    let r = systemRemove(path)
+    if r < 0 { return error(Error.of(errorKind(r), "cannot delete {path}: {errorText(r)}")) }
+}
+
+// Whether `path` is a folder.
+public function isDir(path: &str): bool {
+    return systemKind(path) == KIND_DIR
+}
+
+// Whether `path` is a file (not a folder).
+public function isFile(path: &str): bool {
+    return systemKind(path) == KIND_FILE
+}
+
+// The size of the file at `path`, in bytes.
+public function fileSize(path: &str): u64! {
+    if let size = systemSize(path) { return size }
+    return error(Error.of(ErrorKind.NotFound, "cannot find {path}: file not found"))
+}
+
+// Makes the folder `path`. Its parent folder must exist (see `createDirAll`).
+@alias("ফোল্ডারতৈরি")
+public function createDir(path: &str): ! {
+    if !systemCreateDir(path) {
+        if isDir(path) { return error(Error.of(ErrorKind.AlreadyExists, "the folder {path} already exists")) }
+        return error("cannot make the folder {path}")
+    }
+}
+
+// Makes the folder `path` and the folders above it that do not exist yet. Nothing
+// happens if it already exists.
+@alias("সবফোল্ডারতৈরি")
+public function createDirAll(path: &str): ! {
+    if path.len() == 0 || isDir(path) { return }
+    let b = path.bytes()
+    for i in 1..=b.len() {
+        if i < b.len() && b[i] != '/' as u8 && b[i] != '\\' as u8 { continue }
+        let part = &path[0..i]
+        if b[i - 1] == ':' as u8 || isDir(part) { continue } // a drive (`C:`) or there already
+        if !systemCreateDir(part) && !isDir(part) { return error("cannot make the folder {part}") }
+    }
+}
+
+// Deletes the folder `path`; it must be empty.
+public function removeDir(path: &str): ! {
+    if !systemRemoveDir(path) {
+        if !exists(path) { return error(Error.of(ErrorKind.NotFound, "cannot delete the folder {path}: folder not found")) }
+        return error("cannot delete the folder {path} (is it empty?)")
+    }
+}
+
+// Moves (renames) a file or folder; a file at `to` is replaced.
+@alias("নামবদল")
+public function rename(from: &str, to: &str): ! {
+    if !systemRename(from, to) {
+        if !exists(from) { return error(Error.of(ErrorKind.NotFound, "cannot rename {from}: file not found")) }
+        return error("cannot rename {from} to {to}")
+    }
+}
+
+const KIND_NONE: u32 = 0
+const KIND_FILE: u32 = 1
+const KIND_DIR: u32 = 2
+
+const READ: u32 = 0
+const WRITE: u32 = 1
+const APPEND: u32 = 2
+
+function writeAll(file: isize, bytes: &[]u8): bool {
+    var done: usize = 0
+    while done < bytes.len() {
+        let n = systemWrite(file, &bytes[done..])
+        if n <= 0 { return false }
+        done += n as usize
+    }
+    return true
+}
+
+function openFile(path: &str, mode: u32): isize! {
+    let file = systemOpen(path, mode)
+    if file >= 0 { return file }
+    return error(Error.of(errorKind(file), "cannot open {path}: {errorText(file)}"))
+}
+
+// ---- File ---------------------------------------------------------------------
+
+// An open file, read or written a piece at a time: a core.io Reader and Writer. It is
+// closed when it goes away, or by `close()`.
+public struct File {
+    handle: isize // -1 once closed
+
+    // Opens the file at `path` to read it.
+    public function open(path: &str): File! {
+        return File { handle: openFile(path, READ)? }
+    }
+
+    // Opens the file at `path` to write it: creates it, or empties what was in it.
+    public function create(path: &str): File! {
+        return File { handle: openFile(path, WRITE)? }
+    }
+
+    // Opens the file at `path` to write at its end (creating it if needed).
+    public function append(path: &str): File! {
+        return File { handle: openFile(path, APPEND)? }
+    }
+
+    // Closes it now (nothing happens if it is closed already).
+    public function close(mut self) {
+        if self.handle != -1 {
+            systemClose(self.handle)
+            self.handle = -1
+        }
+    }
+
+    function drop(mut self) { self.close() }
+}
+
+implement Reader for File {
+    function read(mut self, buffer: &mut []u8): usize! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.InvalidInput, "the file is closed")) }
+        if buffer.len() == 0 { return 0 }
+        let n = systemRead(self.handle, buffer)
+        if n < 0 { return error("cannot read the file") }
+        return n as usize
+    }
+}
+
+implement Writer for File {
+    function write(mut self, data: &[]u8): usize! {
+        if self.handle == -1 { return error(Error.of(ErrorKind.InvalidInput, "the file is closed")) }
+        if data.len() == 0 { return 0 }
+        let n = systemWrite(self.handle, data)
+        if n <= 0 { return error("cannot write the file") }
+        return n as usize
+    }
+
+    function flush(mut self): ! {} // written straight to the system
+}
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateFileW(name: *const u16, access: u32, share: u32, security: *mut u8,
+                                disposition: u32, flags: u32, template: *mut u8): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function ReadFile(file: *mut u8, data: *mut u8, length: u32, read: *mut u32,
+                             overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WriteFile(file: *mut u8, data: *const u8, length: u32,
+                              written: *mut u32, overlapped: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CloseHandle(file: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetLastError(): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetFileAttributesW(name: *const u16): u32
+
+// A handle, or minus the Windows error code.
+@os("windows")
+function systemOpen(path: &str, mode: u32): isize {
+    var name = toUtf16(path)
+    let genericRead: u32 = 0x80000000
+    let genericWrite: u32 = 0x40000000
+    let appendData: u32 = 4
+    let access = if mode == READ { genericRead } else if mode == WRITE { genericWrite } else { appendData }
+    let disposition: u32 = if mode == READ { 3 } else if mode == WRITE { 2 } else { 4 } // OPEN_EXISTING, CREATE_ALWAYS, OPEN_ALWAYS
+    var result: isize = 0
+    unsafe {
+        let h = CreateFileW(name.items().ptr(), access, 3, 0 as *mut u8, disposition, 0x80, 0 as *mut u8)
+        if h as isize == -1 {
+            result = 0 - GetLastError() as isize
+        } else {
+            result = h as isize
+        }
+    }
+    name.free()
+    return result
+}
+
+@os("windows")
+function systemRead(file: isize, buffer: &mut []u8): isize {
+    let size: u32 = if buffer.len() > 1073741824 { 1073741824 } else { buffer.len() as u32 }
+    var n: u32 = 0
+    unsafe {
+        if ReadFile(file as *mut u8, buffer.ptr() as *mut u8, size, &mut n as *mut u32, 0 as *mut u8) == 0 {
+            return -1
+        }
+    }
+    return n as isize
+}
+
+@os("windows")
+function systemWrite(file: isize, bytes: &[]u8): isize {
+    let size: u32 = if bytes.len() > 1073741824 { 1073741824 } else { bytes.len() as u32 }
+    var n: u32 = 0
+    unsafe {
+        if WriteFile(file as *mut u8, bytes.ptr(), size, &mut n as *mut u32, 0 as *mut u8) == 0 {
+            return -1
+        }
+    }
+    return n as isize
+}
+
+@os("windows")
+function systemClose(file: isize) {
+    unsafe { CloseHandle(file as *mut u8) }
+}
+
+@os("windows")
+function systemExists(path: &str): bool {
+    var name = toUtf16(path)
+    var found = false
+    unsafe { found = GetFileAttributesW(name.items().ptr()) != 0xFFFFFFFF }
+    name.free()
+    return found
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function DeleteFileW(name: *const u16): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetFileAttributesW(name: *const u16, attributes: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function FindFirstFileW(pattern: *const u16, data: *mut u8): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function FindNextFileW(search: *mut u8, data: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function FindClose(search: *mut u8): i32
+
+// WIN32_FIND_DATAW is 592 bytes; the name (UTF-16, up to 260 units) starts at byte 44.
+@os("windows")
+function systemListDir(path: &str, names: &mut List[string]): bool {
+    var pattern = string.from(path)
+    pattern.push("\\*")
+    var wide = toUtf16(pattern.text())
+    pattern.free()
+    var data: [592]u8 = [0; 592]
+    var ok = true
+    unsafe {
+        let search = FindFirstFileW(wide.items().ptr(), data.ptr() as *mut u8)
+        if search as isize == -1 {
+            ok = GetLastError() == 2 // ERROR_FILE_NOT_FOUND: an empty folder
+        } else {
+            for {
+                let units = data.ptr().add(44) as *const u16
+                var n: usize = 0
+                while n < 260 && *units.add(n) != 0 { n += 1 }
+                var name = string.new()
+                pushUtf16(&mut name, sliceOf(units, n))
+                if name.text() == "." || name.text() == ".." {
+                    name.free()
+                } else {
+                    names.push(name)
+                }
+                if FindNextFileW(search, data.ptr() as *mut u8) == 0 { break }
+            }
+            FindClose(search)
+        }
+    }
+    wide.free()
+    return ok
+}
+
+@os("windows")
+function systemRemove(path: &str): isize {
+    var name = toUtf16(path)
+    var r: isize = 0
+    unsafe {
+        if DeleteFileW(name.items().ptr()) == 0 {
+            r = 0 - GetLastError() as isize
+            // A read-only file (as git makes some): as on Linux and macOS, it can be removed.
+            if r == -5 && SetFileAttributesW(name.items().ptr(), 128) != 0 { // ERROR_ACCESS_DENIED; FILE_ATTRIBUTE_NORMAL
+                r = 0
+                if DeleteFileW(name.items().ptr()) == 0 { r = 0 - GetLastError() as isize }
+            }
+        }
+    }
+    name.free()
+    return r
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateDirectoryW(name: *const u16, security: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function RemoveDirectoryW(name: *const u16): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function MoveFileExW(from: *const u16, to: *const u16, flags: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetFileAttributesExW(name: *const u16, level: u32, data: *mut u8): i32
+
+@os("windows")
+function systemKind(path: &str): u32 {
+    let name = toUtf16(path)
+    var a: u32 = 0
+    unsafe { a = GetFileAttributesW(name.items().ptr()) }
+    if a == 0xFFFFFFFF { return KIND_NONE }
+    return if a & 0x10 != 0 { KIND_DIR } else { KIND_FILE } // FILE_ATTRIBUTE_DIRECTORY
+}
+
+// WIN32_FILE_ATTRIBUTE_DATA (36 bytes): the size is at bytes 28 (high half) and 32 (low).
+@os("windows")
+function systemSize(path: &str): u64? {
+    let name = toUtf16(path)
+    var data: [9]u32 = [0; 9]
+    var ok = false
+    unsafe { ok = GetFileAttributesExW(name.items().ptr(), 0, data.ptr() as *mut u8) != 0 }
+    if !ok || data[0] & 0x10 != 0 { return null }
+    return ((data[7] as u64) << 32) | data[8] as u64
+}
+
+@os("windows")
+function systemCreateDir(path: &str): bool {
+    let name = toUtf16(path)
+    unsafe { return CreateDirectoryW(name.items().ptr(), 0 as *mut u8) != 0 }
+}
+
+@os("windows")
+function systemRemoveDir(path: &str): bool {
+    let name = toUtf16(path)
+    unsafe { return RemoveDirectoryW(name.items().ptr()) != 0 }
+}
+
+@os("windows")
+function systemRename(from: &str, to: &str): bool {
+    let a = toUtf16(from)
+    let b = toUtf16(to)
+    unsafe { return MoveFileExW(a.items().ptr(), b.items().ptr(), 1) != 0 } // MOVEFILE_REPLACE_EXISTING
+}
+
+@os("windows")
+function errorText(code: isize): &str {
+    return match 0 - code {
+        2 | 3 => "file not found",
+        5 => "permission denied (or it is a folder)",
+        32 | 33 => "the file is in use by another program",
+        123 => "the file name is not valid",
+        _ => "cannot open the file",
+    }
+}
+
+@os("windows")
+function errorKind(code: isize): ErrorKind {
+    return match 0 - code {
+        2 | 3 => ErrorKind.NotFound,
+        5 => ErrorKind.PermissionDenied,
+        80 | 183 => ErrorKind.AlreadyExists,
+        123 => ErrorKind.InvalidInput,
+        _ => ErrorKind.Other,
+    }
+}
+
+// ---- Linux --------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+// A file descriptor, or minus the errno.
+@os("linux")
+function systemOpen(path: &str, mode: u32): isize {
+    var name: List[u8] = List.withCapacity(path.len() + 1)
+    name.pushAll(path.bytes())
+    name.push(0)
+    let flags = (if mode == READ { 0 } else if mode == WRITE { 577 } else { 1089 }) | linux.OPEN_LARGE // O_WRONLY|O_CREAT|O_TRUNC, ...|O_APPEND
+    var fd: isize = 0
+    unsafe { fd = linux.open(name.items().ptr() as isize, flags, 420) } // mode 0644
+    name.free()
+    return fd
+}
+
+@os("linux")
+function systemRead(file: isize, buffer: &mut []u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.READ, file, buffer.ptr() as isize, buffer.len() as isize) }
+        if n != -4 { return n } // -4: interrupted, again
+    }
+}
+
+@os("linux")
+function systemWrite(file: isize, bytes: &[]u8): isize {
+    unsafe { return bnl_syscall3(linux.WRITE, file, bytes.ptr() as isize, bytes.len() as isize) }
+}
+
+@os("linux")
+function systemClose(file: isize) {
+    unsafe { bnl_syscall3(linux.CLOSE, file, 0, 0) }
+}
+
+@os("linux")
+function systemExists(path: &str): bool {
+    var name: List[u8] = List.withCapacity(path.len() + 1)
+    name.pushAll(path.bytes())
+    name.push(0)
+    var r: isize = 0
+    unsafe { r = linux.access(name.items().ptr() as isize, 0) } // F_OK
+    name.free()
+    return r == 0
+}
+
+// getdents64 records: inode (8), offset (8), length (2), type (1), name (ends with 0).
+@os("linux")
+function systemListDir(path: &str, names: &mut List[string]): bool {
+    var name0: List[u8] = List.withCapacity(path.len() + 1)
+    name0.pushAll(path.bytes())
+    name0.push(0)
+    var fd: isize = 0
+    unsafe { fd = linux.open(name0.items().ptr() as isize, linux.OPEN_DIRECTORY | linux.OPEN_LARGE, 0) }
+    name0.free()
+    if fd < 0 { return false }
+    var buffer: [8192]u8 = [0; 8192]
+    var ok = true
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall3(linux.GETDENTS64, fd, buffer.ptr() as isize, 8192) }
+        if n < 0 { ok = false; break }
+        if n == 0 { break }
+        var at: usize = 0
+        while at < n as usize {
+            let length = buffer[at + 16] as usize | (buffer[at + 17] as usize << 8)
+            var end = at + 19
+            while buffer[end] != 0 { end += 1 }
+            if let text = string.fromBytes(bytesOf(&buffer[at + 19..end])) {
+                if text.text() == "." || text.text() == ".." {
+                    var t = text
+                    t.free()
+                } else {
+                    names.push(text)
+                }
+            }
+            at += length
+        }
+    }
+    systemClose(fd)
+    return ok
+}
+
+function bytesOf(b: &[]u8): List[u8] {
+    var out: List[u8] = List.withCapacity(b.len())
+    out.pushAll(b)
+    return out
+}
+
+@os("linux")
+function systemRemove(path: &str): isize {
+    var name: List[u8] = List.withCapacity(path.len() + 1)
+    name.pushAll(path.bytes())
+    name.push(0)
+    var r: isize = 0
+    unsafe { r = linux.unlink(name.items().ptr() as isize) }
+    name.free()
+    return r
+}
+
+// The path ending with a 0, for system calls.
+function cPath(path: &str): List[u8] {
+    var name: List[u8] = List.withCapacity(path.len() + 1)
+    name.pushAll(path.bytes())
+    name.push(0)
+    return name
+}
+
+// stat(path, &buffer): struct stat (x86_64) or stat64 (x86), at most 144 bytes; where its
+// st_mode and st_size are: linux.STAT_MODE_AT, linux.STAT_SIZE_AT.
+@os("linux")
+function statOf(path: &str, buffer: &mut [144]u8): bool {
+    let name = cPath(path)
+    unsafe { return linux.stat(name.items().ptr() as isize, buffer.ptr() as isize) == 0 }
+}
+
+// The little-endian number of `count` bytes at `at`.
+@os("linux")
+function numberAt(buffer: &[144]u8, at: usize, count: usize): u64 {
+    var n: u64 = 0
+    for k in 0..count { n = n | (buffer[at + k] as u64 << (8 * k) as u64) }
+    return n
+}
+
+@os("linux")
+function systemKind(path: &str): u32 {
+    var buffer: [144]u8 = [0; 144]
+    if !statOf(path, &mut buffer) { return KIND_NONE }
+    let mode = numberAt(&buffer, linux.STAT_MODE_AT, 4)
+    return if mode & 0xF000 == 0x4000 { KIND_DIR } else { KIND_FILE } // S_IFDIR
+}
+
+@os("linux")
+function systemSize(path: &str): u64? {
+    var buffer: [144]u8 = [0; 144]
+    if !statOf(path, &mut buffer) { return null }
+    if numberAt(&buffer, linux.STAT_MODE_AT, 4) & 0xF000 == 0x4000 { return null }
+    return numberAt(&buffer, linux.STAT_SIZE_AT, 8)
+}
+
+@os("linux")
+function systemCreateDir(path: &str): bool {
+    let name = cPath(path)
+    unsafe { return linux.mkdir(name.items().ptr() as isize, 493) == 0 } // 0755
+}
+
+@os("linux")
+function systemRemoveDir(path: &str): bool {
+    let name = cPath(path)
+    unsafe { return linux.rmdir(name.items().ptr() as isize) == 0 }
+}
+
+@os("linux")
+function systemRename(from: &str, to: &str): bool {
+    let a = cPath(from)
+    let b = cPath(to)
+    unsafe { return linux.rename(a.items().ptr() as isize, b.items().ptr() as isize) == 0 }
+}
+
+@os("linux")
+function errorText(code: isize): &str {
+    return match 0 - code {
+        2 => "file not found",
+        13 => "permission denied",
+        21 => "it is a folder, not a file",
+        _ => "cannot open the file",
+    }
+}
+
+@os("linux")
+function errorKind(code: isize): ErrorKind { return unixErrorKind(code) }
+
+// ---- macOS --------------------------------------------------------------------
+// The C library (std.libc); errors are the same numbers as on Linux (ENOENT 2, EACCES 13, ...).
+
+@os("macos")
+function errnoNow(): isize {
+    unsafe { return *libc.errnoAddress() as isize }
+}
+
+// A file descriptor, or minus the errno.
+@os("macos")
+function systemOpen(path: &str, mode: u32): isize {
+    let name = cPath(path)
+    // O_RDONLY; O_WRONLY|O_CREAT|O_TRUNC; O_WRONLY|O_CREAT|O_APPEND
+    let flags: i32 = if mode == READ { 0 } else if mode == WRITE { 0x601 } else { 0x209 }
+    var fd: i32 = 0
+    unsafe { fd = libc.open(name.items().ptr(), flags, 420) } // mode 0644
+    if fd < 0 { return 0 - errnoNow() }
+    return fd as isize
+}
+
+@os("macos")
+function systemRead(file: isize, buffer: &mut []u8): isize {
+    unsafe { return libc.read(file as i32, buffer.ptr() as *mut u8, buffer.len()) }
+}
+
+@os("macos")
+function systemWrite(file: isize, bytes: &[]u8): isize {
+    unsafe { return libc.write(file as i32, bytes.ptr(), bytes.len()) }
+}
+
+@os("macos")
+function systemClose(file: isize) {
+    unsafe { libc.close(file as i32) }
+}
+
+@os("macos")
+function systemExists(path: &str): bool {
+    let name = cPath(path)
+    unsafe { return libc.access(name.items().ptr(), 0) == 0 } // F_OK
+}
+
+// struct dirent: d_ino (8), d_seekoff (8), d_reclen (2), d_namlen (2), d_type (1), d_name.
+@os("macos")
+function systemListDir(path: &str, names: &mut List[string]): bool {
+    let name = cPath(path)
+    unsafe {
+        let dir = libc.opendir(name.items().ptr())
+        if dir as usize == 0 { return false }
+        for {
+            let entry = libc.readdir(dir)
+            if entry as usize == 0 { break }
+            let length = *entry.add(18) as usize | ((*entry.add(19) as usize) << 8)
+            let text = sliceOf(entry.add(21), length)
+            if let s = string.fromBytes(bytesOf(text)) {
+                if s.text() == "." || s.text() == ".." {
+                    var t = s
+                    t.free()
+                } else {
+                    names.push(s)
+                }
+            }
+        }
+        libc.closedir(dir)
+    }
+    return true
+}
+
+@os("macos")
+function systemRemove(path: &str): isize {
+    let name = cPath(path)
+    var r: i32 = 0
+    unsafe { r = libc.unlink(name.items().ptr()) }
+    if r < 0 { return 0 - errnoNow() }
+    return 0
+}
+
+@os("macos")
+function errorText(code: isize): &str {
+    return match 0 - code {
+        2 => "file not found",
+        13 => "permission denied",
+        21 => "it is a folder, not a file",
+        _ => "cannot open the file",
+    }
+}
+
+@os("macos")
+function errorKind(code: isize): ErrorKind { return unixErrorKind(code) }
+
+// The same errno numbers on Linux and macOS.
+function unixErrorKind(code: isize): ErrorKind {
+    return match 0 - code {
+        2 => ErrorKind.NotFound,
+        1 | 13 => ErrorKind.PermissionDenied,
+        17 => ErrorKind.AlreadyExists,
+        _ => ErrorKind.Other,
+    }
+}
+
+// struct stat (64-bit file numbers): st_mode (u16) at byte 4, st_size at byte 96 (144 bytes).
+@os("macos")
+function statOf(path: &str, buffer: &mut [18]u64): bool {
+    let name = cPath(path)
+    unsafe { return libc.stat(name.items().ptr(), buffer.ptr() as *mut u8) == 0 }
+}
+
+@os("macos")
+function systemKind(path: &str): u32 {
+    var buffer: [18]u64 = [0; 18]
+    if !statOf(path, &mut buffer) { return KIND_NONE }
+    let mode = ((buffer[0] >> 32) & 0xFFFF) as u32
+    return if mode & 0xF000 == 0x4000 { KIND_DIR } else { KIND_FILE } // S_IFDIR
+}
+
+@os("macos")
+function systemSize(path: &str): u64? {
+    var buffer: [18]u64 = [0; 18]
+    if !statOf(path, &mut buffer) { return null }
+    if ((buffer[0] >> 32) as u32) & 0xF000 == 0x4000 { return null }
+    return buffer[12]
+}
+
+@os("macos")
+function systemCreateDir(path: &str): bool {
+    let name = cPath(path)
+    unsafe { return libc.mkdir(name.items().ptr(), 493) == 0 } // 0755
+}
+
+@os("macos")
+function systemRemoveDir(path: &str): bool {
+    let name = cPath(path)
+    unsafe { return libc.rmdir(name.items().ptr()) == 0 }
+}
+
+@os("macos")
+function systemRename(from: &str, to: &str): bool {
+    let a = cPath(from)
+    let b = cPath(to)
+    unsafe { return libc.rename(a.items().ptr(), b.items().ptr()) == 0 }
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// Inside the folder the runtime opened for the program (std.wasi); errors are WASI's numbers.
+
+// A file number, or minus the error.
+@os("wasi")
+function systemOpen(path: &str, mode: u32): isize {
+    let pFull = wasi.inside(path)
+    let p = pFull.text()
+    let open = if mode == READ { 0 } else if mode == WRITE { wasi.CREATE | wasi.TRUNCATE } else { wasi.CREATE }
+    let flags = if mode == APPEND { wasi.APPEND } else { 0 }
+    var fd: u32 = 0
+    let e = unsafe { wasi.path_open(wasi.ROOT, 1, p.ptr(), p.len(), open, wasi.ALL_RIGHTS, 0, flags, &mut fd) }
+    return if e != 0 { 0 - e as isize } else { fd as isize }
+}
+
+@os("wasi")
+function systemRead(file: isize, buffer: &mut []u8): isize {
+    let piece: [2]usize = [buffer.ptr() as usize, buffer.len()]
+    var n: usize = 0
+    let e = unsafe { wasi.fd_read(file as u32, piece.ptr(), 1, &mut n) }
+    return if e != 0 { 0 - e as isize } else { n as isize }
+}
+
+@os("wasi")
+function systemWrite(file: isize, bytes: &[]u8): isize {
+    let piece: [2]usize = [bytes.ptr() as usize, bytes.len()]
+    var n: usize = 0
+    let e = unsafe { wasi.fd_write(file as u32, piece.ptr(), 1, &mut n) }
+    return if e != 0 { 0 - e as isize } else { n as isize }
+}
+
+@os("wasi")
+function systemClose(file: isize) {
+    unsafe { wasi.fd_close(file as u32) }
+}
+
+// filestat's type: 3 folder, 4 file; 0 when the path is not there.
+@os("wasi")
+function statType(path: &str, size: &mut u64): u8 {
+    let pFull = wasi.inside(path)
+    let p = pFull.text()
+    var stat: [8]u64 = [0; 8]
+    if unsafe { wasi.path_filestat_get(wasi.ROOT, 1, p.ptr(), p.len(), stat.ptr() as *mut u64) } != 0 { return 0 }
+    *size = stat[4]
+    return (stat[2] & 0xFF) as u8
+}
+
+@os("wasi")
+function systemExists(path: &str): bool {
+    var size: u64 = 0
+    return statType(path, &mut size) != 0
+}
+
+@os("wasi")
+function systemKind(path: &str): u32 {
+    var size: u64 = 0
+    let t = statType(path, &mut size)
+    return if t == 0 { KIND_NONE } else if t == 3 { KIND_DIR } else { KIND_FILE }
+}
+
+@os("wasi")
+function systemSize(path: &str): u64? {
+    var size: u64 = 0
+    let t = statType(path, &mut size)
+    if t == 0 || t == 3 { return null }
+    return size
+}
+
+// fd_readdir's records: next cookie (8), inode (8), name length (4), type (1), 3 more; the name.
+@os("wasi")
+function systemListDir(path: &str, names: &mut List[string]): bool {
+    let pFull = wasi.inside(path)
+    let p = pFull.text()
+    var fd: u32 = 0
+    if unsafe { wasi.path_open(wasi.ROOT, 1, p.ptr(), p.len(), 2, wasi.ALL_RIGHTS, 0, 0, &mut fd) } != 0 { return false }
+    var buffer: [4096]u8 = [0; 4096]
+    var cookie: u64 = 0
+    var ok = true
+    for {
+        var used: usize = 0
+        if unsafe { wasi.fd_readdir(fd, buffer.ptr() as *mut u8, 4096, cookie, &mut used) } != 0 { ok = false; break }
+        var at: usize = 0
+        var whole = 0 // records read whole in this round
+        while at + 24 <= used {
+            let length = buffer[at + 16] as usize | (buffer[at + 17] as usize << 8) | (buffer[at + 18] as usize << 16)
+            if at + 24 + length > used { break } // cut off: read again from its cookie
+            var next: u64 = 0
+            for k in 0..8 { next = next | (buffer[at + k] as u64 << (8 * k) as u64) }
+            if let text = string.fromBytes(bytesOf(&buffer[at + 24..at + 24 + length])) {
+                if text.text() == "." || text.text() == ".." {
+                    var t = text
+                    t.free()
+                } else {
+                    names.push(text)
+                }
+            }
+            cookie = next
+            whole += 1
+            at += 24 + length
+        }
+        if used < 4096 || whole == 0 { break } // the end (or a name longer than the buffer)
+    }
+    unsafe { wasi.fd_close(fd) }
+    return ok
+}
+
+@os("wasi")
+function systemRemove(path: &str): isize {
+    let pFull = wasi.inside(path)
+    let p = pFull.text()
+    let e = unsafe { wasi.path_unlink_file(wasi.ROOT, p.ptr(), p.len()) }
+    return 0 - e as isize
+}
+
+@os("wasi")
+function systemCreateDir(path: &str): bool {
+    let pFull = wasi.inside(path)
+    let p = pFull.text()
+    unsafe { return wasi.path_create_directory(wasi.ROOT, p.ptr(), p.len()) == 0 }
+}
+
+@os("wasi")
+function systemRemoveDir(path: &str): bool {
+    let pFull = wasi.inside(path)
+    let p = pFull.text()
+    unsafe { return wasi.path_remove_directory(wasi.ROOT, p.ptr(), p.len()) == 0 }
+}
+
+@os("wasi")
+function systemRename(from: &str, to: &str): bool {
+    let aFull = wasi.inside(from)
+    let a = aFull.text()
+    let bFull = wasi.inside(to)
+    let b = bFull.text()
+    unsafe { return wasi.path_rename(wasi.ROOT, a.ptr(), a.len(), wasi.ROOT, b.ptr(), b.len()) == 0 }
+}
+
+@os("wasi")
+function errorText(code: isize): &str {
+    let e = (0 - code) as i32
+    if e == wasi.NOT_FOUND { return "file not found" }
+    if e == wasi.NO_ACCESS { return "permission denied" }
+    if e == wasi.IS_FOLDER { return "it is a folder, not a file" }
+    if e == wasi.NOT_ALLOWED { return "outside the folders the program was given" }
+    return "cannot open the file"
+}
+
+@os("wasi")
+function errorKind(code: isize): ErrorKind {
+    let e = (0 - code) as i32
+    if e == wasi.NOT_FOUND { return ErrorKind.NotFound }
+    if e == wasi.NO_ACCESS || e == wasi.NOT_ALLOWED { return ErrorKind.PermissionDenied }
+    if e == wasi.EXISTS { return ErrorKind.AlreadyExists }
+    return ErrorKind.Other
+}

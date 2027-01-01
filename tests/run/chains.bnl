@@ -1,0 +1,38 @@
+// exit: 0
+// A method chain can go on on the next line: `.map(...)` (not a match arm: no `=>`).
+import alloc.list { List }
+
+enum Color { Red, Green, Blue }
+
+function name(c: Color): &str {
+    match c {
+        .Red => "red"
+        .Green | .Blue => "other"
+    }
+    return ""
+}
+
+function main() {
+    var numbers: List[i32] = List.new()
+    for i in 1..=6 { numbers.push(i) }
+    let result = numbers.iter()
+        .filter((x) => **x % 2 == 0)
+        .map((x) => *x * 10)
+        .collect()
+    for x in result { print("{x} ") }
+    println("")
+    let n = numbers
+        .len()
+    println("{n}")
+    let c: Color = .Blue
+    match c {
+        .Red => println("r")
+        .Green => println("g")
+        .Blue => println("b")
+    }
+    let k = 5
+    match c {
+        .Blue if k > 3 => println("big")
+        _ => println("small")
+    }
+}

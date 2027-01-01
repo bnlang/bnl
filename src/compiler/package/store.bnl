@@ -1,0 +1,255 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The package cache, shared by all programs of this user (%LOCALAPPDATA%\bnl, ~/.cache/bnl,
+// ~/Library/Caches/bnl, or $BNL_HOME), and getting packages with the system's git. A version's
+// folder is never changed once it is made.
+
+import core.text
+import alloc.list { List }
+import alloc.sort { sort }
+import std.fs
+import std.env
+import std.process
+import app.basic.path
+import app.basic.sha256 { Sha256, sha256Hex }
+import app.codegen.target { hostTarget }
+
+// The cache folder (see above), or "" if it cannot be found.
+public function cacheRoot(): string {
+    if let home = env.get("BNL_HOME") {
+        if !home.isEmpty() { return home }
+    }
+    let host = hostTarget()
+    if host.isWindows() {
+        if let local = env.get("LOCALAPPDATA") { return path.join(local.text(), "bnl") }
+        return string.new()
+    }
+    if host.isLinux() {
+        if let cache = env.get("XDG_CACHE_HOME") {
+            if !cache.isEmpty() { return path.join(cache.text(), "bnl") }
+        }
+    }
+    var home = env.get("HOME") or { string.new() }
+    if home.isEmpty() { return string.new() }
+    if host.isMacos() { return path.join(home.text(), "Library/Caches/bnl") }
+    return path.join(home.text(), ".cache/bnl")
+}
+
+// A repository's folder name in the cache: "github.com/someone/bnl-rp2040" for
+// "https://github.com/someone/bnl-rp2040.git" (or git@github.com:someone/bnl-rp2040);
+// "local/NAME-HASH" for anything else (a folder on this computer).
+public function cacheName(url: &str): string {
+    var t = url
+    var known = false
+    for scheme in ["https://", "http://", "ssh://", "git://"] {
+        if text.startsWith(t, scheme) {
+            t = &t[scheme.len()..]
+            known = true
+        }
+    }
+    var out = string.new()
+    if text.startsWith(t, "git@") {
+        t = &t[4..]
+        known = true
+    }
+    if let at = text.find(t, "@") { t = &t[at + 1..] } // a user name
+    if text.endsWith(t, ".git") { t = &t[0..t.len() - 4] }
+    if text.endsWith(t, "/") { t = &t[0..t.len() - 1] }
+    var good = known && t.len() > 0
+    var slash = true // no empty parts, no "." or ".."
+    for b in t.bytes() {
+        let c = if b == ':' as u8 { '/' as u8 } else { b }
+        let ok = (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) ||
+                 (c >= '0' as u8 && c <= '9' as u8) || c == '-' as u8 || c == '_' as u8 ||
+                 (c == '.' as u8 && !slash) || (c == '/' as u8 && !slash)
+        if !ok { good = false }
+        slash = c == '/' as u8
+        out.pushByte(c)
+    }
+    if good && !slash { return out }
+    var hash = sha256Hex(url.bytes())
+    var name = path.fileName(t)
+    if name.len() == 0 { name = "package" }
+    let short = &hash.text()[0..12]
+    return "local/{name}-{short}"
+}
+
+// The full path of a program on the PATH ("" if it is not there); on Windows, `name` gets ".exe".
+public function findProgram(name: &str): string {
+    let windows = hostTarget().isWindows()
+    let file = if windows { "{name}.exe" } else { string.from(name) }
+    let paths = env.get("PATH") or { string.new() }
+    let dirs = text.split(paths.text(), if windows { ";" } else { ":" })
+    for dir in dirs {
+        if dir.len() == 0 { continue }
+        var candidate = path.join(dir, file.text())
+        if fs.isFile(candidate.text()) { return candidate }
+    }
+    return string.new()
+}
+
+public struct Git {
+    program: string
+
+    public function new(): Git {
+        return Git { program: findProgram("git") }
+    }
+
+    public function found(self): bool { return !self.program.isEmpty() }
+
+    // Runs git; its output, or sets `error` (to git's own message).
+    function run(self, args: &[]&str, error: &mut string): string {
+        if !error.isEmpty() { return string.new() }
+        var r = process.run(self.program.text(), args) or err {
+            error.push("cannot start git ({self.program.text()})")
+            return string.new()
+        }
+        if r.code != 0 {
+            var message = text.trim(r.err.text())
+            if message.len() == 0 { message = text.trim(r.out.text()) }
+            error.push("git {args[0]} failed: {message}")
+            return string.new()
+        }
+        return string.from(r.out.text())
+    }
+
+    // Makes the cache's copy of `url` at `db`, or brings it up to date. Sets `error`.
+    public function download(self, url: &str, db: &str, error: &mut string) {
+        if fs.isDir(db) {
+            self.run(&["--git-dir", db, "fetch", "--quiet", "--force", "--tags", url, "+refs/heads/*:refs/heads/*"], error)
+            return
+        }
+        fs.createDirAll(path.parent(db)) or err {
+            error.push("cannot make the folder {path.parent(db)}")
+            return
+        }
+        var partial = "{db}.partial"
+        removeAll(partial.text())
+        self.run(&["clone", "--bare", "--quiet", url, partial.text()], error)
+        if error.isEmpty() {
+            fs.rename(partial.text(), db) or err { error.push("cannot make {db}") }
+        }
+    }
+
+    // The tags of the copy at `db`.
+    public function tags(self, db: &str, error: &mut string): List[string] {
+        var out = self.run(&["--git-dir", db, "tag", "--list"], error)
+        var list: List[string] = List.new()
+        for line in text.lines(out.text()) {
+            let t = text.trim(line)
+            if t.len() > 0 { list.push(string.from(t)) }
+        }
+        return list
+    }
+
+    // The commit that `revision` (a tag, a commit) names in the copy at `db`, or "" if it
+    // has none (`error` is not set then).
+    public function commit(self, db: &str, revision: &str): string {
+        var e = string.new()
+        var spec = "{revision}^{{commit}}"
+        var out = self.run(&["--git-dir", db, "rev-parse", "--verify", "--quiet", spec.text()], &mut e)
+        if !e.isEmpty() { return string.new() }
+        return string.from(text.trim(out.text()))
+    }
+
+    // The text of `file` at `revision` in the copy at `db`, or "" if it has none.
+    public function show(self, db: &str, revision: &str, file: &str): string {
+        var e = string.new()
+        var spec = "{revision}:{file}"
+        let out = self.run(&["--git-dir", db, "show", spec.text()], &mut e)
+        if !e.isEmpty() { return string.new() }
+        return out
+    }
+
+    // Writes the files of `commit` to the new folder `dest` (exactly as they are in git:
+    // no line-ending changes). Sets `error`.
+    public function checkout(self, db: &str, commit: &str, dest: &str, error: &mut string) {
+        var partial = "{dest}.partial"
+        removeAll(partial.text())
+        fs.createDirAll(partial.text()) or err {
+            error.push("cannot make the folder {partial.text()}")
+            return
+        }
+        // (This uses the copy's own index file; the copy has no other use for it.)
+        self.run(&["-c", "core.autocrlf=false", "-c", "core.eol=lf", "--git-dir", db, "--work-tree", partial.text(),
+                   "checkout", "--quiet", "--force", commit, "--", "."], error)
+        if error.isEmpty() {
+            fs.rename(partial.text(), dest) or err { error.push("cannot make {dest}") }
+        }
+        if !error.isEmpty() { removeAll(partial.text()) }
+    }
+}
+
+// The SHA-256 of a package's files: each file (in order of their paths, with `/`, leaving
+// out `.git`) as its path, a 0 byte, its size in decimal, a 0 byte, then its bytes.
+public function hashFolder(dir: &str): string {
+    var files: List[string] = List.new()
+    listFiles(dir, "", &mut files)
+    var order: List[&str] = List.new()
+    for f in files { order.push(f.text()) }
+    sort(order.itemsMut())
+    var h = Sha256.new()
+    for name in order {
+        var full = path.join(dir, name)
+        var bytes = fs.readBytes(full.text()) or err { List.new() }
+        h.update(name.bytes())
+        h.update(&[0 as u8])
+        var size = "{bytes.len()}"
+        h.update(size.bytes())
+        h.update(&[0 as u8])
+        h.update(bytes.items())
+    }
+    return h.finishHex()
+}
+
+function listFiles(dir: &str, prefix: &str, out: &mut List[string]) {
+    var names = fs.listDir(dir) or err { return }
+    for n in names {
+        if n.text() == ".git" { continue }
+        var full = path.join(dir, n.text())
+        var rel = if prefix.len() == 0 { string.from(n.text()) } else { "{prefix}/{n.text()}" }
+        if fs.isDir(full.text()) {
+            listFiles(full.text(), rel.text(), out)
+        } else {
+            out.push(rel)
+        }
+    }
+}
+
+// Copies the files of folder `from` (not `.git`) to the folder `to`, made if needed. Sets `error`.
+public function copyFolder(from: &str, to: &str, error: &mut string) {
+    var files: List[string] = List.new()
+    listFiles(from, "", &mut files)
+    for f in files {
+        var source = path.join(from, f.text())
+        var dest = path.join(to, f.text())
+        fs.createDirAll(path.parent(dest.text())) or err {
+            error.push("cannot make the folder {path.parent(dest.text())}")
+            return
+        }
+        let bytes = fs.readBytes(source.text()) or err {
+            error.push("cannot read {source.text()}")
+            return
+        }
+        fs.writeBytes(dest.text(), bytes.items()) or err {
+            error.push("cannot write {dest.text()}")
+            return
+        }
+    }
+}
+
+// Deletes the folder `dir` and everything in it (nothing happens if it is not there).
+public function removeAll(dir: &str) {
+    if fs.isFile(dir) {
+        fs.remove(dir) or err {}
+        return
+    }
+    if !fs.isDir(dir) { return }
+    var names = fs.listDir(dir) or err { return }
+    for n in names {
+        var full = path.join(dir, n.text())
+        if fs.isDir(full.text()) { removeAll(full.text()) } else { fs.remove(full.text()) or err {} }
+    }
+    fs.removeDir(dir) or err {}
+}

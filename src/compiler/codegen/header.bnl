@@ -1,0 +1,203 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The C header of a library (`bnl build --emit dll`): its `@export` functions as C declares
+// them, with the `@repr("C")` structs they use, so C and other languages can call it.
+
+import alloc.list { List }
+import app.ast.ast { Ast, NONE }
+import app.types.types { Kind, ISIZE, USIZE }
+import app.types.check { Checker }
+
+// The header: `name` is the library's name (for the include guard), `exports` the exported
+// functions and `names` their C names.
+public function cHeader(ck: &mut Checker, ast: &Ast, name: &str, exports: &[]u32, names: &[]string): string {
+    var h = Header { ck, ast, structs: List.new(), body: string.new() }
+    for f in exports {
+        let d = ast.functions.at(f as usize)
+        for p in ast.params.items()[d.params.start as usize..(d.params.start + d.params.count) as usize] {
+            h.collect(ck.resolve(ck.localTypes.at(p.local as usize)))
+        }
+        h.collect(ck.resolve(ck.fnRet.at(f as usize)))
+    }
+    for i in 0..h.structs.len() { h.define(h.structs.at(i)) }
+
+    var guard = string.new()
+    for b in name.bytes() {
+        let ok = (b >= 'a' as u8 && b <= 'z' as u8) || (b >= 'A' as u8 && b <= 'Z' as u8) || (b >= '0' as u8 && b <= '9' as u8)
+        guard.pushByte(if !ok { '_' as u8 } else if b >= 'a' as u8 && b <= 'z' as u8 { b - 32 } else { b })
+    }
+    guard.push("_H")
+    var out = string.from("/* {name}: the C functions of a Bnlang library, made by `bnl build --emit dll`. */\n")
+    out.push("#ifndef {guard.text()}\n#define {guard.text()}\n\n#include <stdbool.h>\n#include <stdint.h>\n\n")
+    out.push("#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n")
+    if !h.structs.isEmpty() {
+        for s in h.structs {
+            let n = h.structName(s)
+            out.push("typedef struct {n} {n};\n")
+        }
+        out.push("\n")
+        out.push(h.body.text())
+    }
+    for i, f in exports {
+        let d = ast.functions.at(f as usize)
+        var params = string.new()
+        for k in 0..d.params.count {
+            let p = ast.params.at((d.params.start + k) as usize)
+            if k > 0 { params.push(", ") }
+            var pn = cName(ast.str(ast.locals.at(p.local as usize).name), "p{k}")
+            var pd = h.declare(ck.resolve(ck.localTypes.at(p.local as usize)), pn.text(), false)
+            params.push(pd.text())
+        }
+        if d.params.count == 0 { params.push("void") }
+        var fd = "{names[i].text()}({params.text()})"
+        var decl = h.declare(ck.resolve(ck.fnRet.at(f as usize)), fd.text(), false)
+        out.push(decl.text())
+        out.push(";\n")
+    }
+    out.push("\n#ifdef __cplusplus\n}}\n#endif\n\n#endif\n")
+    return out
+}
+
+struct Header {
+    ck: &mut Checker
+    ast: &Ast
+    structs: List[u32] // the `@repr("C")` structs used, each before the structs holding it
+    body: string
+
+    // Notes the structs type `t` uses (by value first, so a field's struct comes first).
+    function collect(mut self, t0: u32) {
+        let t = self.ck.resolve(t0)
+        let k = self.ck.types.kind(t)
+        if k == Kind.Ptr || k == Kind.Array {
+            self.collect(self.ck.types.pointee(t))
+        } else if k == Kind.CFn {
+            for i in 0..self.ck.types.args(t).len() { self.collect(self.ck.types.args(t)[i]) }
+            self.collect(self.ck.types.pointee(t))
+        } else if k == Kind.Struct && self.ck.isReprC(t) {
+            for s in self.structs {
+                if s == t { return }
+            }
+            let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+            for fd in d.fields.start..d.fields.start + d.fields.count {
+                let ft = self.ck.resolve(self.ck.fieldTypes.at(fd as usize))
+                if !self.byPointer(ft) { self.collect(ft) }
+            }
+            for s in self.structs {
+                if s == t { return }
+            }
+            self.structs.push(t)
+            for fd in d.fields.start..d.fields.start + d.fields.count {
+                let ft = self.ck.resolve(self.ck.fieldTypes.at(fd as usize))
+                if self.byPointer(ft) { self.collect(ft) }
+            }
+        }
+    }
+
+    // Is `t` only reached through a pointer (or a function address)?
+    function byPointer(self, t: u32): bool {
+        let k = self.ck.types.kind(t)
+        if k == Kind.Array { return self.byPointer(self.ck.resolve(self.ck.types.pointee(t))) }
+        return k == Kind.Ptr || k == Kind.CFn
+    }
+
+    function define(mut self, t: u32) {
+        let d = self.ast.structs.at(self.ck.types.get(t).decl as usize)
+        let n = self.structName(t)
+        self.body.push("struct {n} {{\n")
+        for k in 0..d.fields.count {
+            let fd = d.fields.start + k
+            var fname = cName(self.ast.str(self.ast.fieldDecls.at(fd as usize).name), "field{k}")
+            var decl = self.declare(self.ck.resolve(self.ck.fieldTypes.at(fd as usize)), fname.text(), false)
+            self.body.push("    {decl.text()};\n")
+        }
+        self.body.push("}};\n\n")
+    }
+
+    function structName(self, t: u32): &str {
+        return self.ast.str(self.ast.structs.at(self.ck.types.get(t).decl as usize).name)
+    }
+
+    // A C declaration of `name` with type `t` (C writes types around the name: `int32_t
+    // (*f)(int32_t)`, `uint8_t *const *p`); `isConst`: the value cannot be changed through
+    // this name.
+    function declare(mut self, t0: u32, name: &str, isConst: bool): string {
+        let t = self.ck.resolve(t0)
+        let ty = self.ck.types.shape(t)
+        let k = ty.kind
+        if k == Kind.Ptr {
+            let inner = self.ck.resolve(ty.pointee)
+            let ik = self.ck.types.kind(inner)
+            var star = "*{if isConst { "const " } else { "" }}{name}"
+            if ik == Kind.Array || ik == Kind.CFn { star = "({star.text()})" }
+            return self.declare(inner, star.text(), !ty.isMut)
+        }
+        if k == Kind.Array {
+            var n = "{name}[{ty.length}]"
+            return self.declare(ty.pointee, n.text(), isConst)
+        }
+        if k == Kind.CFn {
+            var params = string.new()
+            // read again each time: declaring a part can add types (and move these)
+            let count = self.ck.types.args(t).len()
+            for i in 0..count {
+                if i > 0 { params.push(", ") }
+                var pd = self.declare(self.ck.types.args(t)[i], "", false)
+                params.push(pd.text())
+            }
+            if count == 0 { params.push("void") }
+            var n = "(*{if isConst { "const " } else { "" }}{name})({params.text()})"
+            return self.declare(self.ck.types.pointee(t), n.text(), false)
+        }
+        var base = string.new()
+        if isConst { base.push("const ") }
+        base.push(self.baseName(t))
+        if name.len() > 0 {
+            base.push(" ")
+            base.push(name)
+        }
+        return base
+    }
+
+    // A type C writes before the name.
+    function baseName(self, t: u32): &str {
+        let ty = self.ck.types.get(t)
+        if ty.kind == Kind.Int {
+            if t == ISIZE { return "intptr_t" }
+            if t == USIZE { return "uintptr_t" }
+            if ty.bits == 8 { return if ty.isSigned { "int8_t" } else { "uint8_t" } }
+            if ty.bits == 16 { return if ty.isSigned { "int16_t" } else { "uint16_t" } }
+            if ty.bits == 32 { return if ty.isSigned { "int32_t" } else { "uint32_t" } }
+            if ty.bits == 64 { return if ty.isSigned { "int64_t" } else { "uint64_t" } }
+            return if ty.isSigned { "__int128" } else { "unsigned __int128" }
+        }
+        if ty.kind == Kind.Float { return if ty.bits == 32 { "float" } else { "double" } }
+        if ty.kind == Kind.Bool { return "bool" }
+        if ty.kind == Kind.Char { return "uint32_t" }
+        if ty.kind == Kind.Struct && ty.decl != NONE && self.ck.isReprC(t) { return self.structName(t) }
+        return "void" // the result of a function returning nothing; a pointer to a Bnlang type
+    }
+}
+
+// `name` as a C name: kept if it is one (and not a C keyword), else `other`.
+function cName(name: &str, other: &str): string {
+    var ok = name.len() > 0 && !(name.bytes()[0] >= '0' as u8 && name.bytes()[0] <= '9' as u8)
+    for b in name.bytes() {
+        if !((b >= 'a' as u8 && b <= 'z' as u8) || (b >= 'A' as u8 && b <= 'Z' as u8) || (b >= '0' as u8 && b <= '9' as u8) || b == '_' as u8) {
+            ok = false
+        }
+    }
+    if !ok { return string.from(other) }
+    for kw in C_KEYWORDS {
+        if kw == name { return "{name}_" }
+    }
+    return string.from(name)
+}
+
+const C_KEYWORDS: [44]&str = [
+    "auto", "bool", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
+    "enum", "extern", "false", "float", "for", "goto", "if", "inline", "int", "long", "register",
+    "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "true",
+    "typedef", "union", "unsigned", "void", "volatile", "while", "class", "template", "this",
+    "new", "delete", "namespace", "operator",
+]

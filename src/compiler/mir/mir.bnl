@@ -1,0 +1,233 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// MIR: each function's body as a control-flow graph: blocks of statements ending in a jump,
+// branch, call or return. Values live in locals, so the order of evaluation is explicit.
+// Built by build.bnl, turned into LLVM IR by app.codegen.codegen.
+
+import alloc.list { List }
+import app.ast.ast { NONE, Range, BinaryOp, Span }
+
+// One step from a place to a part of it.
+public enum Proj {
+    Deref                                   // *p: what a reference or pointer points to
+    Field(index: u32)                       // a field of a struct (position in the declaration)
+    // [i]: an element; i is a local (any integer); bounds checked
+    Index(local: u32)
+    Slice(lo: u32, hi: u32, inclusive: bool) // [lo..hi]: locals or NONE; an unsized place; checked
+    // a field of an enum variant's data (variant: its position)
+    VariantField(variant: u32, index: u32)
+    Value                                   // the value inside a T? or T!E
+    Error                                   // the error inside a T!E
+    // in a closure, on its first local (the address of what it holds): a variable held there
+    Capture(index: u32)
+}
+
+public struct Place {
+    public local: u32    // a local, or NONE for a constant array
+    public constant: u32 // the constant (Ast.consts) when local is NONE
+    public proj: Range   // of Body.projs
+}
+
+public enum Operand {
+    Copy(place: u32) // the value stored at a place (Body.places)
+    Const(c: u32)    // Body.consts
+}
+
+public enum ConstKind {
+    Int,   // bits (negative: sign-extended to the type's width)
+    Float, // f
+    Bool,  // bits
+    Char,  // bits
+    Str,   // text: an interned string (Ast names); sym NONE: Body.texts[bits]
+    Zero,  // all bytes zero: `()`, and the value of a dead expression
+    Item,  // an array or text constant (Ast.consts) as a whole value
+}
+
+public struct Constant {
+    public kind: ConstKind
+    public ty: u32
+    public bits: u64
+    public f: f64
+    public sym: u32 // Str: the text; Item: the constant
+    public sext: bool // Int: a negative value, sign-extended to 128 bits if needed
+}
+
+public enum Rvalue {
+    Use(op: u32)                              // an operand
+    // the address of a place (address + length if unsized)
+    Ref(place: u32)
+    Binary(op: BinaryOp, a: u32, b: u32)      // arithmetic (checked in debug builds) and comparison
+    Neg(a: u32)                               // -x (floats; integers use 0 - x)
+    Not(a: u32)                               // !x on bool, ~x on integers
+    Cast(a: u32, to: u32)                     // `as`
+    Aggregate(ty: u32, args: Range)           // a struct (fields in declaration order) or an array
+    Repeat(ty: u32, a: u32)                   // [a; N]
+    Variant(ty: u32, variant: u32, args: Range) // an enum value (variant: its position)
+    // a T? (tag 1: has a value) or T!E (tag 1: error); a: the data, or NONE
+    Tagged(ty: u32, tag: u32, a: u32)
+    Fat(ty: u32, a: u32, b: u32)              // &[]T / &str from an address and a length
+    Len(place: u32)                           // the length of an array, slice or text place
+    Addr(place: u32)                          // the address of the first element (`.ptr()`)
+    Tag(place: u32)                           // the tag of an enum, T? or T!E (as u32)
+    PtrAdd(a: u32, b: u32)                    // p.add(n): n elements further
+    Wrapping(op: BinaryOp, a: u32, b: u32)    // + - * that wrap around
+    SizeOf(ty: u32)
+    AlignOf(ty: u32)
+    // a closure (Ast.functions) with the type arguments of its function (of ids) and what it
+    // holds: operands, in Hir.captures order
+    Closure(fn: u32, inst: Range, args: Range)
+    FnRef(fn: u32)                            // a function (not generic) as a value
+    // the same as a value of function type `ty`, whose result is T! (tag 0: Ok) or T?
+    // (tag 1: Some)
+    FnRefWrapped(fn: u32, ty: u32, tag: u32)
+    // the address of a function, for C (`functionAddress`)
+    FnAddr(fn: u32)
+    // an atomic operation (ATOMIC_*) on the memory at operand a; b, c: its values (or NONE)
+    Atomic(op: u32, a: u32, b: u32, c: u32)
+}
+
+// Rvalue.Atomic operations (the atomic ones sequentially consistent).
+public const ATOMIC_LOAD: u32 = 0         // *a
+public const ATOMIC_STORE: u32 = 1        // *a = b
+public const ATOMIC_ADD: u32 = 2          // *a += b, gives the old value
+public const ATOMIC_SWAP: u32 = 3         // *a = b, gives the old value
+public const ATOMIC_COMPARE_SWAP: u32 = 4 // if *a == b { *a = c }, gives the old value
+// Not atomic, but done exactly as written (never left out, merged or moved): memory-mapped
+// hardware registers (`volatileRead`, `volatileWrite`).
+public const VOLATILE_LOAD: u32 = 5       // *a
+public const VOLATILE_STORE: u32 = 6      // *a = b
+// The coroutines `Future` is built on (a is the coroutine's handle).
+public const CORO_RESUME: u32 = 7         // runs it until it waits again or ends
+public const CORO_DONE: u32 = 8           // whether it has ended
+public const CORO_DESTROY: u32 = 9        // cleans up what it holds and frees it
+public const CORO_PROMISE: u32 = 10       // the address of its result
+
+public enum StatementKind {
+    Assign(place: u32, rv: u32)
+    CopyBytes(to: u32, from: u32, count: u32) // operands; the areas may overlap
+    FillBytes(to: u32, value: u32, count: u32)
+    // the end of a variable's block: its cleanup runs if it holds a value (not moved)
+    Drop(local: u32)
+}
+
+public struct Statement {
+    public kind: StatementKind
+    public next: u32 // the next statement of the block, or NONE
+    public span: Span // the source it was made for (for a debugger)
+}
+
+public struct Callee {
+    public fn: u32       // Ast.functions
+    public inst: Range   // type arguments (of Body.ids): the owner struct's, then the function's
+    // an interface's function: code generation finds the implementation for the receiver's
+    // type (the first argument is its address)
+    public viaIface: bool
+    public recvType: u32 // the receiver's type (without references), for viaIface
+    public span: Span    // the call in the source
+    public value: u32    // a call of a function value: the place holding it (fn is NONE); else NONE
+}
+
+public enum Terminator {
+    None                                     // not finished: unreachable
+    Goto(target: u32)
+    Branch(cond: u32, yes: u32, no: u32)     // cond: a bool operand
+    Return(value: u32)                       // an operand, or NONE (no value)
+    Unreachable
+    // dest: a place or NONE; next: NONE if the function never returns
+    Call(callee: u32, args: Range, dest: u32, next: u32)
+    // an async function waits: it goes on at next when resumed, or at cancel when its Future
+    // is dropped
+    Suspend(next: u32, cancel: u32)
+    Cancelled                                // after cancel's cleanup: the async function ends
+}
+
+public struct Block {
+    public first: u32 // first statement (Body.stmts), or NONE
+    public last: u32
+    public term: Terminator
+    public termSpan: Span // the source of `term`
+}
+
+public struct Local {
+    public ty: u32
+    public name: u32 // the variable's name (Ast names), or NONE for a temporary
+    public span: Span // where a variable is declared (for a debugger)
+}
+
+public struct Body {
+    public fn: u32
+    public params: u32 // the first locals are the parameters
+    public retType: u32
+    public locals: List[Local]
+    public blocks: List[Block]
+    public stmts: List[Statement]
+    public places: List[Place]
+    public projs: List[Proj]
+    public operands: List[Operand]
+    public rvalues: List[Rvalue]
+    public consts: List[Constant]
+    public callees: List[Callee]
+    public ids: List[u32] // lists of operands, type arguments (Range)
+    public spans: List[Span] // per place: the source it was made for (for ownership errors)
+    public loopItems: List[u32] // places that are the element `x` of a `for x in items` loop
+    public closures: List[u32]  // the closures written in the function (Ast.functions)
+    public texts: List[string]  // text made by the compiler (what an `assert` says when it fails)
+    public at: Span          // while building: the source being lowered (given to new places)
+
+    public function new(fn: u32, retType: u32): Body {
+        return Body {
+            fn, params: 0, retType, locals: List.new(), blocks: List.new(), stmts: List.new(),
+            places: List.new(), projs: List.new(), operands: List.new(), rvalues: List.new(),
+            consts: List.new(), callees: List.new(), ids: List.new(), spans: List.new(),
+            loopItems: List.new(), closures: List.new(), texts: List.new(), at: Span { lo: 0, hi: 0 },
+        }
+    }
+
+    public function idsOf(self, r: Range): &[]u32 {
+        return &self.ids.items()[r.start as usize..(r.start + r.count) as usize]
+    }
+    public function projsOf(self, p: u32): &[]Proj {
+        let r = self.places.at(p as usize).proj
+        return &self.projs.items()[r.start as usize..(r.start + r.count) as usize]
+    }
+
+    public function addLocal(mut self, ty: u32, name: u32): u32 {
+        self.locals.push(Local { ty, name, span: Span { lo: 0, hi: 0 } })
+        return self.locals.len() as u32 - 1
+    }
+    public function addBlock(mut self): u32 {
+        self.blocks.push(Block { first: NONE, last: NONE, term: Terminator.None, termSpan: Span { lo: 0, hi: 0 } })
+        return self.blocks.len() as u32 - 1
+    }
+    public function addPlace(mut self, local: u32, constant: u32, proj: Range): u32 {
+        self.places.push(Place { local, constant, proj })
+        self.spans.push(self.at)
+        return self.places.len() as u32 - 1
+    }
+    public function addOperand(mut self, op: Operand): u32 {
+        self.operands.push(op)
+        return self.operands.len() as u32 - 1
+    }
+    public function addRvalue(mut self, rv: Rvalue): u32 {
+        self.rvalues.push(rv)
+        return self.rvalues.len() as u32 - 1
+    }
+    public function addConst(mut self, c: Constant): u32 {
+        self.consts.push(c)
+        return self.consts.len() as u32 - 1
+    }
+
+    // Appends a statement to block b.
+    public function push(mut self, b: u32, kind: StatementKind) {
+        self.stmts.push(Statement { kind, next: NONE, span: self.at })
+        let s = self.stmts.len() as u32 - 1
+        let blk = self.blocks.at(b as usize)
+        if blk.last == NONE {
+            self.blocks.itemsMut()[b as usize].first = s
+        } else {
+            self.stmts.itemsMut()[blk.last as usize].next = s
+        }
+        self.blocks.itemsMut()[b as usize].last = s
+    }
+}

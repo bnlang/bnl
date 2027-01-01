@@ -1,0 +1,23 @@
+import alloc.map { Map }
+
+public type Score = u32
+public type Table = Map[string, Score]
+type Hidden = i64
+
+@alias("বিন্দু")
+public struct Point {
+    @alias("ক") public x: i32
+    @alias("খ") public y: i32
+
+    @alias("যোগ")
+    public function add(self, other: Point): Point { return Point { x: self.x + other.x, y: self.y + other.y } }
+}
+
+@alias("রং")
+public enum Color { @alias("লাল") Red, Green }
+
+@alias("সর্বোচ্চ")
+public const MAX: i32 = 100
+
+@alias("দ্বিগুণ")
+public function double(n: i32): i32 { return n * 2 }

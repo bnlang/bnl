@@ -1,0 +1,75 @@
+// exit: 0
+// Errors as values: `x?` passes a failure up, `return error(...)` fails,
+// `x or err { ... }` / `x or { ... }` handle it there, `x.or(value)` gives a value instead
+// (computed only when needed) and `x.context(text)` adds to an `Error`'s message.
+import std.fs
+import std.task
+
+enum Bad { Empty, TooLong }
+
+function digit(c: char): i32! {
+    if c < '0' || c > '9' { return error("not a digit: {c}") }
+    return (c as u8 - '0' as u8) as i32
+}
+
+function plain(c: char): i32! {
+    if c == 'x' { return error(Error.of(ErrorKind.InvalidInput, "x is not allowed")) }
+    return digit(c)? + 1
+}
+
+function typed(s: &str): i32!Bad {
+    if s.len() == 0 { return error(Bad.Empty) }
+    if s.len() > 3 { return error(Bad.TooLong) }
+    return s.len() as i32
+}
+
+function find(n: i32): i32? {
+    if n > 5 { return null }
+    return n
+}
+
+function twice(n: i32): i32? { return find(n)? * 2 }
+
+function loadAll(): i32! {
+    let a = digit('3').context("first digit")?
+    let t = fs.readFile("no-such-file.cfg").context("reading the settings")?
+    return a + t.len() as i32
+}
+
+async function later(c: char): i32! { return digit(c) }
+
+async function both(): i32! {
+    let a = await later('2')?
+    let b = (await later('y')).or(5)
+    return a + b
+}
+
+function main() {
+    let n = digit('q') or err {
+        println("handled: {err.message}")
+        -1
+    }
+    println("n {n}")
+    println("m {digit('z') or { 0 }}")
+    plain('x') or err { println("flag: {err.message} ({err.kind})") }
+    let k = typed("") or err {
+        println("typed: {err}")
+        0
+    }
+    println("k {k} {typed("ab") or { 9 }} {typed("abcd").or(-9)}")
+    println("twice {twice(2) or { 0 }} {twice(9) or { -1 }}")
+    for i in 0..3 {
+        let d = digit(if i == 1 { 'a' } else { '3' }) or { continue }
+        println("loop {i} {d}")
+    }
+    println("or {digit('x').or(0)} {digit('8').or(0)} {find(9).or(-1)} {find(2).or(-1)}")
+    var calls = 0
+    let v = digit('4').or({ calls += 1; 99 })
+    println("v {v} calls {calls}")
+    let w = loadAll() or err {
+        println("failed: {err.message} ({err.kind})")
+        0
+    }
+    println("w {w}")
+    println("both {task.block(both()) or { -1 }}")
+}

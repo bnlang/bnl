@@ -1,0 +1,299 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The terminal: whether output goes to one, its size, colors, and reading a password
+// without showing it.
+//
+//     import std.term
+//     if term.isTerminal(1) { ... }                       // 0 input, 1 output, 2 errors
+//     println(term.green("done").text())                  // colored when output is a terminal
+//     println(term.bold(term.red("failed").text()).text())
+//     if let s = term.size() { println("{s.columns} x {s.rows}") }
+//     if let p = term.readPassword("password: ") { ... }  // typed without being shown
+//
+// Colors are left out when the output is not a terminal, when NO_COLOR is set, or when
+// TERM is "dumb"; FORCE_COLOR turns them on. On Windows the console's ANSI support is
+// switched on the first time.
+
+import alloc.list { List }
+import core.atomic { atomicLoad, atomicStore }
+import std.io
+import std.env
+import std.libc
+import std.linux
+
+public struct TermSize {
+    public columns: u32
+    public rows: u32
+}
+
+// Whether the stream (0 standard input, 1 output, 2 errors) is a terminal (not a file or pipe).
+public function isTerminal(stream: u32): bool { return systemIsTerminal(stream) }
+
+// The terminal's size in characters, or null if output is not a terminal.
+public function size(): TermSize? { return systemSize() }
+
+// Shows `prompt`, reads a line without showing what is typed, and goes to the next line;
+// null when input has ended. When input is not a terminal it reads the line as it is.
+public function readPassword(prompt: &str): string? {
+    print(prompt)
+    if !isTerminal(0) { return io.readLine() }
+    let saved = systemEchoOff()
+    let line = io.readLine()
+    systemEchoRestore(saved)
+    println("")
+    return line
+}
+
+// ---- colors and styles ----
+
+static COLOR_STATE: usize = 0 // 0 not decided, 1 on, 2 off
+
+// Whether colors are used (decided once).
+public function colorsEnabled(): bool {
+    unsafe {
+        let state = atomicLoad(&COLOR_STATE as *const usize)
+        if state != 0 { return state == 1 }
+    }
+    var on = isTerminal(1)
+    if env.get("NO_COLOR") != null { on = false }
+    if let t = env.get("TERM") {
+        if t.text() == "dumb" { on = false }
+    }
+    if env.get("FORCE_COLOR") != null { on = true }
+    if on { on = systemEnableAnsi() }
+    setColors(on)
+    return on
+}
+
+// Turns colors on or off (whatever the terminal is).
+public function setColors(on: bool) {
+    unsafe { atomicStore(&mut COLOR_STATE as *mut usize, if on { 1 } else { 2 }) }
+}
+
+// `text` between the ANSI codes given ("1" bold, "31" red, "38;5;208" a 256-color orange,
+// ...), or as it is without colors.
+public function style(text: &str, codes: &str): string {
+    if !colorsEnabled() { return string.from(text) }
+    return string.from("\u{1B}[{codes}m{text}\u{1B}[0m")
+}
+
+public function bold(text: &str): string { return style(text, "1") }
+public function dim(text: &str): string { return style(text, "2") }
+public function italic(text: &str): string { return style(text, "3") }
+public function underline(text: &str): string { return style(text, "4") }
+public function red(text: &str): string { return style(text, "31") }
+public function green(text: &str): string { return style(text, "32") }
+public function yellow(text: &str): string { return style(text, "33") }
+public function blue(text: &str): string { return style(text, "34") }
+public function magenta(text: &str): string { return style(text, "35") }
+public function cyan(text: &str): string { return style(text, "36") }
+public function gray(text: &str): string { return style(text, "90") }
+
+// A 24-bit color: rgb("text", 255, 128, 0).
+public function rgb(text: &str, r: u8, g: u8, b: u8): string { return style(text, "38;2;{r};{g};{b}") }
+
+// Clears the screen and puts the cursor at the top left (nothing without colors).
+public function clearScreen() {
+    if colorsEnabled() { print("\u{1B}[2J\u{1B}[H") }
+}
+
+// Moves the cursor to `row`, `column` (from 1).
+public function moveTo(row: u32, column: u32) {
+    if colorsEnabled() { print("\u{1B}[{row};{column}H") }
+}
+
+// ---- Windows ----
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetStdHandle(which: u32): isize
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetConsoleMode(console: isize, mode: *mut u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function SetConsoleMode(console: isize, mode: u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetConsoleScreenBufferInfo(console: isize, info: *mut u16): i32
+
+@os("windows")
+function handleOf(stream: u32): isize {
+    unsafe { return GetStdHandle(4294967286 - stream) } // -10, -11, -12
+}
+
+@os("windows")
+function systemIsTerminal(stream: u32): bool {
+    var mode: u32 = 0
+    unsafe { return GetConsoleMode(handleOf(stream), &mut mode as *mut u32) != 0 }
+}
+
+@os("windows")
+function systemSize(): TermSize? {
+    // CONSOLE_SCREEN_BUFFER_INFO: size(2), cursor(2), attributes, window (left, top, right, bottom), max(2)
+    var info: [11]u16 = [0; 11]
+    unsafe {
+        if GetConsoleScreenBufferInfo(handleOf(1), info.ptr() as *mut u16) == 0 { return null }
+    }
+    return TermSize { columns: (info[7] as i16 - info[5] as i16 + 1) as u32, rows: (info[8] as i16 - info[6] as i16 + 1) as u32 }
+}
+
+@os("windows")
+function systemEchoOff(): u64 {
+    var mode: u32 = 0
+    unsafe {
+        let h = handleOf(0)
+        if GetConsoleMode(h, &mut mode as *mut u32) == 0 { return 0 }
+        SetConsoleMode(h, mode & !4u32) // ENABLE_ECHO_INPUT
+    }
+    return mode as u64 | (1u64 << 32)
+}
+
+@os("windows")
+function systemEchoRestore(saved: u64) {
+    if saved == 0 { return }
+    unsafe { SetConsoleMode(handleOf(0), saved as u32) }
+}
+
+@os("windows")
+function systemEnableAnsi(): bool {
+    var mode: u32 = 0
+    unsafe {
+        let h = handleOf(1)
+        if GetConsoleMode(h, &mut mode as *mut u32) == 0 { return true } // not a console (FORCE_COLOR)
+        if (mode & 4) != 0 { return true }
+        let ok = SetConsoleMode(h, mode | 4) != 0 // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        let e = handleOf(2)
+        var errMode: u32 = 0
+        if GetConsoleMode(e, &mut errMode as *mut u32) != 0 { SetConsoleMode(e, errMode | 4) }
+        return ok
+    }
+}
+
+// ---- Linux ----
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+function systemIsTerminal(stream: u32): bool {
+    var termios: [64]u8 = [0; 64]
+    unsafe { return bnl_syscall3(linux.IOCTL, stream as isize, 0x5401, termios.ptr() as isize) == 0 } // TCGETS
+}
+
+@os("linux")
+function systemSize(): TermSize? {
+    var w: [4]u16 = [0; 4]
+    unsafe {
+        if bnl_syscall3(linux.IOCTL, 1, 0x5413, w.ptr() as isize) != 0 { return null } // TIOCGWINSZ
+    }
+    if w[1] == 0 { return null }
+    return TermSize { columns: w[1] as u32, rows: w[0] as u32 }
+}
+
+@os("linux")
+function systemEchoOff(): u64 {
+    var termios: [64]u8 = [0; 64]
+    unsafe {
+        if bnl_syscall3(linux.IOCTL, 0, 0x5401, termios.ptr() as isize) != 0 { return 0 }
+        let lflag = termios[12] as u32 | (termios[13] as u32) << 8
+        var changed = termios
+        changed[12] = (lflag & !8u32) as u8 // ECHO
+        bnl_syscall3(linux.IOCTL, 0, 0x5402, changed.ptr() as isize) // TCSETS
+        return lflag as u64 | (1u64 << 32)
+    }
+}
+
+@os("linux")
+function systemEchoRestore(saved: u64) {
+    if saved == 0 { return }
+    var termios: [64]u8 = [0; 64]
+    unsafe {
+        if bnl_syscall3(linux.IOCTL, 0, 0x5401, termios.ptr() as isize) != 0 { return }
+        termios[12] = saved as u8
+        bnl_syscall3(linux.IOCTL, 0, 0x5402, termios.ptr() as isize)
+    }
+}
+
+@os("linux")
+function systemEnableAnsi(): bool { return true }
+
+// ---- macOS ----
+
+@os("macos")
+extern "C" function isatty(fd: i32): i32
+
+@os("macos")
+extern "C" function tcgetattr(fd: i32, termios: *mut u8): i32
+
+@os("macos")
+extern "C" function tcsetattr(fd: i32, when: i32, termios: *const u8): i32
+
+@os("macos")
+@variadic("2")
+extern "C" function ioctl(fd: i32, request: u64, data: *mut u8): i32
+
+@os("macos")
+function systemIsTerminal(stream: u32): bool {
+    unsafe { return isatty(stream as i32) == 1 }
+}
+
+@os("macos")
+function systemSize(): TermSize? {
+    var w: [4]u16 = [0; 4]
+    unsafe {
+        if ioctl(1, 0x40087468, w.ptr() as *mut u8) != 0 { return null } // TIOCGWINSZ
+    }
+    if w[1] == 0 { return null }
+    return TermSize { columns: w[1] as u32, rows: w[0] as u32 }
+}
+
+@os("macos")
+function systemEchoOff(): u64 {
+    // struct termios: four 8-byte flags (c_lflag at 24), then c_cc and the speeds
+    var termios: [128]u8 = [0; 128]
+    unsafe {
+        if tcgetattr(0, termios.ptr() as *mut u8) != 0 { return 0 }
+        let lflag = termios[24] as u32
+        var changed = termios
+        changed[24] = (lflag & !8u32) as u8 // ECHO
+        tcsetattr(0, 0, changed.ptr())
+        return lflag as u64 | (1u64 << 32)
+    }
+}
+
+@os("macos")
+function systemEchoRestore(saved: u64) {
+    if saved == 0 { return }
+    var termios: [128]u8 = [0; 128]
+    unsafe {
+        if tcgetattr(0, termios.ptr() as *mut u8) != 0 { return }
+        termios[24] = saved as u8
+        tcsetattr(0, 0, termios.ptr())
+    }
+}
+
+@os("macos")
+function systemEnableAnsi(): bool { return true }
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// No terminal to ask: plain output, no size, no echo control.
+
+@os("wasi")
+function systemIsTerminal(stream: u32): bool { return false }
+
+@os("wasi")
+function systemSize(): TermSize? { return null }
+
+@os("wasi")
+function systemEchoOff(): u64 { return 0 }
+
+@os("wasi")
+function systemEchoRestore(saved: u64) {}
+
+@os("wasi")
+function systemEnableAnsi(): bool { return true }

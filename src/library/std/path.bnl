@@ -1,0 +1,109 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// File paths as text: joining them and taking them apart. Nothing here touches the disk.
+// Both `/` and `\` separate folders (Windows takes either); `join` adds `/`.
+//
+//     import std.path
+//     let p = path.join("docs", "notes.txt")     // "docs/notes.txt"
+//     path.fileName(p)                           // "notes.txt"
+//     path.extension(p)                          // "txt"
+//     path.stem(p)                               // "notes"
+//     path.parent(p)                             // "docs"
+
+import alloc.list { List }
+
+function isSeparator(b: u8): bool { return b == '/' as u8 || b == '\\' as u8 }
+
+// `a` and `b` with one `/` between them. If `b` is a whole path on its own (it starts with
+// a separator, or a drive like `C:`), it is the result.
+public function join(a: &str, b: &str): string {
+    if a.len() == 0 || isAbsolute(b) { return string.from(b) }
+    var out = string.from(a)
+    if !isSeparator(a.bytes()[a.len() - 1]) { out.push("/") }
+    out.push(b)
+    return out
+}
+
+// Whether `p` starts from the top of a disk: `/x`, `\x`, `C:\x` or `C:/x`.
+public function isAbsolute(p: &str): bool {
+    let b = p.bytes()
+    if b.len() > 0 && isSeparator(b[0]) { return true }
+    return b.len() >= 3 && b[1] == ':' as u8 && isSeparator(b[2])
+}
+
+// The last part of the path: "a/b/c.txt" → "c.txt". Separators at the end are ignored
+// ("a/b/" → "b").
+public function fileName(p: &str): &str {
+    let end = trimmedEnd(p)
+    let start = lastPartStart(p, end)
+    return &p[start..end]
+}
+
+// The folder the path is in: "a/b/c.txt" → "a/b"; "c.txt" → "" (no folder in the text);
+// "/c" → "/".
+public function parent(p: &str): &str {
+    let end = trimmedEnd(p)
+    var start = lastPartStart(p, end)
+    if start == 0 { return &p[0..0] }
+    var cut = start - 1 // the separator before the last part
+    let b = p.bytes()
+    while cut > 0 && isSeparator(b[cut - 1]) { cut -= 1 }
+    if cut == 0 { return &p[0..1] }               // "/c": the top folder
+    if cut == 2 && b[1] == ':' as u8 { return &p[0..3] } // "C:\c" → "C:\"
+    return &p[0..cut]
+}
+
+// The file name's extension, without the dot: "c.tar.gz" → "gz"; "" if there is none
+// (also for names starting with a dot, like ".gitignore").
+public function extension(p: &str): &str {
+    let name = fileName(p)
+    if let dot = lastDot(name) { return &name[dot + 1..] }
+    return &name[0..0]
+}
+
+// The file name without its extension: "a/c.tar.gz" → "c.tar".
+public function stem(p: &str): &str {
+    let name = fileName(p)
+    if let dot = lastDot(name) { return &name[0..dot] }
+    return name
+}
+
+// The parts of the path between separators: "a//b\c" → ["a", "b", "c"].
+public function parts(p: &str): List[&str] {
+    var out: List[&str] = List.new()
+    let b = p.bytes()
+    var start: usize = 0
+    for i in 0..=b.len() {
+        if i == b.len() || isSeparator(b[i]) {
+            if i > start { out.push(&p[start..i]) }
+            start = i + 1
+        }
+    }
+    return out
+}
+
+function trimmedEnd(p: &str): usize {
+    let b = p.bytes()
+    var end = b.len()
+    while end > 1 && isSeparator(b[end - 1]) { end -= 1 }
+    return end
+}
+
+function lastPartStart(p: &str, end: usize): usize {
+    let b = p.bytes()
+    var start = end
+    while start > 0 && !isSeparator(b[start - 1]) { start -= 1 }
+    return start
+}
+
+// The position of the dot before an extension in a file name, or null.
+function lastDot(name: &str): usize? {
+    let b = name.bytes()
+    var i = b.len()
+    while i > 1 {
+        i -= 1
+        if b[i] == '.' as u8 { return i }
+    }
+    return null
+}

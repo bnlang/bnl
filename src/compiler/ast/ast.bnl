@@ -1,0 +1,518 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The syntax tree, stored as lists: every node is in a list of the Ast (exprs, stmts, types,
+// ...) and is named by its position there (a u32 id). NONE means "no node". A list of ids
+// inside a node is a Range of `Ast.ids`. Later passes keep what they learn about a node in
+// lists of their own, indexed by the same ids.
+
+import alloc.list { List }
+import alloc.map { Map }
+import app.basic.interner { Interner }
+
+public const NONE: u32 = 0xFFFFFFFF
+
+public struct Span {
+    public lo: u32
+    public hi: u32
+}
+
+public function join(a: Span, b: Span): Span { return Span { lo: a.lo, hi: b.hi } }
+
+// A part of one of the Ast's lists (ids, fieldInits, arms, ...).
+public struct Range {
+    public start: u32
+    public count: u32
+}
+
+public function emptyRange(): Range { return Range { start: 0, count: 0 } }
+
+// ---- types written in source -------------------------------------------------------------
+
+// A decorator before an item: `@os("windows")`, `@link("kernel32")`.
+public struct Attribute {
+    public name: u32
+    public span: Span
+    public arg: u32 // the argument text, as an id for ast.str(); only when hasArg
+    public hasArg: bool
+}
+
+public enum TypeKind {
+    Named,    // i32, bool, Point, ...
+    Ref,      // &T, &mut T
+    Ptr,      // *const T, *mut T
+    Array,    // [N]T
+    Slice,    // []T
+    SelfType, // Self: the struct being defined
+    Optional, // T?
+    Result,   // T!, T!E, !, !E (inner is NONE for `!` / `!E`)
+    // function(A, B): R (args: the parameter types; inner: R, or NONE); with isC,
+    // extern "C" function(A, B): R, the address of a C function
+    Fn,
+    Unit,     // (): no value (e.g. `Thread[()]`)
+}
+
+public struct TypeExpr {
+    public kind: TypeKind
+    public span: Span
+    public name: u32    // Named
+    public isMut: bool  // Ref, Ptr
+    public inner: u32   // Ref, Ptr, Array, Slice, Optional, Result: a type
+    public length: u32  // Array: an expression
+    public error: u32   // Result: the E in T!E (NONE: the standard `Error`)
+    public args: Range  // Named: `Pair[i32, f64]` (type ids); Fn: the parameter types
+    public module: u32  // Named: `geometry.Point` (0: not qualified)
+    public moduleSpan: Span
+    public isC: bool    // Fn: `extern "C" function(...)`
+}
+
+// ---- expressions ---------------------------------------------------------------------------
+
+public enum UnaryOp { Neg, Not, Ref, RefMut, Deref }
+
+public enum BinaryOp {
+    None, // plain `=` in Assign
+    Add, Sub, Mul, Div, Rem,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    And, Or,
+}
+
+const BINARY_OP_TEXTS: [19]&str = [
+    "=", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "&&", "||",
+]
+
+public function binaryOpText(op: BinaryOp): &str { return BINARY_OP_TEXTS[op as usize] }
+
+public function isComparison(op: BinaryOp): bool {
+    return match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true,
+        _ => false,
+    }
+}
+
+// Ids of children are u32 (NONE if absent); lists of them are Ranges of Ast.ids.
+public enum ExprNode {
+    Error, // a placeholder after a syntax error
+    IntLit(digits: u32, suffix: u32, value: u64, tooLarge: bool)
+    FloatLit(digits: u32, suffix: u32, value: f64)
+    BoolLit(value: bool)
+    CharLit(value: u32)
+    Name(name: u32)
+    Cast(operand: u32, target: u32)
+    // `base.name` (base NONE for `.Red`: a variant of the enum the context expects)
+    Field(base: u32, name: u32, nameSpan: Span)
+    StructLit(typeName: u32, fields: Range)  // fields: of Ast.fieldInits
+    StrLit(value: u32)                        // the text, escapes decoded (an id for ast.str())
+    ArrayLit(elems: Range, repeatValue: u32, repeatCount: u32) // [a, b] or [value; count]
+    MapLit(pairs: Range)                      // ["a": 1, "b": 2]: key, value, key, value, ...
+    // a[i] (index), or a range a[lo..hi] (lo/hi may be NONE); more: `f[A, B]` type arguments
+    Index(base: u32, index: u32, isRange: bool, inclusive: bool, lo: u32, hi: u32, more: Range)
+    Match(value: u32, arms: Range)            // arms: of Ast.arms
+    Null
+    Try(value: u32)
+    Await(value: u32)                         // `await future`, in an async function
+    OrElse(value: u32, errorVar: u32, handler: u32) // errorVar: a local, or NONE
+    Unary(op: UnaryOp, operand: u32)
+    Binary(op: BinaryOp, lhs: u32, rhs: u32)
+    Assign(op: BinaryOp, target: u32, value: u32) // op None for `=`
+    Call(callee: u32, args: Range)
+    Block(stmts: Range, close: Span, isUnsafe: bool)
+    // bind: `if let x = ..` (a local), or NONE
+    If(bind: u32, cond: u32, thenBlock: u32, elseBranch: u32)
+    While(cond: u32, body: u32, bind: u32) // bind: `while let x = ..` (a local), or NONE
+    // `for x in a..b`, `for x in items` (end NONE), `for i, x in items`, `for { }` (start NONE)
+    For(local: u32, start: u32, end: u32, inclusive: bool, body: u32, indexVar: u32)
+    Return(value: u32)
+    Break
+    Continue
+    Interp(parts: Range) // "x = {x}": the text pieces (StrLit) and the values, in order
+    // `(x) => x * 2`, `function(x: i32): i32 { ... }`: fn is its function (Ast.functions);
+    // isMove: `move` before it (the closure takes its own copy of the variables it uses)
+    Closure(fn: u32, isMove: bool)
+}
+
+public struct Expr {
+    public span: Span
+    public node: ExprNode
+}
+
+public struct FieldInit {
+    public name: u32
+    public span: Span
+    public value: u32 // for `Point { x }`, a Name expression `x`
+}
+
+// ---- statements ----------------------------------------------------------------------------
+
+public struct LocalVar {
+    public name: u32
+    public span: Span
+    public isMutable: bool
+    public isParam: bool
+    public isLoop: bool
+    public bangla: bool // declared with `ধরি`/`চলক`: messages then show Bangla keywords
+}
+
+public enum StmtNode {
+    Let(local: u32, typeExpr: u32, init: u32)
+    Expr(expr: u32)
+    Const(decl: u32)
+}
+
+public struct Stmt {
+    public span: Span
+    public node: StmtNode
+}
+
+public struct ConstDecl {
+    public span: Span
+    public name: u32
+    public nameSpan: Span
+    public isPublic: bool
+    public attrs: Range // of Ast.attrs
+    public typeExpr: u32
+    public init: u32
+    public isStatic: bool // `static NAME: T = value`: a variable of the whole program (a global)
+}
+
+// ---- patterns ------------------------------------------------------------------------------
+
+public enum PatternKind {
+    Wild,    // _
+    Bind,    // name: matches anything and names it (or a constant's value)
+    Literal, // 3, -1, 'a', true, a constant
+    Range,   // 1..=9, 'a'..='z', 0..10
+    Variant, // .Circle(r), Shape.Circle(r), .Empty
+    Or,      // p | q
+}
+
+public struct Pattern {
+    public kind: PatternKind
+    public span: Span
+    public local: u32     // Bind: a local
+    public lo: u32        // Literal, Range: an expression; Bind: the name as an expression
+    public hi: u32        // Range
+    public inclusive: bool
+    public typeName: u32  // Variant: `Shape` in `Shape.Circle`; NONE for `.Circle`
+    public name: u32      // Variant
+    public nameSpan: Span
+    public hasParens: bool
+    public args: Range    // Variant: the data; Or: the alternatives (pattern ids)
+}
+
+public struct MatchArm {
+    public pattern: u32
+    public guard: u32 // NONE if none
+    public body: u32
+}
+
+// ---- items ---------------------------------------------------------------------------------
+
+public struct Param {
+    public local: u32
+    public typeExpr: u32
+}
+
+public enum SelfKind { None, Ref, MutRef, Move } // -, self, mut self, move self
+
+public struct GenericParam {
+    public name: u32
+    public span: Span
+    public bounds: Range // type ids
+}
+
+public struct FunctionDecl {
+    public span: Span
+    public name: u32
+    public nameSpan: Span
+    public isPublic: bool
+    public selfKind: SelfKind // if not None, the first param is `self`
+    public selfSpan: Span
+    public typeParams: Range // of Ast.genericParams
+    public attrs: Range
+    public isExtern: bool
+    public isJs: bool        // `extern "js"`: functions of a WebAssembly program's page
+    public params: Range     // of Ast.params
+    public retExpr: u32      // NONE: no return value
+    public body: u32         // NONE: no body (extern, interface, intrinsic)
+    public closure: u8       // CLOSURE_NONE, or how this closure was written
+    public isAsync: bool     // `async function`: calling it gives a Future of the result
+}
+
+// FunctionDecl.closure
+public const CLOSURE_NONE: u8 = 0
+// `(x) => value`: the body is the value; the result type is found
+public const CLOSURE_ARROW: u8 = 1
+public const CLOSURE_FULL: u8 = 2  // `function(x: i32): i32 { ... }`
+
+public struct FieldDecl {
+    public name: u32
+    public span: Span
+    public isPublic: bool
+    public typeExpr: u32
+    public alias: u32    // `@alias("নাম")`: another name for it, or NONE
+    public hidden: bool  // `@hidden`: Display shows `***` (a password, a key)
+}
+
+public struct VariantDecl {
+    public name: u32
+    public span: Span
+    public fields: Range // of Ast.fieldDecls
+    public alias: u32    // `@alias("...")`, or NONE
+}
+
+// A struct, or an enum (isEnum: variants instead of fields).
+public struct StructDecl {
+    public span: Span
+    public name: u32
+    public nameSpan: Span
+    public isPublic: bool
+    public isEnum: bool
+    public attrs: Range
+    public typeParams: Range
+    public fields: Range   // of Ast.fieldDecls
+    public variants: Range // of Ast.variants
+    public methods: Range  // function ids
+}
+
+// `type Name = T`: another name for the type T.
+public struct TypeAliasDecl {
+    public span: Span
+    public name: u32
+    public nameSpan: Span
+    public isPublic: bool
+    public attrs: Range
+    public target: u32 // the type (Ast.types)
+}
+
+public struct InterfaceDecl {
+    public span: Span
+    public name: u32
+    public nameSpan: Span
+    public isPublic: bool
+    public attrs: Range
+    public methods: Range // function ids (signatures only)
+}
+
+public struct ImplDecl {
+    public span: Span
+    public ifaceName: u32    // NONE: `implement Type { ... }` (more functions of a struct)
+    public target: u32
+    public attrs: Range
+    public methods: Range
+    public typeParams: Range // `implement[T: Show] Show for Pair[T]` (of Ast.genericParams)
+}
+
+public struct ImportItem {
+    public name: u32
+    public span: Span
+    public alias: u32 // 0: same as name
+}
+
+public struct ImportDecl {
+    public span: Span
+    public path: Range  // symbols: app.net.http (empty for a file path)
+    public file: u32    // "./util.bnl" (0 for a dotted path)
+    public pathSpan: Span
+    public alias: u32   // `as u`
+    public hasItems: bool
+    public isPublic: bool
+    public items: Range // of Ast.importItems
+}
+
+// The items of one file, in the order written (ids).
+public struct Module {
+    public functions: Range
+    public consts: Range
+    public structs: Range
+    public interfaces: Range
+    public impls: Range
+    public imports: Range
+    public typeAliases: Range
+}
+
+// A keyword as written (for `bnl translate`): its place and its index in the spelling tables,
+// WORD_OR for `or` before a handler, or WORD_ATTRIBUTE + an attribute's index.
+public struct Word {
+    public lo: u32
+    public hi: u32
+    public index: u32
+}
+
+public const WORD_OR: u32 = 1000
+public const WORD_ATTRIBUTE: u32 = 2000
+
+// A value's format in a string, "{x:<10}", "{price:.2}", "{n:05}" (Ast.formats), as bits:
+// the alignment (FORMAT_LEFT, ...; 0: numbers right, others left), FORMAT_ZERO (pad with
+// zeros), the width at FORMAT_WIDTH, and digits after the point + 1 at FORMAT_PRECISION.
+public const FORMAT_LEFT: u64 = 1
+public const FORMAT_RIGHT: u64 = 2
+public const FORMAT_CENTER: u64 = 3
+public const FORMAT_ZERO: u64 = 4
+public const FORMAT_WIDTH: u64 = 8      // shift
+public const FORMAT_PRECISION: u64 = 32 // shift
+
+// The format after `:` in "{x:...}": [<>^][0][width][.digits], not empty; null if `spec` is
+// not one (then the `:` belongs to the value).
+public function parseFormat(spec: &[]u8): u64? {
+    if spec.len() == 0 { return null }
+    var i: usize = 0
+    var f: u64 = 0
+    let c = spec[0]
+    if c == '<' as u8 { f = FORMAT_LEFT } else if c == '>' as u8 { f = FORMAT_RIGHT } else if c == '^' as u8 { f = FORMAT_CENTER }
+    if f != 0 { i = 1 }
+    if i < spec.len() && spec[i] == '0' as u8 {
+        f = f | FORMAT_ZERO
+        i += 1
+    }
+    var width: u64 = 0
+    while i < spec.len() && spec[i] >= '0' as u8 && spec[i] <= '9' as u8 && width < 10000 {
+        width = width * 10 + (spec[i] - '0' as u8) as u64
+        i += 1
+    }
+    f = f | (width << FORMAT_WIDTH)
+    if i < spec.len() && spec[i] == '.' as u8 {
+        i += 1
+        var digits: u64 = 0
+        let start = i
+        while i < spec.len() && spec[i] >= '0' as u8 && spec[i] <= '9' as u8 && digits < 100 {
+            digits = digits * 10 + (spec[i] - '0' as u8) as u64
+            i += 1
+        }
+        if i == start { return null }
+        f = f | ((digits + 1) << FORMAT_PRECISION)
+    }
+    if i != spec.len() { return null }
+    return f
+}
+
+// All nodes of the files of a program.
+public struct Ast {
+    public names: Interner
+    public ids: List[u32] // the lists inside nodes (Range)
+    public formats: Map[u32, u64] // "{x:>8.2}": per value of a string, its format (FORMAT_*)
+    public exprs: List[Expr]
+    public stmts: List[Stmt]
+    public types: List[TypeExpr]
+    public locals: List[LocalVar]
+    public patterns: List[Pattern]
+    public arms: List[MatchArm]
+    public fieldInits: List[FieldInit]
+    public attrs: List[Attribute]
+    public params: List[Param]
+    public genericParams: List[GenericParam]
+    public fieldDecls: List[FieldDecl]
+    public variants: List[VariantDecl]
+    public functions: List[FunctionDecl]
+    public consts: List[ConstDecl]
+    public structs: List[StructDecl]
+    public interfaces: List[InterfaceDecl]
+    public impls: List[ImplDecl]
+    public importItems: List[ImportItem]
+    public imports: List[ImportDecl]
+    public typeAliases: List[TypeAliasDecl]
+    public words: List[Word] // the keywords written, when recordWords (`bnl translate`)
+    public recordWords: bool
+    // A file whose text is `editedText`, not what is on disk (an editor's unsaved text:
+    // `bnl check --stdin-file`), or ""
+    public editedPath: string
+    public editedHiddenLines: u32 // lines at the start of the edited text that bnl added
+    public editedText: List[u8]
+    // The library's source folder when checking one of its files: library files are read
+    // from it, not from bnl; or ""
+    public libraryFolder: string
+
+    public function new(): Ast {
+        return Ast {
+            names: Interner.new(), ids: List.new(), formats: Map.new(), exprs: List.new(), stmts: List.new(),
+            types: List.new(), locals: List.new(), patterns: List.new(), arms: List.new(),
+            fieldInits: List.new(), attrs: List.new(), params: List.new(),
+            genericParams: List.new(), fieldDecls: List.new(), variants: List.new(),
+            functions: List.new(), consts: List.new(), structs: List.new(),
+            interfaces: List.new(), impls: List.new(), importItems: List.new(), imports: List.new(),
+            typeAliases: List.new(), words: List.new(), recordWords: false, editedPath: string.new(), editedHiddenLines: 0, editedText: List.new(),
+            libraryFolder: string.new(),
+        }
+    }
+
+    public function intern(mut self, text: &str): u32 { return self.names.intern(text) }
+
+    // The other name `@alias("...")` among `attrs` gives, or NONE.
+    public function aliasOf(self, attrs: Range): u32 {
+        for k in 0..attrs.count {
+            let a = self.attrs.at((attrs.start + k) as usize)
+            if a.hasArg && self.str(a.name) == "alias" { return a.arg }
+        }
+        return NONE
+    }
+    public function str(self, sym: u32): &str { return self.names.str(sym) }
+
+    // Stores a list of ids (and frees `items`).
+    public function list(mut self, items: List[u32]): Range {
+        let r = Range { start: self.ids.len() as u32, count: items.len() as u32 }
+        self.ids.pushAll(items.items())
+        return r
+    }
+
+    // The ids of a Range of `ids`.
+    public function idsOf(self, r: Range): &[]u32 {
+        return &self.ids.items()[r.start as usize..(r.start + r.count) as usize]
+    }
+
+    public function addExpr(mut self, span: Span, node: ExprNode): u32 {
+        self.exprs.push(Expr { span, node })
+        return self.exprs.len() as u32 - 1
+    }
+
+    public function expr(self, id: u32): Expr { return self.exprs.at(id as usize) }
+    public function span(self, id: u32): Span { return self.exprs.at(id as usize).span }
+
+    public function setExpr(mut self, id: u32, e: Expr) { self.exprs.set(id as usize, e) }
+
+    public function addType(mut self, t: TypeExpr): u32 {
+        self.types.push(t)
+        return self.types.len() as u32 - 1
+    }
+
+    public function typeExpr(self, id: u32): TypeExpr { return self.types.at(id as usize) }
+
+    public function addLocal(mut self, v: LocalVar): u32 {
+        self.locals.push(v)
+        return self.locals.len() as u32 - 1
+    }
+
+    public function local(self, id: u32): LocalVar { return self.locals.at(id as usize) }
+
+    public function addStmt(mut self, s: Stmt): u32 {
+        self.stmts.push(s)
+        return self.stmts.len() as u32 - 1
+    }
+
+    public function addPattern(mut self, p: Pattern): u32 {
+        self.patterns.push(p)
+        return self.patterns.len() as u32 - 1
+    }
+
+    public function pattern(self, id: u32): Pattern { return self.patterns.at(id as usize) }
+
+}
+
+// A new named type (the parser fills in the rest).
+public function namedType(span: Span, name: u32): TypeExpr {
+    return TypeExpr {
+        kind: TypeKind.Named, span, name, isMut: false, inner: NONE, length: NONE, error: NONE,
+        args: emptyRange(), module: 0, moduleSpan: span, isC: false,
+    }
+}
+
+public function newLocal(name: u32, span: Span): LocalVar {
+    return LocalVar { name, span, isMutable: false, isParam: false, isLoop: false, bangla: false }
+}
+
+public function newPattern(kind: PatternKind, span: Span): Pattern {
+    return Pattern {
+        kind, span, local: NONE, lo: NONE, hi: NONE, inclusive: false, typeName: NONE, name: 0,
+        nameSpan: span, hasParens: false, args: emptyRange(),
+    }
+}

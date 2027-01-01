@@ -1,0 +1,256 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// string: text that can grow, stored on the heap (UTF-8). `&str` is a view of text that
+// lives elsewhere (a literal, part of a string); `string` owns its bytes.
+//
+//     var s = string.from("Hello")
+//     s.push(", world")
+//     println(s.text())
+//     let line = "{name} is {age} years old"   // interpolation gives a string
+//
+// A string gives its memory back by itself when it goes away (its list of bytes does);
+// `free()` does that earlier.
+// The prelude re-exports `string` and `Display`: they need no import.
+
+import core.mem { textOf }
+import core.hash { Hash, hashBytes }
+import alloc.list { List }
+
+public struct string {
+    data: List[u8]
+
+    @alias("নতুন")
+    public function new(): string {
+        return string { data: List.new() }
+    }
+
+    public function withCapacity(capacity: usize): string {
+        return string { data: List.withCapacity(capacity) }
+    }
+
+    // A string with a copy of `text`.
+    @alias("থেকে")
+    public function from(text: &str): string {
+        var s = string.withCapacity(text.len())
+        s.push(text)
+        return s
+    }
+
+    // The bytes as a string, if they are valid UTF-8 (the string takes the list over).
+    public function fromBytes(bytes: List[u8]): string? {
+        if !isUtf8(bytes.items()) { return null }
+        return string { data: bytes }
+    }
+
+    // The bytes of the text (UTF-8).
+    public function bytes(self): &[]u8 { return self.data.items() }
+
+    // The text, as a view (valid until the string changes or is freed).
+    @alias("লেখা")
+    public function text(self): &str {
+        let b = self.data.items()
+        unsafe { return textOf(b.ptr(), b.len()) }
+    }
+
+    // The length in bytes (not in characters).
+    @alias("দৈর্ঘ্য")
+    public function len(self): usize { return self.data.len() }
+    @alias("খালি")
+    public function isEmpty(self): bool { return self.data.isEmpty() }
+
+    // Adds text at the end.
+    @alias("যোগ")
+    public function push(mut self, text: &str) {
+        let b = text.bytes()
+        self.data.reserve(b.len())
+        for x in b { self.data.push(x) }
+    }
+
+    public function pushByte(mut self, b: u8) { self.data.push(b) }
+
+    // Adds a character (1 to 4 bytes in UTF-8).
+    public function pushChar(mut self, c: char) { self.pushCodePoint(c as u32) }
+
+    // Adds the character with Unicode number `code`; one that is not a character (a
+    // surrogate, or above U+10FFFF) becomes U+FFFD (�).
+    public function pushCodePoint(mut self, code: u32) {
+        var n = code
+        if (n >= 0xD800 && n <= 0xDFFF) || n > 0x10FFFF { n = 0xFFFD }
+        if n < 0x80 {
+            self.data.push(n as u8)
+        } else if n < 0x800 {
+            self.data.push((0xC0 | (n >> 6)) as u8)
+            self.data.push((0x80 | (n & 0x3F)) as u8)
+        } else if n < 0x10000 {
+            self.data.push((0xE0 | (n >> 12)) as u8)
+            self.data.push((0x80 | ((n >> 6) & 0x3F)) as u8)
+            self.data.push((0x80 | (n & 0x3F)) as u8)
+        } else {
+            self.data.push((0xF0 | (n >> 18)) as u8)
+            self.data.push((0x80 | ((n >> 12) & 0x3F)) as u8)
+            self.data.push((0x80 | ((n >> 6) & 0x3F)) as u8)
+            self.data.push((0x80 | (n & 0x3F)) as u8)
+        }
+    }
+
+    // Adds a value in its usual text form (any type with `Display`).
+    public function add[T: Display](mut self, value: T) {
+        value.format(self)
+    }
+
+    // Removes all text (keeps the memory for reuse).
+    @alias("পরিষ্কার")
+    public function clear(mut self) { self.data.clear() }
+
+    // Keeps the first `length` bytes (nothing changes if it is shorter). `length` must be at
+    // the start of a character, or the text is no longer UTF-8: stops the program then.
+    public function truncate(mut self, length: usize) {
+        if length >= self.data.len() { return }
+        let b = self.data.at(length)
+        if b >= 0x80 && b < 0xC0 { panic("string.truncate: not at the start of a character") }
+        while self.data.len() > length { self.data.pop() }
+    }
+
+    // A separate copy.
+    @alias("অনুলিপি")
+    public function copy(self): string { return string.from(self.text()) }
+
+    // Gives the memory back now. The string is empty afterwards.
+    public function free(mut self) { self.data.free() }
+}
+
+// Whether `bytes` are valid UTF-8: every character complete, in its shortest form, and
+// not a surrogate (U+D800 to U+DFFF) or above U+10FFFF.
+public function isUtf8(bytes: &[]u8): bool {
+    let n = bytes.len()
+    var i: usize = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 { i += 1; continue }
+        var need: usize = 0
+        var low: u8 = 0x80
+        var high: u8 = 0xBF
+        if b >= 0xC2 && b <= 0xDF {
+            need = 1
+        } else if b >= 0xE0 && b <= 0xEF {
+            need = 2
+            if b == 0xE0 { low = 0xA0 }
+            if b == 0xED { high = 0x9F }
+        } else if b >= 0xF0 && b <= 0xF4 {
+            need = 3
+            if b == 0xF0 { low = 0x90 }
+            if b == 0xF4 { high = 0x8F }
+        } else {
+            return false
+        }
+        if i + need >= n { return false } // cut off at the end
+        let second = bytes[i + 1]
+        if second < low || second > high { return false }
+        for k in 2..need + 1 {
+            let c = bytes[i + k]
+            if c < 0x80 || c > 0xBF { return false }
+        }
+        i += need + 1
+    }
+    return true
+}
+
+// Types that can be shown as text: in interpolation (`"{value}"`) and `s.add(value)`.
+// Implement it for your own types:
+//
+//     implement Display for Point {
+//         function format(self, out: &mut string) {
+//             out.push("(")
+//             out.add(self.x)
+//             ...
+public interface Display {
+    function format(self, out: &mut string)
+}
+
+implement Display for string {
+    function format(self, out: &mut string) { out.push(self.text()) }
+}
+
+implement Display for bool {
+    function format(self, out: &mut string) { out.push(if *self { "true" } else { "false" }) }
+}
+
+implement Display for char {
+    function format(self, out: &mut string) { out.pushChar(*self) }
+}
+
+implement Display for i8 { function format(self, out: &mut string) { formatInt(out, *self as i64) } }
+implement Display for i16 { function format(self, out: &mut string) { formatInt(out, *self as i64) } }
+implement Display for i32 { function format(self, out: &mut string) { formatInt(out, *self as i64) } }
+implement Display for i64 { function format(self, out: &mut string) { formatInt(out, *self) } }
+implement Display for isize { function format(self, out: &mut string) { formatInt(out, *self as i64) } }
+implement Display for u8 { function format(self, out: &mut string) { formatUint(out, *self as u64) } }
+implement Display for u16 { function format(self, out: &mut string) { formatUint(out, *self as u64) } }
+implement Display for u32 { function format(self, out: &mut string) { formatUint(out, *self as u64) } }
+implement Display for u64 { function format(self, out: &mut string) { formatUint(out, *self) } }
+implement Display for usize { function format(self, out: &mut string) { formatUint(out, *self as u64) } }
+implement Display for f32 { function format(self, out: &mut string) { formatFloat(out, *self as f64) } }
+implement Display for f64 { function format(self, out: &mut string) { formatFloat(out, *self) } }
+
+function formatUint(out: &mut string, n: u64) {
+    var digits: [20]u8 = [0; 20]
+    var at = digits.len()
+    var rest = n
+    for {
+        at -= 1
+        digits[at] = (rest % 10) as u8 + '0' as u8
+        rest /= 10
+        if rest == 0 { break }
+    }
+    for b in &digits[at..] { out.pushByte(b) }
+}
+
+function formatInt(out: &mut string, n: i64) {
+    if n < 0 {
+        out.pushByte('-' as u8)
+        formatUint(out, (0 - (n + 1)) as u64 + 1) // no overflow for the smallest i64
+    } else {
+        formatUint(out, n as u64)
+    }
+}
+
+// Up to 6 digits after the point, without trailing zeros (but at least one: `2.0`).
+// Very large or small numbers use an exponent: `1.5e20`, `3e-9`.
+function formatFloat(out: &mut string, value: f64) {
+    if value != value { out.push("NaN"); return }
+    var x = value
+    if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) {
+        out.pushByte('-' as u8)
+        x = 0.0 - x
+    }
+    if x > 1.7976931348623157e308 { out.push("inf"); return }
+    var exponent = 0
+    if x >= 1e15 {
+        while x >= 10.0 { x /= 10.0; exponent += 1 }
+    } else if x != 0.0 && x < 1e-5 {
+        while x < 1.0 { x *= 10.0; exponent -= 1 }
+    }
+    var whole = x as u64
+    var fraction = ((x - whole as f64) * 1000000.0 + 0.5) as u64
+    if fraction >= 1000000 { whole += 1; fraction -= 1000000 }
+    formatUint(out, whole)
+    out.pushByte('.' as u8)
+    var digits: [6]u8 = [0; 6]
+    var used = 1
+    for i in 0..6 {
+        digits[5 - i] = (fraction % 10) as u8 + '0' as u8
+        fraction /= 10
+        if digits[5 - i] != '0' as u8 && used == 1 { used = 6 - i }
+    }
+    for b in &digits[0..used] { out.pushByte(b) }
+    if exponent != 0 {
+        out.pushByte('e' as u8)
+        formatInt(out, exponent as i64)
+    }
+}
+
+// A `string` is a `Map` key like `&str`: the same text gives the same hash.
+implement Hash for string {
+    function hash(self): u64 { return hashBytes(self.bytes()) }
+}

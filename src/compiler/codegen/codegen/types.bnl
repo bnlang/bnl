@@ -1,0 +1,582 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for types, and debug info
+// (--debug).
+
+import alloc.list { List }
+import app.llvm.llvm { c }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, Span }
+import app.resolve.load { LIBRARY_PREFIX }
+import app.types.types { Kind }
+import core.text
+import std.env
+import std.fs
+import app.basic.path
+import app.basic.sha256 { sha256Hex }
+import app.package.store { cacheRoot }
+import app.codegen.codegen { Codegen, DebugState, debugName, xmlText }
+
+implement Codegen {
+    // ---- types -------------------------------------------------------------------------------
+
+    function kind(self, t: u32): Kind { return self.ck.types.kind(t) }
+    function pointee(self, t: u32): u32 { return self.ck.types.pointee(t) }
+
+    // `t` in the copy being generated (type parameters replaced).
+    function conc(mut self, t: u32): u32 {
+        if self.map.from.len() == 0 { return self.ck.resolve(t) }
+        return self.ck.resolve(self.ck.subst(t, &self.map))
+    }
+
+    function hasValue(self, t: u32): bool {
+        return match self.kind(t) {
+            .Int | .Float | .Bool | .Char | .Ref | .Ptr | .Array | .Enum | .Optional | .Result | .Struct | .Fn | .CFn => true,
+            _ => false,
+        }
+    }
+
+    function isUnsized(self, t: u32): bool {
+        let k = self.kind(t)
+        return k == Kind.Slice || k == Kind.Str
+    }
+
+    function lt(mut self, t: u32): *mut u8 {
+        if let x = self.typeCache.get(t as u64) { return x }
+        let x = self.makeType(t)
+        self.typeCache.set(t as u64, x)
+        return x
+    }
+
+    function makeType(mut self, t: u32): *mut u8 {
+        let ty = self.ck.types.get(t)
+        let bits = ty.bits
+        let length = ty.length
+        let p = ty.pointee
+        unsafe {
+            match ty.kind {
+                .Bool => return ll.LLVMInt1TypeInContext(self.ctx),
+                .Int => return ll.LLVMIntTypeInContext(self.ctx, bits),
+                .Float => return if bits == 32 { ll.LLVMFloatTypeInContext(self.ctx) } else { ll.LLVMDoubleTypeInContext(self.ctx) },
+                .Char => return ll.LLVMInt32TypeInContext(self.ctx),
+                .Ref => return if self.isUnsized(p) { self.fatType() } else { ll.LLVMPointerTypeInContext(self.ctx, 0) },
+                .Ptr => return ll.LLVMPointerTypeInContext(self.ctx, 0),
+                .Array => return ll.LLVMArrayType2(self.lt(p), length),
+                .Struct => return self.structType(t),
+                .Enum => return self.enumType(t),
+                .Optional | .Result => return self.taggedType(t),
+                .Fn => return self.pairType(), // the function, and the address of what it holds (or null)
+                .CFn => return ll.LLVMPointerTypeInContext(self.ctx, 0), // a C function's address
+                // no value: {}
+                _ => return ll.LLVMStructTypeInContext(self.ctx, 0 as *const *mut u8, 0, 0),
+            }
+        }
+    }
+
+    // `&[]T` and `&str`: address and length.
+    function fatType(mut self): *mut u8 {
+        unsafe {
+            var fs: [2]*mut u8 = [ll.LLVMPointerTypeInContext(self.ctx, 0), ll.LLVMIntTypeInContext(self.ctx, self.target.pointerBits)]
+            return ll.LLVMStructTypeInContext(self.ctx, fs.ptr(), 2, 0)
+        }
+    }
+
+    function pairType(mut self): *mut u8 {
+        unsafe {
+            var fs: [2]*mut u8 = [ll.LLVMPointerTypeInContext(self.ctx, 0), ll.LLVMPointerTypeInContext(self.ctx, 0)]
+            return ll.LLVMStructTypeInContext(self.ctx, fs.ptr(), 2, 0)
+        }
+    }
+
+    function usizeType(mut self): *mut u8 { unsafe { return ll.LLVMIntTypeInContext(self.ctx, self.target.pointerBits) } }
+    function ptrType(mut self): *mut u8 { unsafe { return ll.LLVMPointerTypeInContext(self.ctx, 0) } }
+
+    // The type of field k of struct `t` (for `Pair[i32, f64]`, A becomes i32).
+    function fieldType(mut self, t: u32, fd: u32): u32 {
+        let declared = self.ck.fieldTypes.at(fd as usize)
+        if self.ck.types.get(t).args.count == 0 { return self.ck.resolve(declared) }
+        var m = self.ck.substOf(t)
+        let out = self.ck.resolve(self.ck.subst(declared, &m))
+        return out
+    }
+
+    function structType(mut self, t: u32): *mut u8 {
+        var nameC = c(self.ck.types.name(t))
+        var st = 0 as *mut u8
+        unsafe { st = ll.LLVMStructCreateNamed(self.ctx, nameC.items().ptr()) }
+        self.typeCache.set(t as u64, st)
+        let d = self.ck.types.get(t).decl
+        let fs = self.ast.structs.at(d as usize).fields
+        var fields: List[*mut u8] = List.new()
+        for k in 0..fs.count { fields.push(self.lt(self.fieldType(t, fs.start + k))) }
+        unsafe { ll.LLVMStructSetBody(st, fields.items().ptr(), fields.len() as u32, 0) }
+        return st
+    }
+
+    function variantCount(self, t: u32): u32 { return self.ast.structs.at(self.ck.types.get(t).decl as usize).variants.count }
+
+    function tagType(mut self, t: u32): *mut u8 {
+        unsafe {
+            return if self.variantCount(t) <= 256 { ll.LLVMInt8TypeInContext(self.ctx) } else { ll.LLVMInt16TypeInContext(self.ctx) }
+        }
+    }
+
+    // The data of variant v of enum `t`, as a struct.
+    function variantType(mut self, t: u32, v: u32): *mut u8 {
+        let d = self.ck.types.get(t).decl
+        let vd = self.ast.variants.at((self.ast.structs.at(d as usize).variants.start + v) as usize)
+        var fields: List[*mut u8] = List.new()
+        for k in 0..vd.fields.count { fields.push(self.lt(self.fieldType(t, vd.fields.start + k))) }
+        var out = 0 as *mut u8
+        unsafe { out = ll.LLVMStructTypeInContext(self.ctx, fields.items().ptr(), fields.len() as u32, 0) }
+        return out
+    }
+
+    // An enum is { tag, data }: the tag says which variant it is; the data is raw space big
+    // enough (and aligned enough) for the data of any variant.
+    function enumType(mut self, t: u32): *mut u8 {
+        var nameC = c(self.ck.types.name(t))
+        var st = 0 as *mut u8
+        unsafe { st = ll.LLVMStructCreateNamed(self.ctx, nameC.items().ptr()) }
+        self.typeCache.set(t as u64, st)
+        var size: u64 = 0
+        var align: u64 = 1
+        let n = self.variantCount(t)
+        let d = self.ck.types.get(t).decl
+        for v in 0..n {
+            if self.ast.variants.at((self.ast.structs.at(d as usize).variants.start + v) as usize).fields.count == 0 { continue }
+            let vt = self.variantType(t, v)
+            unsafe {
+                let s = ll.LLVMABISizeOfType(self.layout, vt)
+                let a = ll.LLVMABIAlignmentOfType(self.layout, vt) as u64
+                if s > size { size = s }
+                if a > align { align = a }
+            }
+        }
+        self.setTaggedBody(st, self.tagType(t), size, align)
+        return st
+    }
+
+    // { tag } or { tag, [n x iK] } (K: the alignment in bits).
+    function setTaggedBody(mut self, st: *mut u8, tag: *mut u8, size: u64, align: u64) {
+        unsafe {
+            if size == 0 {
+                var fs: [1]*mut u8 = [tag]
+                ll.LLVMStructSetBody(st, fs.ptr(), 1, 0)
+            } else {
+                let unit = ll.LLVMIntTypeInContext(self.ctx, (align * 8) as u32)
+                var fs: [2]*mut u8 = [tag, ll.LLVMArrayType2(unit, (size + align - 1) / align)]
+                ll.LLVMStructSetBody(st, fs.ptr(), 2, 0)
+            }
+        }
+    }
+
+    // T? and T!E, laid out like an enum: { tag, data }. T?: tag 1 = has a value; T!E: tag 1 = error.
+    function taggedType(mut self, t: u32): *mut u8 {
+        let ty = self.ck.types.get(t)
+        let isResult = ty.kind == Kind.Result
+        let value = ty.pointee
+        let err = ty.errorType
+        var st = 0 as *mut u8
+        unsafe {
+            var nameC = c(self.ck.types.name(t))
+            st = ll.LLVMStructCreateNamed(self.ctx, nameC.items().ptr())
+        }
+        self.typeCache.set(t as u64, st)
+        var size: u64 = 0
+        var align: u64 = 1
+        var payloads: List[u32] = List.new()
+        payloads.push(self.ck.resolve(value))
+        if isResult { payloads.push(self.ck.resolve(err)) }
+        for p in payloads {
+            if !self.hasValue(p) { continue }
+            let x = self.lt(p)
+            unsafe {
+                let s = ll.LLVMABISizeOfType(self.layout, x)
+                let a = ll.LLVMABIAlignmentOfType(self.layout, x) as u64
+                if s > size { size = s }
+                if a > align { align = a }
+            }
+        }
+        unsafe { self.setTaggedBody(st, ll.LLVMInt8TypeInContext(self.ctx), size, align) }
+        return st
+    }
+
+    function sizeOf(mut self, t: u32): u64 {
+        if !self.hasValue(t) { return 0 }
+        unsafe { return ll.LLVMABISizeOfType(self.layout, self.lt(t)) }
+    }
+
+    function alignOf(mut self, t: u32): u64 {
+        if !self.hasValue(t) { return 1 }
+        unsafe { return ll.LLVMABIAlignmentOfType(self.layout, self.lt(t)) as u64 }
+    }
+
+    // ---- debug info (--debug) ----------------------------------------------------------------
+    // Each function gets a subprogram (its name and line) and each instruction the line and
+    // column of the source it was made for: breakpoints, stepping and the call stack in a
+    // debugger. CodeView on Windows (the linker puts it in a .pdb file), DWARF elsewhere.
+
+    function debugStart(mut self) {
+        unsafe {
+            self.di = ll.LLVMCreateDIBuilder(self.module)
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            let version = ll.LLVMValueAsMetadata(ll.LLVMConstInt(i32t, ll.LLVMDebugMetadataVersion() as u64, 0))
+            ll.LLVMAddModuleFlag(self.module, 1, "Debug Info Version".ptr(), 18, version)
+            if self.target.isWindows() {
+                ll.LLVMAddModuleFlag(self.module, 1, "CodeView".ptr(), 8, ll.LLVMValueAsMetadata(ll.LLVMConstInt(i32t, 1, 0)))
+            } else {
+                ll.LLVMAddModuleFlag(self.module, 7, "Dwarf Version".ptr(), 13, ll.LLVMValueAsMetadata(ll.LLVMConstInt(i32t, 4, 0)))
+            }
+            let n = self.ck.diag.sources.files.len()
+            for k in 0..n { self.diFiles.push(0 as *mut u8) }
+            let file = self.debugFile(0)
+            let producer = "bnl"
+            // language 28: LLVM's number for C11 (DW_LANG_C11), which every debugger knows
+            self.diUnit = ll.LLVMDIBuilderCreateCompileUnit(self.di, 28, file, producer.ptr(), producer.len(),
+                                                            if self.release { 1 } else { 0 }, "".ptr(), 0, 0, "".ptr(), 0,
+                                                            1, 0, 0, 0, "".ptr(), 0, "".ptr(), 0)
+        }
+    }
+
+    // The debug file of source file k: its name as given, in the current folder. A library
+    // file (built into bnl) is written to the cache for the debugger to show:
+    // CACHE/source/HASH/library/std/fs.bnl, HASH from its text (so it is always the one used).
+    function debugFile(mut self, k: usize): *mut u8 {
+        if k >= self.diFiles.len() { return 0 as *mut u8 }
+        if self.diFiles.at(k) != 0 as *mut u8 { return self.diFiles.at(k) }
+        let sf = &self.ck.diag.sources.files.items()[k]
+        var name = string.from(sf.name.text())
+        var dir = env.currentDir() or { string.new() }
+        if text.startsWith(name.text(), LIBRARY_PREFIX) {
+            let root = cacheRoot()
+            if !root.isEmpty() {
+                var hash = sha256Hex(sf.text.items())
+                var copy = path.join(root.text(), "source/{&hash.text()[0..16]}/{&name.text()[6..]}")
+                var ok = fs.exists(copy.text())
+                if !ok {
+                    ok = true
+                    fs.createDirAll(path.parent(copy.text())) or {}
+                    fs.writeBytes(copy.text(), sf.text.items()) or { ok = false }
+                }
+                if ok {
+                    name = copy
+                    dir = string.new()
+                }
+            }
+        }
+        var f = 0 as *mut u8
+        unsafe { f = ll.LLVMDIBuilderCreateFile(self.di, name.text().ptr(), name.len(), dir.text().ptr(), dir.len()) }
+        self.diFiles.set(k, f)
+        return f
+    }
+
+    // The subprogram of function f, made the scope of the code generated next.
+    function debugFunction(mut self, f: u32) {
+        if self.di == 0 as *mut u8 { return }
+        let d = self.ast.functions.at(f as usize)
+        let sources = &self.ck.diag.sources
+        if let lc = sources.lookup(d.span.lo) {
+            let file = self.debugFile(lc.file)
+            let name = self.ast.str(d.name)
+            unsafe {
+                var length: usize = 0
+                let linkage = ll.LLVMGetValueName2(self.fnv, &mut length)
+                let ty = ll.LLVMDIBuilderCreateSubroutineType(self.di, file, 0 as *mut *mut u8, 0, 0)
+                self.diScope = ll.LLVMDIBuilderCreateFunction(self.di, file, name.ptr(), name.len(), linkage, length, file,
+                                                              lc.line, ty, 1, 1, lc.line, 0, if self.release { 1 } else { 0 })
+                ll.LLVMSetSubprogram(self.fnv, self.diScope)
+            }
+            self.debugAt(d.span)
+        }
+    }
+
+    // The source of the instructions generated next (in the current function), if known;
+    // with no function, none.
+    function debugAt(mut self, at: Span) {
+        if self.di == 0 as *mut u8 { return }
+        unsafe {
+            if self.diScope == 0 as *mut u8 {
+                ll.LLVMSetCurrentDebugLocation2(self.b, 0 as *mut u8)
+                return
+            }
+            if at.hi == 0 { return }
+            if let lc = self.ck.diag.sources.lookup(at.lo) {
+                let loc = ll.LLVMDIBuilderCreateDebugLocation(self.ctx, lc.line, lc.col, self.diScope, 0 as *mut u8)
+                ll.LLVMSetCurrentDebugLocation2(self.b, loc)
+            }
+        }
+    }
+
+    // The variables (and parameters) of the function, each in its slot, for the whole
+    // function.
+    function debugVariables(mut self, entry: *mut u8) {
+        if self.diScope == 0 as *mut u8 { return }
+        let n = self.bd().locals.len()
+        let params = self.bd().params
+        for l in 0..n {
+            let local = self.bd().locals.at(l)
+            let slot = self.slots.at(l)
+            if local.name == NONE || slot == 0 as *mut u8 || local.span.hi == 0 { continue }
+            if let lc = self.ck.diag.sources.lookup(local.span.lo) {
+                let file = self.debugFile(lc.file)
+                let ty = self.debugType(self.conc(local.ty))
+                let name = self.ast.str(local.name)
+                unsafe {
+                    let v = if (l as u32) < params {
+                        ll.LLVMDIBuilderCreateParameterVariable(self.di, self.diScope, name.ptr(), name.len(), l as u32 + 1,
+                                                                file, lc.line, ty, 1, 0)
+                    } else {
+                        ll.LLVMDIBuilderCreateAutoVariable(self.di, self.diScope, name.ptr(), name.len(), file, lc.line,
+                                                           ty, 1, 0, 0)
+                    }
+                    let loc = ll.LLVMDIBuilderCreateDebugLocation(self.ctx, lc.line, lc.col, self.diScope, 0 as *mut u8)
+                    let expr = ll.LLVMDIBuilderCreateExpression(self.di, 0 as *mut u64, 0)
+                    ll.LLVMDIBuilderInsertDeclareRecordAtEnd(self.di, slot, v, expr, loc, entry)
+                }
+            }
+        }
+    }
+
+    // What a debugger needs to show a value of type t: its fields, their types and places.
+    function debugType(mut self, t: u32): *mut u8 {
+        if let x = self.diTypes.get(t as u64) { return x }
+        let x = self.makeDebugType(t)
+        self.diTypes.set(t as u64, x)
+        return x
+    }
+
+    // Whether function f never returns (its result type is `never`).
+    function neverReturns(mut self, f: u32): bool {
+        let r = self.ck.resolve(self.ck.fnRet.at(f as usize))
+        return self.ck.types.isNever(r)
+    }
+
+    function makeDebugType(mut self, t: u32): *mut u8 {
+        let ty = self.ck.types.shape(t)
+        let bits = ty.bits
+        let p = self.ck.resolve(ty.pointee)
+        let pointer = self.target.pointerBits as u64
+        var name = debugName(self.ck.types.name(t))
+        unsafe {
+            match ty.kind {
+                .Bool => return self.debugBasic("bool", 8, 2),
+                .Int => return self.debugBasic(name.text(), bits as u64, if ty.isSigned { 5 } else { 7 }),
+                .Float => return self.debugBasic(name.text(), bits as u64, 4),
+                .Char => return self.debugBasic("char", 32, 0x10),
+                .Ref | .Ptr => {
+                    if self.kind(p) == Kind.Str || self.kind(p) == Kind.Slice {
+                        let element = if self.kind(p) == Kind.Str { self.debugBasic("u8", 8, 7) } else { self.debugType(self.ck.resolve(self.pointee(p))) }
+                        let item = self.ck.resolve(self.pointee(p))
+                        var fat = if self.kind(p) == Kind.Str { string.from("str") } else { debugName("slice[{self.ck.types.name(item)}]") }
+                        let data = ll.LLVMDIBuilderCreatePointerType(self.di, element, pointer, 0, 0, "".ptr(), 0)
+                        var members: [2]*mut u8 = [self.debugMember("data", data, pointer, 0),
+                                                   self.debugMember("length", self.debugBasic("usize", pointer, 7), pointer, pointer)]
+                        return self.debugStruct(fat.text(), 2 * pointer, pointer, &mut members)
+                    }
+                    let pointee = if self.hasValue(p) { self.debugType(p) } else { 0 as *mut u8 }
+                    return ll.LLVMDIBuilderCreatePointerType(self.di, pointee, pointer, 0, 0, "".ptr(), 0)
+                }
+                .CFn => return ll.LLVMDIBuilderCreatePointerType(self.di, 0 as *mut u8, pointer, 0, 0, "".ptr(), 0),
+                .Fn => {
+                    let address = ll.LLVMDIBuilderCreatePointerType(self.di, 0 as *mut u8, pointer, 0, 0, "".ptr(), 0)
+                    var members: [2]*mut u8 = [self.debugMember("function", address, pointer, 0),
+                                               self.debugMember("captured", address, pointer, pointer)]
+                    return self.debugStruct(name.text(), 2 * pointer, pointer, &mut members)
+                }
+                .Array => {
+                    var range: [1]*mut u8 = [ll.LLVMDIBuilderGetOrCreateSubrange(self.di, 0, ty.length as i64)]
+                    return ll.LLVMDIBuilderCreateArrayType(self.di, self.sizeOf(t) * 8, (self.alignOf(t) * 8) as u32,
+                                                           self.debugType(p), range.ptr() as *mut *mut u8, 1)
+                }
+                .Optional => {
+                    var n = debugName("Optional[{self.ck.types.name(p)}]")
+                    return self.debugComposite(t, n.text())
+                }
+                .Result => {
+                    let errorType = self.ck.resolve(ty.errorType)
+                    let e = self.ck.types.name(errorType)
+                    var n = if self.hasValue(p) { debugName("Result[{self.ck.types.name(p)}, {e}]") } else { debugName("Result[{e}]") }
+                    return self.debugComposite(t, n.text())
+                }
+                .Struct | .Enum => return self.debugComposite(t, name.text()),
+                _ => return self.debugBasic(name.text(), 0, 7),
+            }
+        }
+    }
+
+    // A struct, an enum, T? or T!E. Made in two steps: a stand-in first, so that a field that
+    // points to the type itself (a list's node) can refer to it.
+    function debugComposite(mut self, t: u32, name: &str): *mut u8 {
+        let size = self.sizeOf(t) * 8
+        let align = self.alignOf(t) * 8
+        let file = self.debugFile(0)
+        var temporary = 0 as *mut u8
+        unsafe {
+            temporary = ll.LLVMDIBuilderCreateReplaceableCompositeType(self.di, 0x13, name.ptr(), name.len(), self.diUnit, file,
+                                                                       0, 0, size, align as u32, 0, "".ptr(), 0)
+        }
+        self.diTypes.set(t as u64, temporary)
+        let lt = self.lt(t)
+        var members: List[*mut u8] = List.new()
+        let k = self.kind(t)
+        if k == Kind.Struct {
+            let fs = self.ast.structs.at(self.ck.types.get(t).decl as usize).fields
+            for i in 0..fs.count {
+                let ft = self.fieldType(t, fs.start + i)
+                if !self.hasValue(ft) { continue }
+                let fname = self.ast.str(self.ast.fieldDecls.at((fs.start + i) as usize).name)
+                var offset: u64 = 0
+                unsafe { offset = ll.LLVMOffsetOfElement(self.layout, lt, i) * 8 }
+                members.push(self.debugMember(fname, self.debugType(ft), self.sizeOf(ft) * 8, offset))
+            }
+        } else if k == Kind.Enum {
+            // which variant (by name), then the data of each variant (at the same place)
+            let d = self.ck.types.get(t).decl
+            let vs = self.ast.structs.at(d as usize).variants
+            var names: List[*mut u8] = List.new()
+            for v in 0..vs.count {
+                let vname = self.ast.str(self.ast.variants.at((vs.start + v) as usize).name)
+                unsafe { names.push(ll.LLVMDIBuilderCreateEnumerator(self.di, vname.ptr(), vname.len(), v as i64, 1)) }
+            }
+            let tagBits: u64 = if vs.count <= 256 { 8 } else { 16 }
+            var tagName = string.from(name)
+            tagName.push(".variant")
+            var tag = 0 as *mut u8
+            unsafe {
+                tag = ll.LLVMDIBuilderCreateEnumerationType(self.di, self.diUnit, tagName.text().ptr(), tagName.len(), file, 0,
+                                                            tagBits, tagBits as u32, names.items().ptr() as *mut *mut u8,
+                                                            names.len() as u32, self.debugBasic("u8", tagBits, 7))
+            }
+            members.push(self.debugMember("variant", tag, tagBits, 0))
+            var view = string.from("  <Type Name=\"{xmlText(name)}\">\n")
+            var expand = string.from("    <Expand>\n")
+            for v in 0..vs.count {
+                let vd = self.ast.variants.at((vs.start + v) as usize)
+                let vname = self.ast.str(vd.name)
+                view.push("    <DisplayString Condition=\"variant == {v}\">{xmlText(vname)}")
+                if vd.fields.count > 0 {
+                    view.push("(")
+                    for i in 0..vd.fields.count {
+                        let fname = self.ast.str(self.ast.fieldDecls.at((vd.fields.start + i) as usize).name)
+                        if i > 0 { view.push(", ") }
+                        if self.hasValue(self.fieldType(t, vd.fields.start + i)) { view.push("{xmlText(fname)}: {{{xmlText(vname)}.{xmlText(fname)}}}") }
+                    }
+                    view.push(")")
+                    expand.push("      <ExpandedItem Condition=\"variant == {v}\">{xmlText(vname)}</ExpandedItem>\n")
+                }
+                view.push("</DisplayString>\n")
+            }
+            expand.push("    </Expand>\n")
+            view.push(expand.text())
+            view.push("  </Type>\n")
+            self.debugViews.push(view.text())
+            var dataOffset: u64 = 0
+            unsafe { if ll.LLVMCountStructElementTypes(lt) > 1 { dataOffset = ll.LLVMOffsetOfElement(self.layout, lt, 1) * 8 } }
+            for v in 0..vs.count {
+                let vd = self.ast.variants.at((vs.start + v) as usize)
+                if vd.fields.count == 0 { continue }
+                let vt = self.variantType(t, v)
+                var fields: List[*mut u8] = List.new()
+                for i in 0..vd.fields.count {
+                    let ft = self.fieldType(t, vd.fields.start + i)
+                    if !self.hasValue(ft) { continue }
+                    let fname = self.ast.str(self.ast.fieldDecls.at((vd.fields.start + i) as usize).name)
+                    var offset: u64 = 0
+                    unsafe { offset = ll.LLVMOffsetOfElement(self.layout, vt, i) * 8 }
+                    fields.push(self.debugMember(fname, self.debugType(ft), self.sizeOf(ft) * 8, offset))
+                }
+                var vtName = string.from(name)
+                vtName.push(".")
+                vtName.push(self.ast.str(vd.name))
+                var vsize: u64 = 0
+                var valign: u64 = 0
+                unsafe {
+                    vsize = ll.LLVMABISizeOfType(self.layout, vt) * 8
+                    valign = ll.LLVMABIAlignmentOfType(self.layout, vt) as u64 * 8
+                }
+                let data = self.debugStruct(vtName.text(), vsize, valign, fields.itemsMut())
+                members.push(self.debugMember(self.ast.str(vd.name), data, vsize, dataOffset))
+            }
+        } else { // T?: hasValue, value; T!E: isError, value, error
+            let ty = self.ck.types.shape(t)
+            let isResult = k == Kind.Result
+            let value = self.ck.resolve(ty.pointee)
+            let err = self.ck.resolve(ty.errorType)
+            members.push(self.debugMember(if isResult { "isError" } else { "hasValue" }, self.debugBasic("bool", 8, 2), 8, 0))
+            var dataOffset: u64 = 0
+            unsafe { if ll.LLVMCountStructElementTypes(lt) > 1 { dataOffset = ll.LLVMOffsetOfElement(self.layout, lt, 1) * 8 } }
+            if self.hasValue(value) { members.push(self.debugMember("value", self.debugType(value), self.sizeOf(value) * 8, dataOffset)) }
+            if isResult && self.hasValue(err) { members.push(self.debugMember("error", self.debugType(err), self.sizeOf(err) * 8, dataOffset)) }
+            var view = string.from("  <Type Name=\"{xmlText(name)}\">\n")
+            if isResult {
+                view.push("    <DisplayString Condition=\"isError\">error: {{error}}</DisplayString>\n")
+                view.push(if self.hasValue(value) { "    <DisplayString>{{value}}</DisplayString>\n" } else { "    <DisplayString>ok</DisplayString>\n" })
+                view.push("    <Expand>\n      <ExpandedItem Condition=\"isError\">error</ExpandedItem>\n")
+                if self.hasValue(value) { view.push("      <ExpandedItem Condition=\"!isError\">value</ExpandedItem>\n") }
+                view.push("    </Expand>\n")
+            } else {
+                view.push("    <DisplayString Condition=\"hasValue\">{{value}}</DisplayString>\n    <DisplayString>null</DisplayString>\n")
+                if self.hasValue(value) { view.push("    <Expand><ExpandedItem Condition=\"hasValue\">value</ExpandedItem></Expand>\n") }
+            }
+            view.push("  </Type>\n")
+            self.debugViews.push(view.text())
+        }
+        let real = self.debugStruct(name, size, align, members.itemsMut())
+        unsafe { ll.LLVMMetadataReplaceAllUsesWith(temporary, real) }
+        self.diTypes.set(t as u64, real)
+        return real
+    }
+
+    function debugBasic(mut self, name: &str, bits: u64, encoding: u32): *mut u8 {
+        unsafe { return ll.LLVMDIBuilderCreateBasicType(self.di, name.ptr(), name.len(), bits, encoding, 0) }
+    }
+
+    function debugMember(mut self, name: &str, ty: *mut u8, bits: u64, offset: u64): *mut u8 {
+        let file = self.debugFile(0)
+        unsafe { return ll.LLVMDIBuilderCreateMemberType(self.di, self.diUnit, name.ptr(), name.len(), file, 0, bits, 0, offset, 0, ty) }
+    }
+
+    function debugStruct(mut self, name: &str, bits: u64, align: u64, members: &mut []*mut u8): *mut u8 {
+        let file = self.debugFile(0)
+        unsafe {
+            return ll.LLVMDIBuilderCreateStructType(self.di, self.diUnit, name.ptr(), name.len(), file, 0, bits, align as u32, 0,
+                                                    0 as *mut u8, members.ptr() as *mut *mut u8, members.len() as u32, 0,
+                                                    0 as *mut u8, name.ptr(), name.len())
+        }
+    }
+
+    // A subprogram for a function the compiler makes (no source of its own): with it, the
+    // code of `main` inlined into it keeps its lines.
+    function debugArtificial(mut self, fnv: *mut u8, name: &str) {
+        if self.di == 0 as *mut u8 { return }
+        unsafe {
+            let file = self.debugFile(0)
+            let ty = ll.LLVMDIBuilderCreateSubroutineType(self.di, file, 0 as *mut *mut u8, 0, 0)
+            self.diScope = ll.LLVMDIBuilderCreateFunction(self.di, file, name.ptr(), name.len(), name.ptr(), name.len(), file,
+                                                          0, ty, 1, 1, 0, 64, if self.release { 1 } else { 0 }) // 64: artificial
+            ll.LLVMSetSubprogram(fnv, self.diScope)
+            ll.LLVMSetCurrentDebugLocation2(self.b, ll.LLVMDIBuilderCreateDebugLocation(self.ctx, 0, 0, self.diScope, 0 as *mut u8))
+        }
+    }
+
+    // Before generating another function (a cleanup, a thunk) in the middle of one: no debug
+    // location. Returns what to give back to debugResume.
+    function debugPause(mut self): DebugState {
+        let saved = DebugState { scope: self.diScope, loc: 0 as *mut u8 }
+        if self.di == 0 as *mut u8 { return saved }
+        unsafe {
+            let st = DebugState { scope: self.diScope, loc: ll.LLVMGetCurrentDebugLocation2(self.b) }
+            self.diScope = 0 as *mut u8
+            ll.LLVMSetCurrentDebugLocation2(self.b, 0 as *mut u8)
+            return st
+        }
+    }
+
+    function debugResume(mut self, st: DebugState) {
+        if self.di == 0 as *mut u8 { return }
+        self.diScope = st.scope
+        unsafe { ll.LLVMSetCurrentDebugLocation2(self.b, st.loc) }
+    }
+}

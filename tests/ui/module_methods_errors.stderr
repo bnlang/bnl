@@ -1,0 +1,22 @@
+error: no struct `Box` in this module
+ --> tests/ui/module_methods_errors.bnl:6:11
+  |
+6 | implement Box { // Box is of another module
+  |           ^^^
+  = help: `implement Box { ... }` adds functions to a struct of the same module: the file x.bnl or a file of the folder x/
+
+error: no struct `Missing` in this module
+ --> tests/ui/modules/sheet/more.bnl:3:11
+  |
+3 | implement Missing {
+  |           ^^^^^^^
+  = help: `implement Missing { ... }` adds functions to a struct of the same module: the file x.bnl or a file of the folder x/
+
+error: `implement Type { ... }` takes the name of a struct
+ --> tests/ui/modules/sheet/more.bnl:7:11
+  |
+7 | implement List[i32] {
+  |           ^^^^^^^^^
+  = help: for an interface write `implement Interface for Type { ... }`
+
+bnl0: 3 errors

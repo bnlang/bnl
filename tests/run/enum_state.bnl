@@ -1,0 +1,76 @@
+// exit: 0
+// Enums inside structs, changed in place through `mut self`, with data of mixed sizes.
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+enum Event {
+    Click(Point, u8)      // position and button
+    Key(char)
+    Resize(w: u16, h: u16)
+    Quit
+}
+
+enum Light {
+    Off
+    On(brightness: u8)
+
+    function toggle(mut self) {
+        *self = match self {
+            .Off => .On(100)
+            .On(_) => .Off
+        }
+    }
+
+    function dim(mut self) {
+        match self {
+            .On(b) if b > 10 => *self = .On(b - 10)
+            _ => {}
+        }
+    }
+}
+
+struct Room {
+    light: Light
+    events: [3]Event
+}
+
+function score(e: Event): i64 {
+    return match e {
+        .Click(p, button) => p.x * 100 + p.y + button as i64
+        .Key(c) => c as i64
+        .Resize(w, h) => w as i64 * h as i64
+        .Quit => -1
+    }
+}
+
+function main(): i32 {
+    var room = Room {
+        light: .Off
+        events: [.Click(Point { x: 3, y: 4 }, 2), .Key('A'), .Resize(0, 0)]
+    }
+    room.events[2] = .Resize(640, 480)
+    for i in 0..room.events.len() {
+        printInt(score(room.events[i]))
+        print(" ")
+    }
+    printInt(score(.Quit))
+    println("")
+
+    room.light.toggle()
+    room.light.dim()
+    room.light.dim()
+    match room.light {
+        .On(b) => printInt(b as i64)
+        .Off => print("off")
+    }
+    println("")
+    room.light.toggle()
+    println(match room.light {
+        .Off => "off again"
+        .On(_) => "still on"
+    })
+    return 0
+}

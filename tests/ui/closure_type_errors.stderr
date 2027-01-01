@@ -1,0 +1,33 @@
+error: the type of `x` is not known here
+ --> tests/ui/closure_type_errors.bnl:5:14
+  |
+5 |     let f = (x) => x + 1
+  |              ^
+  = help: write it: `(x: i32) => ...`
+
+error: only functions can be called, but this is an integer
+ --> tests/ui/closure_type_errors.bnl:7:5
+  |
+7 |     n(1)
+  |     ^
+
+error: this function takes 1 argument but 2 were given
+ --> tests/ui/closure_type_errors.bnl:9:5
+  |
+9 |     g(1, 2)
+  |     ^^^^^^^
+
+error: the generic function `first` cannot be used as a value (yet)
+  --> tests/ui/closure_type_errors.bnl:10:13
+   |
+10 |     let h = first
+   |             ^^^^^
+   = help: wrap it in a closure with the types written, e.g. `(x: i32) => first(x)`
+
+error: mismatched types: expected `bool`, found `i32`
+  --> tests/ui/closure_type_errors.bnl:11:41
+   |
+11 |     let k: function(i32): bool = (x) => x + 1
+   |                                         ^^^^^ this is `i32`
+
+bnl0: 5 errors

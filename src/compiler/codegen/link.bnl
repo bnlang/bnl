@@ -1,0 +1,711 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Linking an object file into an executable with LLD: the program `bnl-ld` from bnl-backend,
+// shipped next to bnl. No system linker, C runtime or SDK is used: on Windows the import
+// libraries for the DLLs the program calls (kernel32, ...) are made here, by LLD too; for
+// macOS, the list of libSystem's functions the program calls (a .tbd text file) is made here.
+
+import alloc.list { List }
+import app.codegen.codegen { Import }
+import app.codegen.target { Target, hostTarget }
+import app.codegen.archive { writeArchive }
+import std.fs
+import app.basic.path
+import std.process
+import std.utf16 { pushUtf16 }
+import core.text
+import app.basic.sha256 { Sha256 }
+import app.codegen.runtime.macos { MACOS_ALWAYS }
+
+// Links `object` into `exe`; temporary files (import libraries) are named `work` + a name.
+// `resource`: a Windows .res file to link in (the version details), or "".
+// Returns an error message, or an empty string.
+// `links`: more files to link (`--link`).
+// `flash`, `ram` (microcontrollers): where the chip's memory is, "ADDRESS:SIZE".
+// `library`: a shared library (a DLL, .so or .dylib) giving C the functions `exports`;
+// on Windows also its import library (`exe` + ".lib": NAME.dll.lib).
+// `debug`: keep the debug info (Windows: `exe` with .pdb, with `views`: more natvis types).
+public function linkExecutable(target: &Target, object: &str, exe: &str, work: &str, imports: &[]Import,
+                               resource: &str, links: &[]&str, flash: &str, ram: &str,
+                               library: bool, exports: &[]string, debug: bool, views: &str): string {
+    if target.isNone() { return linkNone(target, object, exe, work, links, flash, ram) }
+    if target.isWasm() { return linkWasm(object, exe, links) }
+    if target.isMacos() { return linkMacos(target, object, exe, work, imports, links, library, exports) }
+    if target.isLinux() { return linkLinux(target, object, exe, work, imports, links, library, exports) }
+    // The libraries, each with the functions used from it (ExitProcess: the start code).
+    var libs: List[string] = List.new()
+    var names: List[List[string]] = List.new()
+    addImport(&mut libs, &mut names, "kernel32", "ExitProcess")
+    for i in 0..imports.len() { addImport(&mut libs, &mut names, imports[i].lib.text(), imports[i].name.text()) }
+
+    // 32-bit Windows: the import libraries say `_Name` for the linker and `Name` in the DLL.
+    let machine = if target.arch == "x86" { "/machine:x86" } else { "/machine:x64" }
+    var error = string.new()
+    var temporary: List[string] = List.new() // .def files and import libraries, removed at the end
+    var libFiles: List[string] = List.new()
+    for i, lib in libs {
+        if !error.isEmpty() { break }
+        // LLD makes an import library from a .def file: "LIBRARY x.dll", "EXPORTS", the names.
+        var dll = if hasDot(lib.text()) { string.from(lib.text()) } else { "{lib.text()}.dll" }
+        var def = "LIBRARY {dll.text()}\nEXPORTS\n"
+        let ns = &names.items()[i]
+        for k in 0..ns.len() { def.push("    {ns.items()[k].text()}\n") }
+        var defFile = "{work}{lib.text()}.def"
+        var libFile = "{work}{lib.text()}.lib"
+        fs.writeFile(defFile.text(), def.text()) or err { error.push("cannot write {defFile.text()}") }
+        if error.isEmpty() {
+            var out = "/out:{libFile.text()}"
+            var defArg = "/def:{defFile.text()}"
+            var e = lld("link", &["/lib", "/nologo", machine, defArg.text(), out.text()])
+            if !e.isEmpty() { error.push("cannot create the import library for {dll.text()}: {e.text()}") }
+        }
+        temporary.push(string.from(defFile.text()))
+        temporary.push(string.from(libFile.text()))
+        libFiles.push(string.from(libFile.text()))
+    }
+
+    if error.isEmpty() {
+        var out = "/out:{exe}"
+        var args: List[&str] = List.new()
+        var implib = string.new()
+        if library {
+            implib.push("/implib:")
+            implib.push(withoutExtension(exe))
+            implib.push(".dll.lib") // NAME.lib is the static library
+            args.pushAll(&[out.text(), "/dll", "/noentry", implib.text()])
+        } else {
+            args.pushAll(&[out.text(), "/entry:__bnl_start", "/subsystem:console"])
+        }
+        args.pushAll(&["/nologo", machine, "/nodefaultlib", "/opt:ref", "/incremental:no", "/Brepro", object])
+        // 64-bit: works with the processor's shadow stack (CET), which Windows then turns on: a
+        // return address overwritten on the stack stops the program instead of running code.
+        if target.arch != "x86" { args.push("/cetcompat") }
+        var pdb = "/pdb:{withoutExtension(exe)}.pdb"
+        var natvis = "{work}bnl.natvis"
+        var natvisArg = "/natvis:{natvis.text()}"
+        if debug {
+            args.pushAll(&["/debug", pdb.text()])
+            var text = string.from(NATVIS)
+            text.push(views)
+            text.push("</AutoVisualizer>\n")
+            fs.writeFile(natvis.text(), text.text()) or err { error.push("cannot write {natvis.text()}") }
+            temporary.push(string.from(natvis.text()))
+            args.push(natvisArg.text())
+        }
+        for i in 0..libFiles.len() { args.push(libFiles.items()[i].text()) }
+        if resource.len() > 0 { args.push(resource) }
+        args.pushAll(links)
+        var e = lld("link", args.items())
+        error.push(e.text())
+    }
+
+    for i in 0..temporary.len() { fs.remove(temporary.items()[i].text()) or {} }
+    return error
+}
+
+// How the Windows debuggers show the library's types (in the .pdb): a string as its text, a
+// List and a Map as their items, a slice as its elements.
+const NATVIS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+  <Type Name="string">
+    <DisplayString>{(char*)data.data,[data.count]s8}</DisplayString>
+    <StringView>(char*)data.data,[data.count]s8</StringView>
+    <Expand><Item Name="[length]">data.count</Item></Expand>
+  </Type>
+  <Type Name="str">
+    <DisplayString>{(char*)data,[length]s8}</DisplayString>
+    <StringView>(char*)data,[length]s8</StringView>
+    <Expand><Item Name="[length]">length</Item></Expand>
+  </Type>
+  <Type Name="slice&lt;*&gt;">
+    <DisplayString>{{ length={length} }}</DisplayString>
+    <Expand><ArrayItems><Size>length</Size><ValuePointer>data</ValuePointer></ArrayItems></Expand>
+  </Type>
+  <Type Name="List&lt;*&gt;">
+    <DisplayString>{{ count={count} }}</DisplayString>
+    <Expand>
+      <Item Name="[capacity]">capacity</Item>
+      <ArrayItems><Size>count</Size><ValuePointer>data</ValuePointer></ArrayItems>
+    </Expand>
+  </Type>
+  <Type Name="Map&lt;*,*&gt;">
+    <DisplayString>{{ count={count} }}</DisplayString>
+    <Expand>
+      <CustomListItems MaxItemsPerView="5000">
+        <Variable Name="i" InitialValue="0"/>
+        <Loop>
+          <Break Condition="i &gt;= capacity"/>
+          <If Condition="states[i] == 1"><Item Name="[{keySlots[i]}]">valueSlots[i]</Item></If>
+          <Exec>i++</Exec>
+        </Loop>
+      </CustomListItems>
+    </Expand>
+  </Type>
+  <Type Name="Error">
+    <DisplayString>{message}</DisplayString>
+  </Type>
+"#
+
+// An ELF program for Linux. Without `@link`: static, no libraries at all (the program makes its
+// system calls itself); on x86-64 and ARM64 position independent (PIE). With `@link("X")`:
+// also libX.so from the program's own folder, loaded by the system's loader (ld-linux) when
+// the program starts. The linker reads a stand-in libX.so made here from `work` + "libX.o" (the functions used, empty: Codegen.stubObject).
+function linkLinux(target: &Target, object: &str, exe: &str, work: &str, imports: &[]Import, links: &[]&str,
+                   library: bool, exports: &[]string): string {
+    var libs: List[string] = List.new()
+    var names: List[List[string]] = List.new()
+    for i in 0..imports.len() { addImport(&mut libs, &mut names, imports[i].lib.text(), imports[i].name.text()) }
+    var args: List[&str] = List.new()
+    var error = string.new()
+    var temporary: List[string] = List.new()
+    var stubFiles: List[string] = List.new()
+    for lib in libs {
+        var stubObject = "{work}lib{lib.text()}.o"
+        var stub = "{work}lib{lib.text()}.so"
+        // "X": libX.so; with a dot, a version given ("c.so.6"): libc.so.6
+        var soname = if hasDot(lib.text()) { "lib{lib.text()}" } else { "lib{lib.text()}.so" }
+        if error.isEmpty() {
+            var e = lld("gnu", &["-shared", "-soname", soname.text(), "-o", stub.text(), stubObject.text()])
+            if !e.isEmpty() { error.push("cannot create the stand-in for {soname.text()}: {e.text()}") }
+        }
+        temporary.push(stubObject)
+        temporary.push(string.from(stub.text()))
+        stubFiles.push(stub)
+    }
+    // A library shows C only its exports (a version script hides the rest).
+    var script = "{work}exports.map"
+    if library {
+        var map = string.from("{{\n  global:\n")
+        for e in exports { map.push("    {e.text()};\n") }
+        map.push("  local: *;\n}};\n")
+        fs.writeFile(script.text(), map.text()) or err { error.push("cannot write {script.text()}") }
+        temporary.push(string.from(script.text()))
+    }
+    var scriptArg = "--version-script={script.text()}"
+    var soname = string.from(path.fileName(exe))
+    if error.isEmpty() && library {
+        args.pushAll(&["-shared", "-soname", soname.text(), scriptArg.text(), "-z", "now", "--gc-sections", "-o", exe, object])
+        if !libs.isEmpty() { args.pushAll(&["-rpath", "$ORIGIN", "--no-as-needed"]) }
+    } else if error.isEmpty() {
+        if libs.isEmpty() && target.arch == "x86" {
+            args.push("-static")
+        } else if libs.isEmpty() { // loaded at a random address: _start puts it into the pointers
+            args.pushAll(&["-static", "-pie", "--no-dynamic-linker", "-z", "text"])
+        } else {
+            let loader = if target.arch == "x86" { "/lib/ld-linux.so.2" }
+                         else if target.arch == "arm64" { "/lib/ld-linux-aarch64.so.1" }
+                         else { "/lib64/ld-linux-x86-64.so.2" }
+            args.pushAll(&["-dynamic-linker", loader, "-rpath", "$ORIGIN", "-z", "now", "--no-as-needed"])
+        }
+        args.pushAll(&["--gc-sections", "-e", "_start", "-o", exe, object])
+    }
+    if error.isEmpty() {
+        for f in stubFiles { args.push(f.text()) }
+        args.pushAll(links)
+        var e = lld("gnu", args.items())
+        error.push(e.text())
+    }
+    for f in temporary { fs.remove(f.text()) or {} }
+    return error
+}
+
+// A microcontroller: an ELF file with the program at its place in flash, as a debug probe
+// or QEMU loads it. A linker script made here says where flash and RAM are: first in flash
+// the chip's `.head` (its assembly: the RP2040's boot2), then the vector table and the
+// chip's `.after_vectors` (the RP2350's image block), the code and constants, then the
+// variables' initial values (the start code copies them to RAM); in RAM the variables, the
+// heap, and at the end the stack (16 KB, growing down; a quarter of the RAM if it has less
+// than 64 KB). A chip whose program a loader puts in RAM (`loaded`: the ESP32's ROM) has its
+// code in `flash` (the RAM the processor runs code from) and its constants and variables in
+// `ram`, nothing to copy.
+// The chip's output: the ELF file, or made from it a .bin (the bytes for flash, from its
+// start: what a chip's bootloader or a programmer writes there), a .uf2 (UF2: the format a
+// board's USB drive takes) or an ESP32 image.
+function linkNone(target: &Target, object: &str, exe: &str, work: &str, links: &[]&str, flash: &str, ram: &str): string {
+    let f = text.split(flash, ":")
+    let r = text.split(ram, ":")
+    let ramBytes = sizeOf(r.at(1))
+    var stack = string.from("16K")
+    if ramBytes < 65536 { stack = "{ramBytes / 4}" }
+    let loaded = target.loaded
+    let constants = if loaded { "RAM" } else { "FLASH" }
+    let dataAt = if loaded { "> RAM" } else { "> RAM AT > FLASH" }
+    var script = string.from("/* bnl: the memory of the microcontroller (--flash, --ram) */
+MEMORY
+{{
+  FLASH (rx) : ORIGIN = {f.at(0)}, LENGTH = {f.at(1)}
+  RAM (rwx) : ORIGIN = {r.at(0)}, LENGTH = {r.at(1)}
+}}
+ENTRY(bnl_reset)
+SECTIONS
+{{
+  .head ORIGIN(FLASH) : {{ KEEP(*(.head)) }} > FLASH
+  .vectors : ALIGN(256) {{ KEEP(*(.vectors)) KEEP(*(.after_vectors)) }} > FLASH
+  .text : {{ *(.text .text.*) }} > FLASH
+  .rodata : ALIGN(4) {{ *(.rodata .rodata.* .srodata .srodata.*) }} > {constants}
+  .ARM.extab : {{ *(.ARM.extab .ARM.extab.*) }} > {constants}
+  .ARM.exidx : {{ *(.ARM.exidx .ARM.exidx.*) }} > {constants}
+  .data : ALIGN(4) {{ __data_start = .; *(.data .data.* .sdata .sdata.*) . = ALIGN(4); __data_end = .; }} {dataAt}
+  __data_load = LOADADDR(.data);
+  .bss (NOLOAD) : ALIGN(4) {{ __bss_start = .; *(.bss .bss.* .sbss .sbss.* COMMON) . = ALIGN(4); __bss_end = .; }} > RAM
+  __heap_start = ALIGN(__bss_end, 8);
+  __stack_top = (ORIGIN(RAM) + LENGTH(RAM)) & ~15;
+  __heap_end = __stack_top - {stack};
+}}
+ASSERT(__heap_end >= __heap_start, \"the program's variables and its stack ({stack}) do not fit in RAM (--ram)\")
+")
+    if target.isAvr() {
+        // Flash is read with its own instruction (lpm), so the constants go to RAM with the
+        // variables, copied from flash at the start: from just after the vectors (in the
+        // first 64 KB, where lpm reaches). RAM is at 0x800000 + its address in the file.
+        script = string.from("/* bnl: the memory of the microcontroller (--flash, --ram) */
+MEMORY
+{{
+  FLASH (rx) : ORIGIN = {f.at(0)}, LENGTH = {f.at(1)}
+  RAM (rw) : ORIGIN = {r.at(0)}, LENGTH = {r.at(1)}
+}}
+ENTRY(bnl_vectors)
+SECTIONS
+{{
+  .head ORIGIN(FLASH) : {{ KEEP(*(.head)) }} > FLASH
+  .data : {{ __data_start = .; *(.rodata .rodata.* .data .data.*) . = ALIGN(2); __data_end = .; }} > RAM AT > FLASH
+  __data_load = LOADADDR(.data);
+  .text : ALIGN(2) {{ *(.text .text.*) }} > FLASH
+  .bss (NOLOAD) : {{ __bss_start = .; *(.bss .bss.* COMMON) . = ALIGN(2); __bss_end = .; }} > RAM
+  __heap_start = __bss_end;
+  __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+  __heap_end = __stack_top - {stack};
+}}
+ASSERT(__heap_end >= __heap_start, \"the program's variables, constants and its stack ({stack}) do not fit in RAM (--ram)\")
+")
+    }
+    var scriptFile = "{work}memory.ld"
+    fs.writeFile(scriptFile.text(), script.text()) or err {
+        return "cannot write {scriptFile.text()}"
+    }
+    let output = target.output
+    let converted = output == "uf2" || output == "bin" || output == "esp"
+    var elf = if converted { "{work}program.elf" } else { string.from(exe) }
+    var args: List[&str] = List.new()
+    // AVR: the reset vector, at 0
+    let entry = if target.isAvr() { "bnl_vectors" } else { "bnl_reset" }
+    args.pushAll(&["-T", scriptFile.text(), "--gc-sections", "-static", "-e", entry, "-o", elf.text(), object])
+    args.pushAll(links)
+    var error = lld("gnu", args.items())
+    fs.remove(scriptFile.text()) or {}
+    if converted && error.isEmpty() {
+        error = if output == "uf2" { writeUf2(elf.text(), exe, target.outputId) }
+                else if output == "esp" { writeEspImage(elf.text(), exe, target.outputId) } else { writeBin(elf.text(), exe) }
+        fs.remove(elf.text()) or {}
+    }
+    return error
+}
+
+// WebAssembly: LLD's wasm linker; the stack (1 MB) first in memory, so that running out of
+// it traps instead of overwriting the program's data; the heap after the data, growing.
+// bnl_flush and the stack pointer are exported: after a trap a runner can reset the stack
+// and write what print kept.
+function linkWasm(object: &str, exe: &str, links: &[]&str): string {
+    var args: List[&str] = List.new()
+    args.pushAll(&[object, "-o", exe, "--gc-sections", "--stack-first", "-z", "stack-size=1048576",
+                   "--export-if-defined=bnl_flush", "--export=__stack_pointer"])
+    args.pushAll(links)
+    return lld("wasm", args.items())
+}
+
+// "256K", "2M", "0x400", "1024": bytes.
+function sizeOf(size: &str): usize {
+    var n: usize = 0
+    var multiplier: usize = 1
+    var digits = size
+    if text.endsWith(size, "K") || text.endsWith(size, "k") { multiplier = 1024; digits = &size[0..size.len() - 1] }
+    else if text.endsWith(size, "M") || text.endsWith(size, "m") { multiplier = 1024 * 1024; digits = &size[0..size.len() - 1] }
+    if text.startsWith(digits, "0x") || text.startsWith(digits, "0X") {
+        for b in (&digits[2..]).bytes() {
+            let d: usize = if b >= '0' as u8 && b <= '9' as u8 { (b - '0' as u8) as usize }
+                           else if b >= 'a' as u8 && b <= 'f' as u8 { (b - 'a' as u8 + 10) as usize }
+                           else if b >= 'A' as u8 && b <= 'F' as u8 { (b - 'A' as u8 + 10) as usize } else { 0 }
+            n = n * 16 + d
+        }
+    } else {
+        for b in digits.bytes() {
+            if b >= '0' as u8 && b <= '9' as u8 { n = n * 10 + (b - '0' as u8) as usize }
+        }
+    }
+    return n * multiplier
+}
+
+// What an ELF file puts in flash: the bytes of each loaded segment at its load address (gaps
+// between them filled with `gap`), from address `low`.
+struct FlashImage {
+    low: u32
+    bytes: List[u8]
+    error: string
+}
+
+function flashImage(elf: &str, gap: u8, align: u32): FlashImage {
+    var result = FlashImage { low: 0, bytes: List.new(), error: string.new() }
+    let data = fs.readBytes(elf) or err {
+        result.error = "cannot read {elf}"
+        return result
+    }
+    let b = data.items()
+    if b.len() < 52 || b[0] != 0x7F || b[4] != 1 {
+        result.error = "{elf} is not a 32-bit ELF file"
+        return result
+    }
+    let phoff = le32(b, 0x1C) as usize
+    let phsize = (b[0x2A] as usize) | ((b[0x2B] as usize) << 8)
+    let phnum = (b[0x2C] as usize) | ((b[0x2D] as usize) << 8)
+    var low: u32 = 0xFFFFFFFF
+    var high: u32 = 0
+    for i in 0..phnum {
+        let h = phoff + i * phsize
+        if h + 32 > b.len() {
+            result.error = "{elf}: a wrong program header"
+            return result
+        }
+        if le32(b, h) != 1 || le32(b, h + 16) == 0 { continue } // PT_LOAD with bytes in the file
+        let at = le32(b, h + 12)
+        if at < low { low = at }
+        if at + le32(b, h + 16) > high { high = at + le32(b, h + 16) }
+    }
+    if high <= low {
+        result.error = "{elf}: nothing to put in flash"
+        return result
+    }
+    low = low & !(align - 1)
+    for i in 0..(high - low) as usize { result.bytes.push(gap) }
+    for i in 0..phnum {
+        let h = phoff + i * phsize
+        if le32(b, h) != 1 || le32(b, h + 16) == 0 { continue }
+        let offset = le32(b, h + 4) as usize
+        let size = le32(b, h + 16) as usize
+        let at = (le32(b, h + 12) - low) as usize
+        if offset + size > b.len() {
+            result.error = "{elf}: a segment outside the file"
+            return result
+        }
+        for k in 0..size { result.bytes.itemsMut()[at + k] = b[offset + k] }
+    }
+    result.low = low
+    return result
+}
+
+// The ELF file `elf` as a .bin file `out` (gaps 0xFF: erased flash).
+function writeBin(elf: &str, out: &str): string {
+    let image = flashImage(elf, 0xFF, 4)
+    if !image.error.isEmpty() { return image.error.copy() }
+    fs.writeBytes(out, image.bytes.items()) or err { return "cannot write {out}" }
+    return string.new()
+}
+
+// The ELF file `elf` as a UF2 file `out`.
+// UF2 (github.com/microsoft/uf2): 512-byte blocks, each with 256 bytes of the program and
+// the address they go to; the board's boot ROM writes them to flash. The family says which
+// chip a file is for.
+function writeUf2(elf: &str, out: &str, family: u32): string {
+    let img = flashImage(elf, 0, 256)
+    if !img.error.isEmpty() { return img.error.copy() }
+    let low = img.low
+    let image = &img.bytes
+    let blocks = (image.len() + 255) / 256
+    var uf2: List[u8] = List.withCapacity(blocks * 512)
+    for n in 0..blocks {
+        pushLe32(&mut uf2, 0x0A324655)            // "UF2\n"
+        pushLe32(&mut uf2, 0x9E5D5157)
+        pushLe32(&mut uf2, 0x00002000)            // the family is given
+        pushLe32(&mut uf2, low + (n * 256) as u32)
+        pushLe32(&mut uf2, 256)
+        pushLe32(&mut uf2, n as u32)
+        pushLe32(&mut uf2, blocks as u32)
+        pushLe32(&mut uf2, family)
+        for k in 0..476 {
+            let at = n * 256 + k
+            uf2.push(if k < 256 && at < image.len() { image.at(at) } else { 0 })
+        }
+        pushLe32(&mut uf2, 0x0AB16F30)
+    }
+    fs.writeBytes(out, uf2.items()) or err { return "cannot write {out}" }
+    return string.new()
+}
+
+function le32(b: &[]u8, at: usize): u32 {
+    return (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
+}
+
+// An ESP32 image (what the chip's ROM loads into RAM and starts: here the program itself, at
+// flash's start, in place of a second bootloader): a 24-byte header (0xE9, the number of
+// segments, the flash's mode, speed and size, where to start, the chip's id), each segment
+// (its address, its size, its bytes), a check byte (all the bytes XORed, from 0xEF) ending a
+// 16-byte block, and the SHA-256 of everything before.
+function writeEspImage(elf: &str, out: &str, chip: u32): string {
+    let data = fs.readBytes(elf) or err { return "cannot read {elf}" }
+    let b = data.items()
+    if b.len() < 52 || b[0] != 0x7F || b[4] != 1 { return "{elf} is not a 32-bit ELF file" }
+    let entry = le32(b, 0x18)
+    let phoff = le32(b, 0x1C) as usize
+    let phsize = (b[0x2A] as usize) | ((b[0x2B] as usize) << 8)
+    let phnum = (b[0x2C] as usize) | ((b[0x2D] as usize) << 8)
+    var count: u32 = 0
+    for i in 0..phnum {
+        let h = phoff + i * phsize
+        if h + 32 > b.len() { return "{elf}: a wrong program header" }
+        if le32(b, h) == 1 && le32(b, h + 16) > 0 { count += 1 }
+    }
+    if count == 0 { return "{elf}: nothing to load" }
+    var image: List[u8] = List.new()
+    image.pushAll(&[0xE9, count as u8, 2, 0x10])   // DIO, 40 MHz, 2 MB
+    pushLe32(&mut image, entry)
+    // the SHA-256 follows
+    image.pushAll(&[0xEE, 0, 0, 0, chip as u8, (chip >> 8) as u8, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 1])
+    var check: u8 = 0xEF
+    for i in 0..phnum {
+        let h = phoff + i * phsize
+        if le32(b, h) != 1 || le32(b, h + 16) == 0 { continue }
+        let offset = le32(b, h + 4) as usize
+        let size = le32(b, h + 16) as usize
+        if offset + size > b.len() { return "{elf}: a segment outside the file" }
+        let padded = (size + 3) / 4 * 4
+        pushLe32(&mut image, le32(b, h + 12))
+        pushLe32(&mut image, padded as u32)
+        for k in 0..padded {
+            let v = if k < size { b[offset + k] } else { 0 }
+            image.push(v)
+            check ^= v
+        }
+    }
+    while image.len() % 16 != 15 { image.push(0) }
+    image.push(check)
+    var hash = Sha256.new()
+    hash.update(image.items())
+    let digest = hash.finish()
+    image.pushAll(&digest)
+    fs.writeBytes(out, image.items()) or err { return "cannot write {out}" }
+    return string.new()
+}
+
+function pushLe32(out: &mut List[u8], v: u32) {
+    out.push(v as u8)
+    out.push((v >> 8) as u8)
+    out.push((v >> 16) as u8)
+    out.push((v >> 24) as u8)
+}
+
+// Is `s` a memory area for --flash / --ram: "ADDRESS:SIZE", numbers as the linker reads them
+// (0x08000000, 536870912; a size may end in K or M)?
+public function isMemoryArea(s: &str): bool {
+    let parts = text.split(s, ":")
+    if parts.len() != 2 { return false }
+    for p in parts {
+        if p.len() == 0 { return false }
+        for b in p.bytes() {
+            let ok = (b >= '0' as u8 && b <= '9' as u8) || (b >= 'a' as u8 && b <= 'f' as u8) ||
+                     (b >= 'A' as u8 && b <= 'F' as u8) || b == 'x' as u8 || b == 'X' as u8 ||
+                     b == 'K' as u8 || b == 'M' as u8
+            if !ok { return false }
+        }
+    }
+    return true
+}
+
+// A Mach-O program for macOS, dynamically linked to /usr/lib/libSystem.B.dylib (where every
+// macOS program gets the C library and the system calls), and to libX.dylib in the program's
+// own folder for each `@link("X")` (as a DLL next to a Windows program), or the library a full
+// path names (`@link("/usr/lib/libsqlite3.dylib")`: one of the system's). The linker needs to
+// know what each library has: a text stub (.tbd) per library, listing the functions this
+// program uses from it, made here (so no Apple SDK is needed). The linker signs the program
+// (ad hoc), as Apple Silicon requires.
+function linkMacos(target: &Target, object: &str, exe: &str, work: &str, imports: &[]Import, links: &[]&str,
+                   library: bool, exports: &[]string): string {
+    var libs: List[string] = List.new()
+    var names: List[List[string]] = List.new()
+    for n in MACOS_ALWAYS { addImport(&mut libs, &mut names, "System", n) }
+    for i in 0..imports.len() { addImport(&mut libs, &mut names, imports[i].lib.text(), imports[i].name.text()) }
+    var error = string.new()
+    var tbdFiles: List[string] = List.new()
+    for i, lib in libs {
+        let system = lib.text() == "System"
+        let fullPath = text.startsWith(lib.text(), "/")
+        var install = if system { string.from("/usr/lib/libSystem.B.dylib") } else if fullPath { string.from(lib.text()) } else { "@executable_path/lib{lib.text()}.dylib" }
+        var tbd = "--- !tapi-tbd\ntbd-version:     4\ntargets:         [ {target.arch}-macos ]\n"
+        tbd.push("install-name:    '{install.text()}'\ncurrent-version: 1\nexports:\n")
+        tbd.push("  - targets:         [ {target.arch}-macos ]\n    symbols:         [ ")
+        if system { tbd.push("dyld_stub_binder, ") }
+        let ns = &names.items()[i]
+        for k in 0..ns.len() {
+            if k > 0 { tbd.push(", ") }
+            tbd.push("_{ns.items()[k].text()}")
+        }
+        tbd.push(" ]\n...\n")
+        var tbdFile = if fullPath { "{work}lib{i}path.tbd" } else { "{work}lib{lib.text()}.tbd" }
+        fs.writeFile(tbdFile.text(), tbd.text()) or err { error.push("cannot write {tbdFile.text()}") }
+        tbdFiles.push(tbdFile)
+    }
+    if error.isEmpty() {
+        let version = if target.arch == "arm64" { "11.0.0" } else { "10.15.0" }
+        // The linker names the program's signature after the output's file name, but finds
+        // that name only after a "/": with "\" the whole path (C:\Users\...) would go in.
+        var output = text.replace(exe, "\\", "/")
+        var args: List[&str] = List.new()
+        args.pushAll(&["-arch", target.arch, "-platform_version", "macos", version, version,
+                       "-dead_strip", "-o", output.text(), object])
+        // A library: found by the program next to it (or on its rpath); shows only its exports.
+        var install = "@rpath/{path.fileName(exe)}"
+        var symbols: List[string] = List.new()
+        if library {
+            args.pushAll(&["-dylib", "-install_name", install.text()])
+            for e in exports { symbols.push("_{e.text()}") }
+            for sym in symbols {
+                args.push("-exported_symbol")
+                args.push(sym.text())
+            }
+        }
+        for f in tbdFiles { args.push(f.text()) }
+        args.pushAll(links)
+        var e = lld("darwin", args.items())
+        error.push(e.text())
+    }
+    for f in tbdFiles { fs.remove(f.text()) or {} }
+    return error
+}
+
+// Runs LLD: `lld -flavor <flavor> args...`. Returns "" on success, else what went wrong.
+function lld(flavor: &str, args: &[]&str): string {
+    var program = lldPath()
+    var all: List[&str] = List.new()
+    all.pushAll(&["-flavor", flavor])
+    all.pushAll(args)
+    var error = string.new()
+    var r = process.run(program.text(), all.items()) or err {
+        error.push("cannot run {program.text()} (lld must be next to bnl)")
+        return error
+    }
+    if r.code != 0 {
+        error.push("linking failed")
+        if !r.out.isEmpty() || !r.err.isEmpty() {
+            error.push(":\n")
+            error.push(r.out.text())
+            error.push(r.err.text())
+        }
+    }
+    return error
+}
+
+// bnl-ld (LLD, from bnl-backend) in bnl's own folder.
+function lldPath(): string {
+    var me = bnlPath()
+    var end = me.len()
+    let b = me.bytes()
+    while end > 0 && b[end - 1] != '\\' as u8 && b[end - 1] != '/' as u8 { end -= 1 }
+    var out = string.from(&me.text()[0..end])
+    out.push(if hostTarget().isWindows() { "bnl-ld.exe" } else { "bnl-ld" })
+    return out
+}
+
+// The path of bnl itself (the program running).
+@os("windows")
+public function bnlPath(): string {
+    var buffer: [1024]u16 = [0; 1024]
+    var path = string.new()
+    unsafe {
+        let n = GetModuleFileNameW(0 as *mut u8, buffer.ptr() as *mut u16, 1024)
+        pushUtf16(&mut path, &buffer[0..n as usize])
+    }
+    return path
+}
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetModuleFileNameW(module: *mut u8, buffer: *mut u16, size: u32): u32
+
+@os("macos")
+public function bnlPath(): string {
+    var buffer: [4096]u8 = [0; 4096]
+    var size: u32 = 4096
+    var n: usize = 0
+    unsafe {
+        if _NSGetExecutablePath(buffer.ptr() as *mut u8, &mut size as *mut u32) == 0 {
+            while n < 4096 && buffer[n] != 0 { n += 1 }
+        }
+    }
+    var out = string.new()
+    for k in 0..n { out.pushByte(buffer[k]) }
+    return out
+}
+
+@os("macos")
+extern "C" function _NSGetExecutablePath(buffer: *mut u8, size: *mut u32): i32
+
+@os("linux")
+public function bnlPath(): string {
+    var buffer: [4096]u8 = [0; 4096]
+    var n: isize = 0
+    unsafe { n = readLink("/proc/self/exe".ptr() as isize, buffer.ptr() as isize, 4096) }
+    let end: usize = if n > 0 { n as usize } else { 0 }
+    var out = string.new()
+    for k in 0..end { out.pushByte(buffer[k]) }
+    return out
+}
+
+// readlink(path, buffer, size); 64-bit ARM Linux has only readlinkat.
+@os("linux")
+@arch("x86_64")
+function readLink(path: isize, buffer: isize, size: isize): isize { unsafe { return bnl_syscall3(89, path, buffer, size) } }
+
+@os("linux")
+@arch("x86")
+function readLink(path: isize, buffer: isize, size: isize): isize { unsafe { return bnl_syscall3(85, path, buffer, size) } }
+
+@os("linux")
+@arch("arm64")
+function readLink(path: isize, buffer: isize, size: isize): isize { unsafe { return bnl_syscall6(78, -100, path, buffer, size, 0, 0) } }
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize, e: isize, f: isize): isize
+
+// A static library (`--emit lib`) of `object`: on Windows a .lib made by LLD, elsewhere an
+// `ar` archive. Returns an error message, or "".
+public function linkStatic(target: &Target, object: &str, out: &str, member: &str): string {
+    if !target.isWindows() { return writeArchive(object, member, out, target.isMacos()) }
+    var outArg = "/out:{out}"
+    let machine = if target.arch == "x86" { "/machine:x86" } else { "/machine:x64" }
+    return lld("link", &["/lib", "/nologo", machine, outArg.text(), object])
+}
+
+// `p` without its extension ("a/b.dll" -> "a/b").
+function withoutExtension(p: &str): &str {
+    let name = path.fileName(p)
+    var dot = name.len()
+    for i, b in name.bytes() {
+        if b == '.' as u8 && i > 0 { dot = i }
+    }
+    return &p[0..p.len() - (name.len() - dot)]
+}
+
+function hasDot(s: &str): bool {
+    for b in s.bytes() {
+        if b == '.' as u8 { return true }
+    }
+    return false
+}
+
+function addImport(libs: &mut List[string], names: &mut List[List[string]], lib: &str, name: &str) {
+    var at = libs.len()
+    for i, l in libs {
+        if l.text() == lib { at = i }
+    }
+    if at == libs.len() {
+        libs.push(string.from(lib))
+        names.push(List.new())
+    }
+    let list = &mut names.itemsMut()[at]
+    for n in list {
+        if n.text() == name { return }
+    }
+    list.push(string.from(name))
+}

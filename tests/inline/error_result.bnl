@@ -1,0 +1,3 @@
+import std.fs
+let t = fs.readFile("tests/inline/no such file.txt")?
+println(t)

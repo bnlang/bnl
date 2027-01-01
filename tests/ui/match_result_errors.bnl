@@ -1,0 +1,15 @@
+// `match` on a value that may fail that leaves values out.
+function digit(c: char): i32! { return 1 }
+function main() {
+    match digit('1') {
+        .Ok(1) => println("one"),
+        .Error(e) => println("e"),
+    }
+    match digit('1') {
+        .Ok(d) => println("{d}"),
+    }
+    match digit('1') {
+        .Some(d) => println("{d}"),
+        _ => {}
+    }
+}

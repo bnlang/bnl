@@ -1,0 +1,316 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Looking up names without a C library (/etc/hosts and DNS), and SRV, TXT and MX records. A
+// part of std.net (net.bnl and net/: one module).
+
+import alloc.list { List }
+import core.io
+import core.bytes
+import core.mem { sizeOf }
+import std.time { Duration }
+import std.dns { Response }
+import std.dns
+import std.fs
+import std.random
+import std.net { IpAddress, SocketAddress, TcpStream, UdpSocket, lowerEquals, parseIp }
+
+// ---- Names on Linux: /etc/hosts and DNS ----------------------------------------------------
+
+// The addresses for `host` in the hosts file (`content`), added to `out`.
+function hostsLookup(content: &str, host: &str, out: &mut List[IpAddress]) {
+    let t = content.bytes()
+    var i: usize = 0
+    while i < t.len() {
+        var end = i
+        while end < t.len() && t[end] != '\n' as u8 { end += 1 }
+        var lineEnd = end
+        for k in i..end {
+            if t[k] == '#' as u8 && lineEnd == end { lineEnd = k }
+        }
+        // the address, then its names, split by spaces or tabs
+        var words: List[string] = List.new()
+        var k = i
+        while k < lineEnd {
+            while k < lineEnd && (t[k] == ' ' as u8 || t[k] == '\t' as u8 || t[k] == '\r' as u8) { k += 1 }
+            var w = string.new()
+            while k < lineEnd && t[k] != ' ' as u8 && t[k] != '\t' as u8 && t[k] != '\r' as u8 {
+                w.pushByte(t[k])
+                k += 1
+            }
+            if w.len() > 0 { words.push(w) }
+        }
+        if words.len() > 1 {
+            if let ip = parseIp(words.items()[0].bytes()) {
+                for n in 1..words.len() {
+                    if lowerEquals(host, words.items()[n].text()) {
+                        out.push(ip)
+                        break
+                    }
+                }
+            }
+        }
+        i = end + 1
+    }
+}
+
+// The DNS servers ("nameserver") and search domains ("search") of resolv.conf.
+function readResolvConf(content: &str, servers: &mut List[IpAddress], search: &mut List[string]) {
+    let t = content.bytes()
+    var i: usize = 0
+    while i < t.len() {
+        var end = i
+        while end < t.len() && t[end] != '\n' as u8 { end += 1 }
+        var words: List[string] = List.new()
+        var k = i
+        while k < end {
+            while k < end && (t[k] == ' ' as u8 || t[k] == '\t' as u8 || t[k] == '\r' as u8) { k += 1 }
+            var w = string.new()
+            while k < end && t[k] != ' ' as u8 && t[k] != '\t' as u8 && t[k] != '\r' as u8 {
+                w.pushByte(t[k])
+                k += 1
+            }
+            if w.len() > 0 { words.push(w) }
+        }
+        let w = words.items()
+        if w.len() >= 2 && w[0] == "nameserver" && servers.len() < 3 {
+            if let ip = parseIp(w[1].bytes()) { servers.push(ip) }
+        }
+        if w.len() >= 2 && (w[0] == "search" || w[0] == "domain") {
+            search.clear()
+            for n in 1..w.len() { search.push(w[n].copy()) }
+        }
+        i = end + 1
+    }
+}
+
+// Looks `host` up as Linux does without a C library.
+function resolverLookup(host: &str, out: &mut List[IpAddress]): ! {
+    let hosts = fs.readFile("/etc/hosts") or err { string.new() }
+    hostsLookup(hosts.text(), host, out)
+    if out.len() > 0 { return }
+    var servers: List[IpAddress] = List.new()
+    var search: List[string] = List.new()
+    let conf = fs.readFile("/etc/resolv.conf") or err { string.new() }
+    readResolvConf(conf.text(), &mut servers, &mut search)
+    if servers.len() == 0 {
+        servers.push(IpAddress.localhost())
+        servers.push(IpAddress.localhostV6())
+    }
+    // a name without a dot is tried in the search domains first
+    var names: List[string] = List.new()
+    var dotted = false
+    for b in host.bytes() {
+        if b == '.' as u8 { dotted = true }
+    }
+    if !dotted {
+        for d in search { names.push("{host}.{d}") }
+    }
+    names.push(string.from(host))
+    var last = Error.of(ErrorKind.HostNotFound, "no address for {host}")
+    for name in names {
+        dnsLookup(name.text(), servers.items(), out) or err {
+            last = err
+            continue
+        }
+        if out.len() > 0 { return }
+    }
+    return error(last)
+}
+
+// Asks the servers (in turn, twice each) for the A and AAAA records of `name`.
+function dnsLookup(name: &str, servers: &[]IpAddress, out: &mut List[IpAddress]): ! {
+    var last = Error.of(ErrorKind.TimedOut, "no answer from the DNS servers for {name}")
+    for attempt in 0..2 {
+        for server in servers {
+            let target = SocketAddress { ip: server, port: 53 }
+            addAnswers(target, name, dns.TYPE_A, out) or err {
+                if err.is(ErrorKind.HostNotFound) { return error(err) }
+                last = err
+                continue
+            }
+            addAnswers(target, name, dns.TYPE_AAAA, out) or err {} // IPv4 may be all there is
+            if out.len() == 0 { return error(Error.of(ErrorKind.HostNotFound, "no address for {name}")) }
+            return
+        }
+    }
+    return error(last)
+}
+
+function addAnswers(server: SocketAddress, name: &str, kind: u16, out: &mut List[IpAddress]): ! {
+    let r = dnsExchange(server, name, kind)?
+    for rec in r.answers {
+        if rec.kind == dns.TYPE_A && rec.data.len() == 4 {
+            let d = rec.data.items()
+            out.push(IpAddress.v4(d[0], d[1], d[2], d[3]))
+        } else if rec.kind == dns.TYPE_AAAA && rec.data.len() == 16 {
+            var o: [16]u8 = [0; 16]
+            for i in 0..16 { o[i] = rec.data.at(i) }
+            out.push(IpAddress.v6(o))
+        }
+    }
+}
+
+// One question to one server: over UDP, or TCP if the answer is too big for UDP.
+function dnsExchange(server: SocketAddress, name: &str, kind: u16): Response! {
+    let id = random.nextU32() as u16
+    let query = dns.encodeQuery(id, name, kind)?
+    var socket = UdpSocket.bind(if server.ip.six { "[::]:0" } else { "0.0.0.0:0" })?
+    socket.connect(server)?
+    socket.setReadTimeout(Duration.seconds(3))
+    socket.send(query.items())?
+    var buffer: [1232]u8 = [0; 1232]
+    for {
+        let n = socket.receive(&mut buffer)?
+        let reply = dns.decodeResponse(&buffer[0..n]) or err { continue } // not a DNS answer
+        if reply.id != id { continue } // an old or forged answer
+        if reply.truncated { return dnsOverTcp(server, query.items(), id)? }
+        checkCode(&reply, name)?
+        return reply
+    }
+}
+
+function dnsOverTcp(server: SocketAddress, query: &[]u8, id: u16): Response! {
+    var conn = TcpStream.connectTo(server, Duration.seconds(3))?
+    conn.setReadTimeout(Duration.seconds(3))
+    var framed: List[u8] = List.new()
+    bytes.pushU16Be(&mut framed, query.len() as u16)
+    framed.pushAll(query)
+    io.writeAll(&mut conn, framed.items())?
+    var size: [2]u8 = [0; 2]
+    io.readExact(&mut conn, &mut size)?
+    var message: List[u8] = List.new()
+    for i in 0..bytes.u16Be(&size, 0) { message.push(0) }
+    io.readExact(&mut conn, message.itemsMut())?
+    let reply = dns.decodeResponse(message.items())?
+    if reply.id != id { return error(Error.of(ErrorKind.InvalidData, "a DNS answer to another question")) }
+    checkCode(&reply, "")?
+    return reply
+}
+
+function checkCode(reply: &Response, name: &str): ! {
+    if reply.code == dns.NAME_ERROR { return error(Error.of(ErrorKind.HostNotFound, "no such host: {name}")) }
+    if reply.code != dns.OK { return error(Error.of(ErrorKind.Other, "the DNS server could not answer (code {reply.code})")) }
+}
+
+// ---- Other records: SRV, TXT, MX ----------------------------------------------------------
+// Asked of the system's DNS servers (resolv.conf on Linux and macOS; the network settings on
+// Windows), over UDP, or TCP for a big answer.
+
+// The services of `name` ("_mongodb._tcp.cluster0.example.net"): lower priority first, and
+// more weight first within a priority. Fails with HostNotFound if there are none.
+public function lookupSrv(name: &str): List[dns.Srv]! {
+    let reply = askServers(name, dns.TYPE_SRV)?
+    var out: List[dns.Srv] = List.new()
+    for r in reply.answers {
+        if let s = dns.srvOf(r) {
+            var at: usize = 0
+            while at < out.len() && (out.at(at).priority < s.priority ||
+                (out.at(at).priority == s.priority && out.at(at).weight >= s.weight)) { at += 1 }
+            out.insert(at, s)
+        }
+    }
+    if out.len() == 0 { return error(Error.of(ErrorKind.HostNotFound, "no SRV record for {name}")) }
+    return out
+}
+
+// The TXT records of `name`, each as one text (none if it has none).
+public function lookupTxt(name: &str): List[string]! {
+    let reply = askServers(name, dns.TYPE_TXT)?
+    var out: List[string] = List.new()
+    for r in reply.answers {
+        if r.kind == dns.TYPE_TXT { out.push(dns.textOf(r)) }
+    }
+    return out
+}
+
+// The mail servers of `name` (MX records), the preferred first. Fails with HostNotFound if
+// there are none.
+public function lookupMx(name: &str): List[string]! {
+    let reply = askServers(name, dns.TYPE_MX)?
+    var order: List[u16] = List.new()
+    var out: List[string] = List.new()
+    for r in reply.answers {
+        if r.kind != dns.TYPE_MX || r.data.len() < 3 { continue }
+        let preference = bytes.u16Be(r.data.items(), 0)
+        var at: usize = 0
+        while at < order.len() && order.at(at) <= preference { at += 1 }
+        order.insert(at, preference)
+        out.insert(at, r.target.copy())
+    }
+    if out.len() == 0 { return error(Error.of(ErrorKind.HostNotFound, "no MX record for {name}")) }
+    return out
+}
+
+// One question to the system's DNS servers (in turn, twice each).
+function askServers(name: &str, kind: u16): Response! {
+    let servers = systemDnsServers()
+    var last = Error.of(ErrorKind.TimedOut, "no answer from the DNS servers for {name}")
+    for attempt in 0..2 {
+        for server in servers {
+            let reply = dnsExchange(SocketAddress { ip: server, port: 53 }, name, kind) or err {
+                if err.is(ErrorKind.HostNotFound) { return error(err) }
+                last = err
+                continue
+            }
+            return reply
+        }
+    }
+    return error(last)
+}
+
+@os("linux")
+function systemDnsServers(): List[IpAddress] { return resolvConfServers() }
+
+@os("macos")
+function systemDnsServers(): List[IpAddress] { return resolvConfServers() }
+
+function resolvConfServers(): List[IpAddress] {
+    var servers: List[IpAddress] = List.new()
+    var search: List[string] = List.new()
+    let conf = fs.readFile("/etc/resolv.conf") or err { string.new() }
+    readResolvConf(conf.text(), &mut servers, &mut search)
+    if servers.len() == 0 { servers.push(IpAddress.localhost()) }
+    return servers
+}
+
+@os("windows")
+@link("iphlpapi")
+extern "C" function GetNetworkParams(info: *mut u8, size: *mut u32): u32
+
+// The DNS servers in Windows' network settings (FIXED_INFO.DnsServerList: a list of
+// IP_ADDR_STRING { Next, IpAddress[16], IpMask[16], Context } after two 132-byte names and
+// a pointer).
+@os("windows")
+function systemDnsServers(): List[IpAddress] {
+    var out: List[IpAddress] = List.new()
+    var size: u32 = 0
+    unsafe { GetNetworkParams(0 as *mut u8, &mut size as *mut u32) }
+    var buffer: List[u8] = List.new()
+    for i in 0..size as usize + 64 { buffer.push(0) }
+    var r: u32 = 1
+    if size > 0 {
+        unsafe { r = GetNetworkParams(buffer.items().ptr() as *mut u8, &mut size as *mut u32) }
+    }
+    if r == 0 {
+        let p = sizeOf[usize]()
+        var entry = buffer.items().ptr() as usize + 264 + p
+        var count = 0
+        while entry != 0 && count < 8 {
+            var t = string.new()
+            for k in 0..16 {
+                var c: u8 = 0
+                unsafe { c = *((entry + p + k) as *const u8) }
+                if c == 0 { break }
+                t.pushByte(c)
+            }
+            if let ip = parseIp(t.bytes()) {
+                if !ip.isUnspecified() { out.push(ip) }
+            }
+            unsafe { entry = *(entry as *const usize) }
+            count += 1
+        }
+    }
+    if out.len() == 0 { out.push(IpAddress.localhost()) }
+    return out
+}

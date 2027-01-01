@@ -1,0 +1,68 @@
+// exit: 0
+// core.compress and std.zip in memory: DEFLATE at each level, gzip and zlib round trips,
+// data compressed by zlib itself (fixed and dynamic Huffman, stored), checksums, a damaged
+// stream, the output limit, and a zip archive written and read back.
+import alloc.list { List }
+import core.compress
+import core.encoding { fromHex }
+import std.zip { ZipReader, ZipWriter }
+
+function sample(): List[u8] {
+    var b: List[u8] = List.new()
+    var seed: u32 = 12345
+    for i in 0..60000 {
+        seed = seed.wrappingMul(1103515245).wrappingAdd(12345)
+        if i % 3 == 0 { b.push((seed >> 16) as u8) } else { b.push("the quick brown fox ".bytes()[i % 20]) }
+    }
+    return b
+}
+
+function same(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    return true
+}
+
+function main(): ! {
+    println("crc32 {compress.crc32(0, "123456789".bytes())} adler32 {compress.adler32(1, "Wikipedia".bytes())}")
+    let data = sample()
+    for level in [0u32, 1, 4, 6, 9] {
+        let raw = compress.deflate(data.items(), level)
+        let back = compress.inflate(raw.items())?
+        let gz = compress.gzip(data.items(), level)
+        let z = compress.zlibCompress(data.items(), level)
+        let ok = same(back.items(), data.items()) && same((compress.gunzip(gz.items())?).items(), data.items()) &&
+            same((compress.zlibDecompress(z.items())?).items(), data.items())
+        println("level {level}: round trips {ok}, smaller {raw.len() < data.len() || level == 0}")
+    }
+    // from zlib: compress("hello hello hello hello", level 9), gzip of "Bnlang\n", raw stored
+    let z = fromHex("78dacb48cdc9c957c8402701680308b1")?
+    println("zlib: {(compress.zlibDecompress(z.items())?).len()} bytes")
+    let g = fromHex("1f8b08000000000002ff73cacb49cc4be702007a2d7e2b07000000")?
+    let gt = compress.gunzip(g.items())?
+    if let t = string.fromBytes(gt) { print("gzip: {t}") }
+    let empty = compress.gzip(&[], 6)
+    println("empty: {empty.len()} bytes -> {(compress.gunzip(empty.items())?).len()}")
+    var damaged = compress.gzip(data.items(), 6)
+    damaged.set(100, damaged.items()[100] ^ 0x55)
+    compress.gunzip(damaged.items()) or err { println("damaged: {err.kind}") }
+    compress.gunzip(&[1, 2, 3]) or err { println(err.message.text()) }
+    var zeros: List[u8] = List.new()
+    for i in 0..2000000 { zeros.push(0) }
+    let bomb = compress.gzip(zeros.items(), 9)
+    println("2 MB of zeros: {bomb.len() < 3000}")
+    compress.gunzipLimit(bomb.items(), 100000) or err { println(err.message.text()) }
+    // zip
+    var w = ZipWriter.new()
+    w.addText("hello.txt", "Hello from Bnlang!\n")?
+    w.add("data/sample.bin", data.items())?
+    w.addDir("empty/")
+    w.addText("বাংলা.txt", "আমি\n")?
+    w.add("../evil", "x".bytes()) or err { println(err.message.text()) }
+    let archive = w.finish()
+    let r = ZipReader.fromBytes(archive)?
+    for e in r.entries().iter() { println("{e.name}: {e.size} bytes, method {e.method}, folder {e.isDir}") }
+    print((r.readText("hello.txt")?).text())
+    println("sample same: {same((r.read("data/sample.bin")?).items(), data.items())}")
+    r.read("nope") or err { println(err.message.text()) }
+}

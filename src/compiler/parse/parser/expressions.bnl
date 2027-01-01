@@ -1,0 +1,905 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Parsing (app.parse.parser): the functions of Parser for expressions.
+
+import alloc.list { List }
+import app.basic.utf8 { decode, view }
+import app.lex.token { Token, TokenKind, BANGLA, INTERPOLATED, isReservedKeyword }
+import app.lex.lexer { Lexer, unescape }
+import app.ast.ast {
+    Word, WORD_OR, parseFormat, Span, Range, NONE, join, namedType, newLocal, newPattern,
+    TypeKind, ExprNode, UnaryOp, Pattern, PatternKind, MatchArm, FieldInit,
+}
+import app.parse.parser { Parser, assignOp, binaryOp, parseFloat, parseInt, precedence, spanOf, store, tokenAt }
+
+implement Parser {
+    // ---- expressions ------------------------------------------------------------------------
+
+    // `or` (`অথবা`) before a handler: `value or err { ... }`, `value or { ... }`. Not a keyword:
+    // a name like any other everywhere else (`x.or(0)`).
+    function atOr(self): bool {
+        if !self.at(TokenKind.Ident) { return false }
+        let n = self.peek(0).value.text()
+        if n != "or" && n != "অথবা" { return false }
+        return self.kind(1) == TokenKind.LBrace || (self.kind(1) == TokenKind.Ident && self.kind(2) == TokenKind.LBrace)
+    }
+
+    // An expression, with handlers after it: `value or err { ... }`, `value or { ... }`.
+    public function parseExpr(mut self): u32 {
+        var e = self.parseBinary(1)
+        var isOrElse = false
+        while self.atOr() {
+            let kw = spanOf(self.advance())
+            if self.ast.recordWords { self.ast.words.push(Word { lo: kw.lo, hi: kw.hi, index: WORD_OR }) }
+            var errorVar = NONE
+            if self.at(TokenKind.Ident) {
+                let vspan = self.peekSpan()
+                errorVar = self.ast.addLocal(newLocal(self.takeName(), vspan))
+            }
+            if !self.at(TokenKind.LBrace) {
+                self.errorExpected("`{{` after `or` (`or err {{ ... }}` or `or {{ ... }}`)")
+                return self.errorExpr(kw)
+            }
+            let handler = self.parseBlock()
+            e = self.ast.addExpr(join(self.exprSpan(e), self.exprSpan(handler)), ExprNode.OrElse(e, errorVar, handler))
+            isOrElse = true
+        }
+        if isOrElse && (self.at(TokenKind.KwAs) || precedence(self.kind(0)) > 0) {
+            var found = self.describe(self.peek(0))
+            self.error(self.peekSpan(), "`or {{ ... }}` ends the expression, so {found.text()} cannot follow it")
+            self.diag.help("wrap it in parentheses: `(value or {{ ... }}) {if self.at(TokenKind.KwAs) { "as T" } else { "+ ..." }}`")
+            self.recoverToLineEnd()
+        }
+        return e
+    }
+
+    // A condition or range in `if`/`while`/`for`: `Name {` there starts the body, not a
+    // struct literal.
+    function parseExprNoStruct(mut self): u32 {
+        let saved = self.noStruct
+        self.noStruct = true
+        let e = self.parseExpr()
+        self.noStruct = saved
+        return e
+    }
+
+    function parseBinary(mut self, minPrec: i32): u32 {
+        var lhs = self.parseCast()
+        for {
+            let prec = precedence(self.kind(0))
+            if prec == 0 || prec < minPrec { return lhs }
+            let opKind = self.advance().kind
+            let rhs = self.parseBinary(prec + 1)
+            lhs = self.ast.addExpr(join(self.exprSpan(lhs), self.exprSpan(rhs)), ExprNode.Binary(binaryOp(opKind), lhs, rhs))
+
+            // `a < b < c` is almost always a mistake.
+            if prec == 3 && precedence(self.kind(0)) == 3 {
+                self.error(self.peekSpan(), "comparison operators cannot be chained")
+                self.diag.help("split it: `a < b && b < c`")
+            }
+        }
+    }
+
+    // `x as T` binds tighter than binary operators and looser than unary ones:
+    // `-x as u8` is `(-x) as u8`, and `a + b as i64` is `a + (b as i64)`.
+    function parseCast(mut self): u32 {
+        var e = self.parseUnary()
+        while self.at(TokenKind.KwAs) {
+            self.advance()
+            let t = self.parseType()
+            let span = if t != NONE { join(self.exprSpan(e), self.ast.typeExpr(t).span) } else { self.exprSpan(e) }
+            e = self.ast.addExpr(span, ExprNode.Cast(e, t))
+        }
+        return e
+    }
+
+    // `async function`
+    function asyncFunction(self): bool {
+        return self.at(TokenKind.KwAsync) && self.kind(1) == TokenKind.KwFunction
+    }
+
+    function parseUnary(mut self): u32 {
+        if self.at(TokenKind.KwAwait) { // await future; `await f()?` is `(await f())?`
+            let start = spanOf(self.advance())
+            let prefix = self.at(TokenKind.KwAwait) || self.at(TokenKind.Minus) ||
+                         self.at(TokenKind.Bang) || self.at(TokenKind.Star) || self.at(TokenKind.Amp)
+            let operand = if prefix { self.parseUnary() } else { self.postfixOn(self.parsePrimary(), true) }
+            let a = self.ast.addExpr(join(start, self.exprSpan(operand)), ExprNode.Await(operand))
+            return self.postfixOn(a, false)
+        }
+        var op = UnaryOp.Neg
+        match self.kind(0) {
+            .Minus => op = UnaryOp.Neg,
+            .Bang => op = UnaryOp.Not,
+            .Star => op = UnaryOp.Deref,
+            .Amp => op = UnaryOp.Ref,
+            _ => return self.parsePostfix(),
+        }
+        let start = spanOf(self.advance())
+        if op == UnaryOp.Ref && self.eat(TokenKind.KwMut) { op = UnaryOp.RefMut }
+        let operand = self.parseUnary()
+        return self.ast.addExpr(join(start, self.exprSpan(operand)), ExprNode.Unary(op, operand))
+    }
+
+    function parsePostfix(mut self): u32 {
+        return self.postfixOn(self.parsePrimary(), false)
+    }
+
+    // Calls, fields, indexing and `?` after `e`; `beforeQuestion`: stop at a `?` (the operand
+    // of `await`).
+    function postfixOn(mut self, e0: u32, beforeQuestion: bool): u32 {
+        var e = e0
+        for {
+            // `\n    .map(...)`
+            if self.at(TokenKind.Newline) && self.chainAhead() { self.advance() }
+            // value? : a failure (an error or null) goes to the caller
+            if self.at(TokenKind.Question) {
+                if beforeQuestion { break }
+                let q = spanOf(self.advance())
+                e = self.ast.addExpr(join(self.exprSpan(e), q), ExprNode.Try(e))
+                continue
+            }
+            if !self.at(TokenKind.LParen) && !self.at(TokenKind.Dot) && !self.at(TokenKind.LBracket) { break }
+            if self.at(TokenKind.LBracket) {
+                e = self.parseIndex(e)
+                continue
+            }
+            if self.eat(TokenKind.Dot) {
+                if !self.at(TokenKind.Ident) {
+                    self.errorExpected("a field or method name after `.`")
+                    return e
+                }
+                let nameSpan = self.peekSpan()
+                let name = self.takeName()
+                e = self.ast.addExpr(join(self.exprSpan(e), nameSpan), ExprNode.Field(e, name, nameSpan))
+                continue
+            }
+            self.advance()
+            let saved = self.allowStruct()
+            var args: List[u32] = List.new()
+            while !self.at(TokenKind.RParen) && !self.at(TokenKind.Eof) {
+                args.push(self.parseExpr())
+                if !self.eat(TokenKind.Comma) { break }
+            }
+            let close = self.peekSpan()
+            self.expect(TokenKind.RParen, "`)` or `,` in the argument list")
+            self.restore(saved)
+            let r = self.ast.list(args)
+            e = self.ast.addExpr(join(self.exprSpan(e), close), ExprNode.Call(e, r))
+        }
+        return e
+    }
+
+    // After a line break: true if the next line goes on with the expression, `.name...`
+    // (a method chain written one call per line). A line with `=>` outside brackets is a
+    // `match` arm instead (`.Red => ...`, `.Some(x) if x > 0 => ...`, `.A | .B => ...`).
+    function chainAhead(self): bool {
+        if self.kind(1) != TokenKind.Dot || self.kind(2) != TokenKind.Ident { return false }
+        var depth = 0
+        var k: usize = 3
+        for {
+            let t = self.kind(k)
+            if t == TokenKind.Eof { return true }
+            if depth == 0 && (t == TokenKind.Newline || t == TokenKind.RBrace || t == TokenKind.Comma) { return true }
+            if depth == 0 && t == TokenKind.FatArrow { return false }
+            if t == TokenKind.LParen || t == TokenKind.LBracket || t == TokenKind.LBrace { depth += 1 }
+            if t == TokenKind.RParen || t == TokenKind.RBracket || t == TokenKind.RBrace { depth -= 1 }
+            k += 1
+        }
+        return true
+    }
+
+    function parsePrimary(mut self): u32 {
+        let t = tokenAt(self.tokens, self.pos) // borrows the tokens, not the parser
+        let span = spanOf(t)
+        match t.kind {
+            .IntLit => {
+                self.advance()
+                let v = parseInt(t.value.text())
+                let digits = self.sym(t)
+                let suffix = self.ast.intern(t.suffix.text())
+                return self.ast.addExpr(span, ExprNode.IntLit(digits, suffix, v.value, v.overflow))
+            }
+            .FloatLit => {
+                self.advance()
+                let value = parseFloat(t.value.text())
+                let digits = self.sym(t)
+                let suffix = self.ast.intern(t.suffix.text())
+                return self.ast.addExpr(span, ExprNode.FloatLit(digits, suffix, value))
+            }
+            .CharLit => {
+                self.advance()
+                var text = unescape(t.value.text())
+                var cp: u32 = 0
+                if text.len() > 0 {
+                    let d = decode(text.bytes(), 0)
+                    cp = if d.ok { d.cp } else { 0xFFFD }
+                }
+                return self.ast.addExpr(span, ExprNode.CharLit(cp))
+            }
+            .KwTrue | .KwFalse => {
+                self.advance()
+                return self.ast.addExpr(span, ExprNode.BoolLit(t.kind == TokenKind.KwTrue))
+            }
+            .Ident => {
+                if self.kind(1) == TokenKind.LBrace && !self.noStruct {
+                    let tn = self.ast.addType(namedType(span, self.sym(t)))
+                    self.advance()
+                    return self.parseStructLit(tn)
+                }
+                if self.kind(1) == TokenKind.Dot && self.kind(2) == TokenKind.Ident &&
+                   self.kind(3) == TokenKind.LBrace && !self.noStruct { // geometry.Point { x: 1 }
+                    var tn = namedType(span, 0)
+                    tn.module = self.sym(t)
+                    tn.moduleSpan = span
+                    self.advance()
+                    self.advance()
+                    tn.name = self.sym(self.peek(0))
+                    tn.span = join(span, spanOf(self.advance()))
+                    return self.parseStructLit(self.ast.addType(tn))
+                }
+                self.advance()
+                return self.ast.addExpr(span, ExprNode.Name(self.sym(t)))
+            }
+            .KwSelfValue => {
+                self.advance()
+                return self.ast.addExpr(span, ExprNode.Name(self.ast.intern("self")))
+            }
+            .KwSelfType => {
+                if self.kind(1) == TokenKind.LBrace && !self.noStruct {
+                    var tn = namedType(span, 0)
+                    tn.kind = TypeKind.SelfType
+                    self.advance()
+                    return self.parseStructLit(self.ast.addType(tn))
+                }
+                self.advance()
+                // `Self.new()`
+                return self.ast.addExpr(span, ExprNode.Name(self.ast.intern("Self")))
+            }
+            .KwFunction => return self.parseClosure(),
+            .KwMove => {
+                if self.kind(1) == TokenKind.KwFunction || self.kind(1) == TokenKind.LParen { return self.parseClosure() }
+            }
+            .LParen => {
+                if self.arrowAhead() { return self.parseClosure() }
+                let saved = self.allowStruct()
+                self.advance()
+                let inner = self.parseExpr()
+                self.expect(TokenKind.RParen, "`)`")
+                self.restore(saved)
+                return inner
+            }
+            .LBrace => return self.parseBlock(),
+            .KwIf => return self.parseIf(),
+            .KwMatch => return self.parseMatch(),
+            .Dot => { // `.Red`: a variant of the enum the context expects
+                if self.kind(1) == TokenKind.Ident {
+                    self.advance()
+                    let nameSpan = self.peekSpan()
+                    let name = self.takeName()
+                    return self.ast.addExpr(join(span, nameSpan), ExprNode.Field(NONE, name, nameSpan))
+                }
+            }
+            .KwWhile => return self.parseWhile(),
+            .KwFor => return self.parseFor(),
+            .KwReturn => {
+                self.advance()
+                if !self.at(TokenKind.Newline) && !self.at(TokenKind.Semi) && !self.at(TokenKind.RBrace) &&
+                   !self.at(TokenKind.Eof) {
+                    let value = self.parseExpr()
+                    return self.ast.addExpr(join(span, self.exprSpan(value)), ExprNode.Return(value))
+                }
+                return self.ast.addExpr(span, ExprNode.Return(NONE))
+            }
+            .KwNull => {
+                self.advance()
+                return self.ast.addExpr(span, ExprNode.Null)
+            }
+            .KwBreak => {
+                self.advance()
+                return self.ast.addExpr(span, ExprNode.Break)
+            }
+            .KwContinue => {
+                self.advance()
+                return self.ast.addExpr(span, ExprNode.Continue)
+            }
+            .StringLit | .RawStringLit => {
+                self.advance()
+                if (t.flags & INTERPOLATED) != 0 { return self.parseInterpolation(t) }
+                var value: u32 = 0
+                if t.kind == TokenKind.StringLit {
+                    var text = unescape(t.value.text())
+                    value = self.ast.intern(text.text())
+                } else {
+                    value = self.sym(t)
+                }
+                return self.ast.addExpr(span, ExprNode.StrLit(value))
+            }
+            .LBracket => return self.parseArrayLit(),
+            .KwUnsafe => {
+                self.advance()
+                if !self.at(TokenKind.LBrace) {
+                    self.errorExpected("`{{` after `unsafe`")
+                    return self.errorExpr(span)
+                }
+                let b = self.parseBlock()
+                var e = self.ast.expr(b)
+                match e.node {
+                    .Block(stmts, close, isUnsafe) => e.node = ExprNode.Block(stmts, close, true),
+                    _ => {}
+                }
+                e.span = join(span, e.span)
+                self.ast.setExpr(b, e)
+                return b
+            }
+            _ => {}
+        }
+        if t.kind == TokenKind.KwAsync {
+            var found = self.describe(t)
+            self.error(span, "{found.text()} goes before `function`: `async function load() {{ ... }}`")
+            self.advance()
+            return self.errorExpr(span)
+        }
+        if isReservedKeyword(t.kind) {
+            var found = self.describe(t)
+            self.error(span, "{found.text()} is reserved for a future version of Bnlang")
+            self.advance()
+            return self.errorExpr(span)
+        }
+        self.errorExpected("an expression")
+        return self.errorExpr(span)
+    }
+
+    // match value { pattern => result   pattern if condition => result }
+    function parseMatch(mut self): u32 {
+        let start = spanOf(self.advance()) // match
+        let value = self.parseExprNoStruct()
+        if !self.at(TokenKind.LBrace) {
+            self.errorExpected("`{{` after the value to match")
+            self.recoverToLineEnd()
+            return self.errorExpr(start)
+        }
+        let saved = self.allowStruct()
+        let open = spanOf(self.advance())
+        var arms: List[MatchArm] = List.new()
+        for {
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Comma) { self.advance() }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+            let errorsBefore = self.diag.errors
+            let before = self.pos
+            let pattern = self.parsePattern()
+            var guard = NONE
+            if self.eat(TokenKind.KwIf) {
+                let savedArrow = self.noArrow
+                self.noArrow = true
+                guard = self.parseExpr()
+                self.noArrow = savedArrow
+            }
+            if !self.expect(TokenKind.FatArrow, "`=>` after the pattern") {
+                self.recoverToLineEnd()
+                if self.pos == before { self.advance() }
+                continue
+            }
+            var body = self.parseExpr()
+            if let op = assignOp(self.kind(0)) { // `.On(b) => *self = .On(b - 10)`
+                self.advance()
+                let v = self.parseExpr()
+                body = self.ast.addExpr(join(self.exprSpan(body), self.exprSpan(v)), ExprNode.Assign(op, body, v))
+            } else if self.at(TokenKind.PlusPlus) || self.at(TokenKind.MinusMinus) {
+                // `_ => count++`
+                self.noIncDec()
+            }
+            arms.push(MatchArm { pattern, guard, body })
+            if !self.at(TokenKind.Newline) && !self.at(TokenKind.Comma) && !self.at(TokenKind.RBrace) &&
+               !self.at(TokenKind.Eof) {
+                if self.diag.errors == errorsBefore {
+                    self.errorExpected("a line break or `,` after the match arm")
+                }
+                self.recoverToLineEnd()
+            }
+        }
+        let close = self.peekSpan()
+        if !self.eat(TokenKind.RBrace) {
+            self.error(open, "unclosed `{{`")
+            self.diag.label("this `match` is never closed")
+            self.diag.help("add a `}}`")
+        }
+        let r = store(&mut self.ast.arms, arms)
+        self.restore(saved)
+        return self.ast.addExpr(join(start, close), ExprNode.Match(value, r))
+    }
+
+    function parsePattern(mut self): u32 {
+        let first = self.parsePatternAlt()
+        if !self.at(TokenKind.Pipe) { return first }
+        var alts: List[u32] = List.new()
+        alts.push(first)
+        var last = first
+        while self.eat(TokenKind.Pipe) {
+            last = self.parsePatternAlt()
+            alts.push(last)
+        }
+        var p = newPattern(PatternKind.Or, join(self.ast.pattern(first).span, self.ast.pattern(last).span))
+        p.args = self.ast.list(alts)
+        return self.ast.addPattern(p)
+    }
+
+    // A literal (maybe negative) or a constant's name.
+    function parsePatternValue(mut self): u32 {
+        let t = tokenAt(self.tokens, self.pos) // borrows the tokens, not the parser
+        if t.kind == TokenKind.Minus {
+            self.advance()
+            let inner = self.parsePrimary()
+            return self.ast.addExpr(join(spanOf(t), self.exprSpan(inner)), ExprNode.Unary(UnaryOp.Neg, inner))
+        }
+        return match t.kind {
+            .IntLit | .FloatLit | .CharLit | .StringLit | .RawStringLit | .KwTrue | .KwFalse | .KwNull | .Ident => self.parsePrimary(),
+            _ => {
+                self.errorExpected("a pattern")
+                self.errorExpr(spanOf(t))
+            }
+        }
+    }
+
+    // After `.`: Name or Name(p, q).
+    function variantRest(mut self, p: &mut Pattern, start: Span) {
+        if !self.at(TokenKind.Ident) {
+            self.errorExpected("a variant name after `.`")
+            return
+        }
+        p.kind = PatternKind.Variant
+        p.nameSpan = self.peekSpan()
+        p.name = self.takeName()
+        if self.eat(TokenKind.LParen) {
+            p.hasParens = true
+            var args: List[u32] = List.new()
+            while !self.at(TokenKind.RParen) && !self.at(TokenKind.Eof) && !self.at(TokenKind.Newline) {
+                args.push(self.parsePattern())
+                if !self.eat(TokenKind.Comma) { break }
+            }
+            self.expect(TokenKind.RParen, "`)` or `,` in the pattern")
+            p.args = self.ast.list(args)
+        }
+        p.span = join(start, self.prevSpan())
+    }
+
+    function parsePatternAlt(mut self): u32 {
+        let t = tokenAt(self.tokens, self.pos) // borrows the tokens, not the parser
+        let start = spanOf(t)
+        var p = newPattern(PatternKind.Wild, start)
+
+        if t.kind == TokenKind.Dot { // .Circle(r)
+            self.advance()
+            self.variantRest(&mut p, start)
+            return self.ast.addPattern(p)
+        }
+        if (t.kind == TokenKind.Ident || t.kind == TokenKind.KwSelfType) && self.kind(1) == TokenKind.Dot {
+            // Shape.Circle(r), Self.Empty
+            var tn = namedType(start, 0)
+            if t.kind == TokenKind.KwSelfType {
+                tn.kind = TypeKind.SelfType
+            } else {
+                tn.name = self.sym(t)
+            }
+            p.typeName = self.ast.addType(tn)
+            self.advance()
+            self.advance() // .
+            self.variantRest(&mut p, start)
+            return self.ast.addPattern(p)
+        }
+        if t.kind == TokenKind.Ident && t.value.text() == "_" {
+            self.advance()
+            return self.ast.addPattern(p)
+        }
+        let isName = t.kind == TokenKind.Ident
+        let lo = self.parsePatternValue()
+        p.lo = lo
+        p.span = self.exprSpan(lo)
+        if self.at(TokenKind.DotDot) || self.at(TokenKind.DotDotEq) {
+            p.kind = PatternKind.Range
+            p.inclusive = self.advance().kind == TokenKind.DotDotEq
+            p.hi = self.parsePatternValue()
+            p.span = join(self.exprSpan(lo), self.exprSpan(p.hi))
+            return self.ast.addPattern(p)
+        }
+        if isName {
+            p.kind = PatternKind.Bind
+            p.local = self.ast.addLocal(newLocal(self.sym(t), start))
+            return self.ast.addPattern(p)
+        }
+        let isError = match self.ast.expr(lo).node {
+            .Error => true,
+            _ => false,
+        }
+        p.kind = if isError { PatternKind.Wild } else { PatternKind.Literal }
+        if isError && !self.at(TokenKind.FatArrow) && !self.at(TokenKind.Eof) { self.advance() }
+        return self.ast.addPattern(p)
+    }
+
+    function parseIf(mut self): u32 {
+        let start = spanOf(self.advance()) // if
+        var bind = NONE
+        if self.at(TokenKind.KwLet) { // if let name = value
+            let bangla = (self.peek(0).flags & BANGLA) != 0
+            self.advance()
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a name after `if let`")
+                self.recoverToLineEnd()
+                return self.errorExpr(start)
+            }
+            let vspan = self.peekSpan()
+            var v = newLocal(self.takeName(), vspan)
+            v.bangla = bangla
+            bind = self.ast.addLocal(v)
+            self.expect(TokenKind.Eq, "`=` after the name (`if let x = value`)")
+        }
+        let cond = self.parseExprNoStruct()
+        if !self.at(TokenKind.LBrace) {
+            self.errorExpected("`{{` after the `if` condition")
+            self.recoverToLineEnd()
+            return self.errorExpr(start)
+        }
+        let thenBlock = self.parseBlock()
+        var elseBranch = NONE
+
+        // Allow `else` on the line after `}`.
+        var k: usize = 0
+        while self.kind(k) == TokenKind.Newline { k += 1 }
+        if self.kind(k) == TokenKind.KwElse {
+            while self.at(TokenKind.Newline) { self.advance() }
+            self.advance() // else
+            if self.at(TokenKind.KwIf) {
+                elseBranch = self.parseIf()
+            } else if self.at(TokenKind.LBrace) {
+                elseBranch = self.parseBlock()
+            } else {
+                self.errorExpected("`{{` or `if` after `else`")
+            }
+        }
+        let end = if elseBranch != NONE { self.exprSpan(elseBranch) } else { self.exprSpan(thenBlock) }
+        return self.ast.addExpr(join(start, end), ExprNode.If(bind, cond, thenBlock, elseBranch))
+    }
+
+    // Point { x: 1, y }   (fields separated by `,` or line breaks)
+    function parseStructLit(mut self, typeName: u32): u32 {
+        let saved = self.allowStruct()
+        self.advance() // {
+        var fields: List[FieldInit] = List.new()
+        for {
+            // `;` too: recovery stops at it, and a field cannot start there (no endless loop).
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Comma) || self.at(TokenKind.Semi) { self.advance() }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.Eof) { break }
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a field name")
+                self.recoverToLineEnd()
+                continue
+            }
+            let fspan = self.peekSpan()
+            let name = self.takeName()
+            var value = NONE
+            if self.eat(TokenKind.Colon) {
+                value = self.parseExpr()
+            } else { // shorthand `Point { x }` means `Point { x: x }`
+                value = self.ast.addExpr(fspan, ExprNode.Name(name))
+            }
+            fields.push(FieldInit { name, span: fspan, value })
+            if !self.at(TokenKind.Comma) && !self.at(TokenKind.Newline) && !self.at(TokenKind.RBrace) {
+                self.errorExpected("`,` or `}}` after the field value")
+                self.recoverToLineEnd()
+            }
+        }
+        let close = self.peekSpan()
+        self.expect(TokenKind.RBrace, "`}}` to end the struct value")
+        let r = store(&mut self.ast.fieldInits, fields)
+        self.restore(saved)
+        return self.ast.addExpr(join(self.ast.typeExpr(typeName).span, close), ExprNode.StructLit(typeName, r))
+    }
+
+    // [a, b, c]  or  [value; count]
+    function parseArrayLit(mut self): u32 {
+        let saved = self.allowStruct()
+        let open = spanOf(self.advance()) // [
+        var elems: List[u32] = List.new()
+        var repeatValue = NONE
+        var repeatCount = NONE
+        if self.at(TokenKind.Colon) && self.kind(1) == TokenKind.RBracket { // [:]: an empty map
+            self.advance()
+            let close = self.peekSpan()
+            self.advance()
+            self.restore(saved)
+            return self.ast.addExpr(join(open, close), ExprNode.MapLit(self.ast.list(elems)))
+        }
+        if !self.at(TokenKind.RBracket) {
+            let first = self.parseExpr()
+            if self.eat(TokenKind.Colon) { // ["a": 1, ...]: a map
+                elems.push(first)
+                elems.push(self.parseExpr())
+                while self.eat(TokenKind.Comma) {
+                    while self.at(TokenKind.Newline) { self.advance() }
+                    if self.at(TokenKind.RBracket) { break } // trailing comma
+                    elems.push(self.parseExpr())
+                    self.expect(TokenKind.Colon, "`:` between a key and its value")
+                    elems.push(self.parseExpr())
+                }
+                let close = self.peekSpan()
+                self.expect(TokenKind.RBracket, "`,` or `]` in the map")
+                self.restore(saved)
+                return self.ast.addExpr(join(open, close), ExprNode.MapLit(self.ast.list(elems)))
+            }
+            if self.eat(TokenKind.Semi) {
+                repeatValue = first
+                repeatCount = self.parseExpr()
+            } else {
+                elems.push(first)
+                while self.eat(TokenKind.Comma) {
+                    if self.at(TokenKind.RBracket) { break } // trailing comma
+                    elems.push(self.parseExpr())
+                }
+            }
+        }
+        let close = self.peekSpan()
+        self.expect(TokenKind.RBracket, "`,` or `]` in the array")
+        let r = self.ast.list(elems)
+        self.restore(saved)
+        return self.ast.addExpr(join(open, close), ExprNode.ArrayLit(r, repeatValue, repeatCount))
+    }
+
+    // base[i], base[lo..hi], base[lo..=hi], base[..hi], base[lo..], base[..]
+    function parseIndex(mut self, base: u32): u32 {
+        let saved = self.allowStruct()
+        self.advance() // [
+        var first = NONE
+        var index = NONE
+        var isRange = false
+        var inclusive = false
+        var lo = NONE
+        var hi = NONE
+        var more: List[u32] = List.new()
+        if !self.at(TokenKind.DotDot) && !self.at(TokenKind.DotDotEq) { first = self.parseExpr() }
+        if self.at(TokenKind.DotDot) || self.at(TokenKind.DotDotEq) {
+            isRange = true
+            inclusive = self.advance().kind == TokenKind.DotDotEq
+            lo = first
+            if !self.at(TokenKind.RBracket) { hi = self.parseExpr() }
+            if inclusive && hi == NONE { self.errorExpected("the end of the range after `..=`") }
+        } else {
+            index = first
+            while self.eat(TokenKind.Comma) { // f[A, B](...): type arguments
+                if self.at(TokenKind.RBracket) { break }
+                more.push(self.parseExpr())
+            }
+        }
+        let close = self.peekSpan()
+        self.expect(TokenKind.RBracket, "`]`")
+        let r = self.ast.list(more)
+        self.restore(saved)
+        return self.ast.addExpr(join(self.exprSpan(base), close), ExprNode.Index(base, index, isRange, inclusive, lo, hi, r))
+    }
+
+    function parseLoopBody(mut self, after: &str): u32 {
+        if self.at(TokenKind.LBrace) { return self.parseBlock() }
+        self.errorExpected(after)
+        self.recoverToLineEnd()
+        return NONE
+    }
+
+    // Splits "a {x} b" into text pieces and values. The lexer has checked the braces; each
+    // value is lexed and parsed from its place in the file, so messages point into the string.
+    function parseInterpolation(mut self, t: &Token): u32 {
+        let raw = t.value.bytes()
+        let body = (t.lo + 1 - self.base) as usize // the first byte after `"`, in the file
+        var parts: List[u32] = List.new()
+        var piece = string.new() // raw text (escapes not yet decoded)
+        var pieceLo: usize = 0
+        var i: usize = 0
+        while i < raw.len() {
+            let c = raw[i]
+            if piece.len() == 0 { pieceLo = i }
+            if c == '\\' as u8 { // keep escapes whole: a unicode escape has braces
+                var j = i + 2
+                if i + 1 < raw.len() && raw[i + 1] == 'u' as u8 && j < raw.len() && raw[j] == '{' as u8 {
+                    while j < raw.len() && raw[j] != '}' as u8 { j += 1 }
+                    if j < raw.len() { j += 1 }
+                }
+                if j > raw.len() { j = raw.len() }
+                piece.push(view(&raw[i..j]))
+                i = j
+                continue
+            }
+            if (c == '{' as u8 || c == '}' as u8) && i + 1 < raw.len() && raw[i + 1] == c {
+                piece.push(view(&raw[i..i + 2])) // `{{` stays for unescape
+                i += 2
+                continue
+            }
+            if c != '{' as u8 {
+                piece.pushByte(c)
+                i += 1
+                continue
+            }
+            // A value: up to the matching `}` (skipping nested braces and strings).
+            let lo = i + 1
+            var j = lo
+            var depth = 1
+            while j < raw.len() {
+                let d = raw[j]
+                if d == '"' as u8 {
+                    j += 1
+                    while j < raw.len() && raw[j] != '"' as u8 {
+                        if raw[j] == '\\' as u8 { j += 1 }
+                        j += 1
+                    }
+                } else if d == '{' as u8 {
+                    depth += 1
+                } else if d == '}' as u8 {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                j += 1
+            }
+            if j >= raw.len() || j == lo { // not closed or empty: reported by the lexer
+                piece.push(view(&raw[i..]))
+                break
+            }
+            self.flushPiece(&mut piece, &mut parts, body, pieceLo, i)
+            // "{x:>8}": a format after the last `:` outside brackets and strings
+            var end = j
+            var format: u64 = 0
+            var hasFormat = false
+            var level = 0
+            var k = lo
+            var colon = j
+            while k < j {
+                let d = raw[k]
+                if d == '"' as u8 {
+                    k += 1
+                    while k < j && raw[k] != '"' as u8 {
+                        if raw[k] == '\\' as u8 { k += 1 }
+                        k += 1
+                    }
+                } else if d == '(' as u8 || d == '[' as u8 || d == '{' as u8 {
+                    level += 1
+                } else if d == ')' as u8 || d == ']' as u8 || d == '}' as u8 {
+                    level -= 1
+                } else if d == ':' as u8 && level == 0 {
+                    colon = k
+                }
+                k += 1
+            }
+            if colon < j {
+                if let f = parseFormat(&raw[colon + 1..j]) {
+                    format = f
+                    hasFormat = true
+                    end = colon
+                }
+            }
+            var sub = Lexer.new(&self.src[body + lo..body + end], self.base + (body + lo) as u32, self.diag, self.keywords)
+            var tokens = sub.tokenize()
+            var p = Parser.new(tokens.items(), self.src, self.base, self.ast, self.diag, self.keywords)
+            p.inString = true
+            p.outerTypeParams = self.outerTypeParams
+            var value = p.parseExpr()
+            while p.at(TokenKind.Newline) { p.advance() } // the end of the value ends a "line"
+            if !p.at(TokenKind.Eof) {
+                p.errorExpected("`}}` after the value in the string")
+                value = self.errorExpr(self.exprSpan(value))
+            }
+            parts.push(value)
+            if hasFormat { self.ast.formats.set(value, format) }
+            i = j + 1
+        }
+        self.flushPiece(&mut piece, &mut parts, body, pieceLo, raw.len())
+        let r = self.ast.list(parts)
+        return self.ast.addExpr(spanOf(t), ExprNode.Interp(r))
+    }
+
+    function flushPiece(mut self, piece: &mut string, parts: &mut List[u32], body: usize, lo: usize, end: usize) {
+        if piece.len() == 0 { return }
+        let span = Span { lo: self.base + (body + lo) as u32, hi: self.base + (body + end) as u32 }
+        var text = unescape(piece.text())
+        let value = self.ast.intern(text.text())
+        parts.push(self.ast.addExpr(span, ExprNode.StrLit(value)))
+        piece.clear()
+    }
+
+    // for { }  ·  for x in a..b { }  (also ..=)  ·  for x in items { }  ·  for i, x in items { }
+    // ·  for (x in a..b) { }
+    function parseFor(mut self): u32 {
+        let start = spanOf(self.advance()) // for
+        if self.at(TokenKind.LParen) && (self.kind(1) == TokenKind.KwVar || self.kind(1) == TokenKind.KwLet ||
+                                         self.kind(1) == TokenKind.Semi) {
+            return self.noForSteps(start)
+        }
+        var local = NONE
+        var indexVar = NONE
+        var first = NONE
+        var end = NONE
+        var inclusive = false
+
+        if !self.at(TokenKind.LBrace) {
+            let paren = self.at(TokenKind.LParen) && self.kind(1) == TokenKind.Ident && self.kind(2) == TokenKind.KwIn
+            if paren { self.advance() }
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a loop variable name or `{{`")
+                self.recoverToLineEnd()
+                return self.errorExpr(start)
+            }
+            var vspan = self.peekSpan()
+            var v = newLocal(self.takeName(), vspan)
+            v.isLoop = true
+            local = self.ast.addLocal(v)
+            if self.at(TokenKind.Comma) && self.kind(1) == TokenKind.Ident { // for i, x in items
+                self.advance()
+                indexVar = local
+                vspan = self.peekSpan()
+                var x = newLocal(self.takeName(), vspan)
+                x.isLoop = true
+                local = self.ast.addLocal(x)
+            }
+            if !self.expect(TokenKind.KwIn, "`in` after the loop variable") {
+                self.recoverToLineEnd()
+                return self.errorExpr(start)
+            }
+            first = self.parseExprNoStruct()
+            if self.at(TokenKind.DotDot) || self.at(TokenKind.DotDotEq) {
+                inclusive = self.advance().kind == TokenKind.DotDotEq
+                end = self.parseExprNoStruct()
+                if indexVar != NONE {
+                    self.error(self.ast.local(indexVar).span, "a range has no positions: use one name, `for x in a..b`")
+                }
+            } // else `for x in items`: an array, slice, list or iterator
+            if paren { self.expect(TokenKind.RParen, "`)` after the range") }
+        }
+        let body = self.parseLoopBody("`{{` to start the loop body")
+        if body == NONE { return self.errorExpr(start) }
+        return self.ast.addExpr(join(start, self.exprSpan(body)), ExprNode.For(local, first, end, inclusive, body, indexVar))
+    }
+
+    // `for (var i = 0; i < n; i++)`: not a loop of this language; reported once, with its body.
+    function noForSteps(mut self, start: Span): u32 {
+        self.error(start, "a `for` loop goes over a range or items")
+        self.diag.help("write `for i in 0..n {{ ... }}`, or a `while` with the step at the end of its body")
+        var depth = 0
+        for {
+            if self.at(TokenKind.Eof) { break }
+            if self.at(TokenKind.LParen) { depth += 1 }
+            if self.at(TokenKind.RParen) {
+                depth -= 1
+                if depth == 0 {
+                    self.advance()
+                    break
+                }
+            }
+            self.advance()
+        }
+        if self.at(TokenKind.LBrace) { self.parseBlock() }
+        return self.errorExpr(start)
+    }
+
+    function parseWhile(mut self): u32 {
+        let start = spanOf(self.advance()) // while
+        var bind = NONE
+        if self.at(TokenKind.KwLet) { // while let name = value
+            let bangla = (self.peek(0).flags & BANGLA) != 0
+            self.advance()
+            if !self.at(TokenKind.Ident) {
+                self.errorExpected("a name after `while let`")
+                self.recoverToLineEnd()
+                return self.errorExpr(start)
+            }
+            let vspan = self.peekSpan()
+            var v = newLocal(self.takeName(), vspan)
+            v.bangla = bangla
+            bind = self.ast.addLocal(v)
+            self.expect(TokenKind.Eq, "`=` after the name (`while let x = value`)")
+        }
+        let cond = self.parseExprNoStruct()
+        if !self.at(TokenKind.LBrace) {
+            self.errorExpected("`{{` after the `while` condition")
+            self.recoverToLineEnd()
+            return self.errorExpr(start)
+        }
+        let body = self.parseBlock()
+        return self.ast.addExpr(join(start, self.exprSpan(body)), ExprNode.While(cond, body, bind))
+    }
+}

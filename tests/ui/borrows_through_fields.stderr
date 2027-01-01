@@ -1,0 +1,19 @@
+error: cannot borrow `self.r` as mutable, because it is already borrowed
+ --> tests/ui/borrows_through_fields.bnl:9:9
+  |
+8 |         let first = &self.r.items()[0]
+  |                      ------ `self.r` is borrowed here
+9 |         self.r.clear()            // frees what `first` points to
+  |         ^^^^^^ borrowed as mutable here
+  = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+error: cannot borrow `h.r` as mutable, because it is already borrowed
+  --> tests/ui/borrows_through_fields.bnl:22:5
+   |
+21 |     let first = &h.r.items()[0]
+   |                  --- `h.r` is borrowed here
+22 |     h.r.push(2)                   // may move the items
+   |     ^^^ borrowed as mutable here
+   = note: the borrow is still used later; a borrow lasts until the last use of the reference made from it
+
+bnl0: 2 errors

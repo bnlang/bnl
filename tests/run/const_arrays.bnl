@@ -1,0 +1,29 @@
+// exit: 42
+// Constants can be arrays (also nested and `[value; count]`) and text; an array constant
+// is stored once in read-only memory, and indexing or borrowing it reads from there.
+
+const PRIMES: [5]u32 = [2, 3, 5, 7, 11]
+const NAMES: [3]&str = ["zero", "one", "দুই"]
+const GREETING = "hello"
+const GRID: [2][3]u8 = [[1, 2, 3], [4, 5, 6]]
+const SEVENS: [4]i64 = [7; 4]
+const TWICE: [2][5]u32 = [PRIMES, PRIMES]
+const LIMIT = 3
+const MIXED: [3]i32 = [LIMIT, LIMIT * 2, -1 as i32]
+
+function sum(items: &[]u32): u32 {
+    var s: u32 = 0
+    for x in items { s += x }
+    return s
+}
+
+function main(): i32 {
+    var i = 2
+    println("{NAMES[i]} {GREETING} {GREETING.len()} {GRID[1][i]} {SEVENS[3]} {TWICE[1][4]}")
+    for n in NAMES { print("{n} ") }
+    println("")
+    let copy = PRIMES          // a copy of the constant
+    var total = sum(&PRIMES) + copy[0]
+    total += MIXED[0] as u32 + MIXED[1] as u32
+    return total as i32 + MIXED[2] + 4    // 39 - 1 + 4
+}

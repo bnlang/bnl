@@ -1,0 +1,170 @@
+error: cannot find `n` here
+  --> tests/ui/name_errors.bnl:11:19
+   |
+11 | const LEAK: i32 = n // `n` of main is not visible here, though main uses LEAK first
+   |                   ^
+   = help: declare it first, e.g. `let n = ...`
+
+error: cannot find `missing` here
+  --> tests/ui/name_errors.bnl:16:13
+   |
+16 |     let a = missing
+   |             ^^^^^^^
+   = help: declare it first, e.g. `let missing = ...`
+
+error: `Point` is a type, not a value
+  --> tests/ui/name_errors.bnl:17:13
+   |
+17 |     let b = Point
+   |             ^^^^^
+   = help: create a value with `Point { ... }` or call one of its functions, e.g. `Point.new(...)`
+
+error: `Shape` is an interface, not a value
+  --> tests/ui/name_errors.bnl:18:13
+   |
+18 |     let c = Shape
+   |             ^^^^^
+
+error: enum `Color` has no variant `Blue`
+  --> tests/ui/name_errors.bnl:20:19
+   |
+20 |     let e = Color.Blue
+   |                   ^^^^
+   = help: its variants are: `.Red`, `.Green`
+
+error: `Point` has no function `origin`
+  --> tests/ui/name_errors.bnl:21:19
+   |
+21 |     let f = Point.origin
+   |                   ^^^^^^
+
+error: cannot find function `nothing`
+  --> tests/ui/name_errors.bnl:22:5
+   |
+22 |     nothing(1)
+   |     ^^^^^^^
+
+error: `Point` is a struct, not a function
+  --> tests/ui/name_errors.bnl:23:5
+   |
+23 |     Point(1, 2)
+   |     ^^^^^
+   = help: create a value with `Point { x, y }`
+
+error: `Color` is an enum, not a function
+  --> tests/ui/name_errors.bnl:24:5
+   |
+24 |     Color(1)
+   |     ^^^^^
+   = help: build a value with one of its variants: `.Red`, `.Green`
+
+error: only functions can be called, but this is an integer
+  --> tests/ui/name_errors.bnl:26:5
+   |
+26 |     n()
+   |     ^
+
+error: `LIMIT` is a constant, not a function
+  --> tests/ui/name_errors.bnl:27:5
+   |
+27 |     LIMIT()
+   |     ^^^^^
+
+error: only functions can be called, but this is an integer
+  --> tests/ui/name_errors.bnl:28:6
+   |
+28 |     (n)(2)
+   |      ^
+
+error: `Point` has no function `make`
+  --> tests/ui/name_errors.bnl:29:11
+   |
+29 |     Point.make()
+   |           ^^^^
+
+error: unknown type `Unknown`
+  --> tests/ui/name_errors.bnl:30:12
+   |
+30 |     let g: Unknown = 1
+   |            ^^^^^^^
+   = help: available types: int uint i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize byte float f32 f64 bool char, and structs defined in this file
+
+error: `Shape` is an interface, not a type
+  --> tests/ui/name_errors.bnl:31:12
+   |
+31 |     let h: Shape = 1
+   |            ^^^^^
+   = help: use a type parameter with it as a bound: `function f[T: Shape](x: T)`
+
+error: `i32` takes no type arguments
+  --> tests/ui/name_errors.bnl:32:12
+   |
+32 |     let i: i32[u8] = 1
+   |            ^^^^^^^
+
+error: `self` can only be used in methods that take `self`
+  --> tests/ui/name_errors.bnl:33:13
+   |
+33 |     let j = self
+   |             ^^^^
+
+error: `y` is not named in the first alternative of `|`
+  --> tests/ui/name_errors.bnl:35:13
+   |
+35 |         x | y => { }
+   |             ^
+   = help: every alternative must name the same variables
+
+error: `x` is not named in this alternative
+  --> tests/ui/name_errors.bnl:35:13
+   |
+35 |         x | y => { }
+   |             ^
+   = help: every alternative of `|` must name the same variables
+
+error: text patterns are not supported yet
+  --> tests/ui/name_errors.bnl:37:9
+   |
+37 |         "text" => { }
+   |         ^^^^^^
+
+error: float patterns are not allowed
+  --> tests/ui/name_errors.bnl:38:9
+   |
+38 |         1.5 => { }
+   |         ^^^
+   = help: compare floats with `if` instead
+
+error: a constant cannot use the variable `n`
+  --> tests/ui/name_errors.bnl:42:18
+   |
+42 |     const SIZE = n + 1
+   |                  ^
+   = help: constants are computed while compiling; use `let` for values computed while the program runs
+
+error: a constant's value must be computable while compiling
+  --> tests/ui/name_errors.bnl:43:17
+   |
+43 |     const BAD = ping()
+   |                 ^^^^^^
+   = help: use numbers, `true`/`false`, characters, text, arrays of these, other constants, operators and `as`; use `let` for other values
+
+error: type parameter `T` is defined more than once
+  --> tests/ui/name_errors.bnl:46:17
+   |
+46 | function max[T, T](a: T, b: T) { }
+   |                 ^
+
+error: `self` can only be used in methods, inside a `struct`
+  --> tests/ui/name_errors.bnl:48:19
+   |
+48 | function withSelf(self) { }
+   |                   ^^^^
+
+error: `Self` can only be used inside a `struct`
+  --> tests/ui/name_errors.bnl:50:17
+   |
+50 | function bad(): Self { }
+   |                 ^^^^
+
+bnl0: 26 errors

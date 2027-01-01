@@ -1,0 +1,6 @@
+echo: 100 of 100
+http: 30 of 30
+json: 200 name বাংলা
+output: hello 0
+exit code 3
+sum 2999997

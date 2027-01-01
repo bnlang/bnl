@@ -1,0 +1,433 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (app.types.check): the functions of Checker for places, calls, function
+// values and closures.
+
+import alloc.list { List }
+import app.basic.take { replace }
+import app.ast.ast { NONE, Range, SelfKind, UnaryOp, CLOSURE_ARROW }
+import app.types.types { Kind, ERROR, UNIT }
+import app.types.check { Checker, CAPTURE_MOVE, CAPTURE_MUT }
+
+implement Checker {
+    // ---- places (things that can be assigned or borrowed) ------------------------------------
+
+    public function isPlace(self, e: u32): bool {
+        match self.ast.expr(e).node {
+            .Field(base, name, nameSpan) => {
+                if base == NONE { return false }
+                return match self.hir.exprs.at(e as usize) {
+                    .Variant(_) => false,
+                    .Const(c) => self.ast.consts.at(c as usize).isStatic, // `config.COUNT`
+                    _ => true,
+                }
+            }
+            .Name(_) | .Index(_, _, _, _, _, _, _) => return true,
+            .Unary(op, operand) => return op == UnaryOp.Deref,
+            _ => return false,
+        }
+    }
+
+    // Whether place `e` is inside something borrowed, so its parts cannot be moved out:
+    // 0 no, 1 through a `&` (or an element), 2 through a `&mut`.
+    function borrowedPlace(mut self, e: u32): u8 {
+        match self.ast.expr(e).node {
+            .Field(base, name, nameSpan) => {
+                if base == NONE || !self.isPlace(e) { return 0 }
+                let bt = self.resolve(self.exprTypes.at(base as usize))
+                if bt != NONE && self.kind(bt) == Kind.Ref { return if self.isMut(bt) { 2 } else { 1 } }
+                return if self.isPlace(base) { self.borrowedPlace(base) } else { 0 }
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                let bt = self.resolve(self.exprTypes.at(base as usize))
+                if bt != NONE && self.kind(bt) == Kind.Ref && self.isMut(bt) { return 2 }
+                return 1
+            }
+            .Unary(op, operand) => {
+                if op != UnaryOp.Deref { return 0 }
+                let ot = self.resolve(self.exprTypes.at(operand as usize))
+                if ot != NONE && self.kind(ot) == Kind.Ref { return if self.isMut(ot) { 2 } else { 1 } }
+                return 0 // a raw pointer: taking the value out is the code's business (unsafe)
+            }
+            _ => return 0,
+        }
+    }
+
+    public function placeText(self, e: u32): string {
+        match self.ast.expr(e).node {
+            .Name(name) => return string.from(self.ast.str(name)),
+            .Field(base, name, nameSpan) => {
+                var out = if base != NONE { self.placeText(base) } else { string.new() }
+                out.push(".")
+                out.push(self.ast.str(name))
+                return out
+            }
+            .Unary(op, operand) => {
+                var inner = self.placeText(operand)
+                let out = "*{inner.text()}"
+                return out
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                var out = self.placeText(base)
+                out.push("[...]")
+                return out
+            }
+            _ => return string.from("..."),
+        }
+    }
+
+    function report(mut self, target: u32, what: &str, label: &str, note: &str, help: &str) {
+        self.error(self.span(target), what)
+        self.label(label)
+        if note.len() > 0 { self.note(note) }
+        if help.len() > 0 { self.help(help) }
+    }
+
+    // Reports an error unless `target` may be changed. `what` starts the message.
+    public function checkMutablePlace(mut self, target: u32, what: &str, note: &str): bool {
+        match self.ast.expr(target).node {
+            .Name(name) => {
+                let n = self.ast.str(name)
+                match self.hir.exprs.at(target as usize) {
+                    .Const(c) => {
+                        // (using it is unsafe)
+                        if self.ast.consts.at(c as usize).isStatic { return true }
+                        self.report(target, what, "`{n}` is a constant", note, "")
+                        return false
+                    }
+                    .Local(v) => {
+                        let lv = self.ast.local(v)
+                        if lv.isMutable {
+                            self.noteMutCapture(v)
+                            return true
+                        }
+                        let varKw = if lv.bangla { "চলক " } else { "var " }
+                        if n == "self" && lv.isParam {
+                            self.report(target, what, "`self` itself cannot be replaced", note, "")
+                        } else if lv.isParam {
+                            self.report(target, what, "parameters cannot be changed", note, "copy it into a variable first: `{varKw}{n} = {n}`")
+                        } else if lv.isLoop {
+                            self.report(target, what, "loop variables cannot be changed", note, "copy it into a variable first: `{varKw}j = {n}`")
+                        } else {
+                            self.report(target, what, "`{n}` was declared with `{if lv.bangla { "ধরি" } else { "let" }}`", note,
+                                        "declare it with `{varKw}{n} = ...` to make it changeable")
+                        }
+                        return false
+                    }
+                    _ => return false,
+                }
+            }
+            .Field(base, name, nameSpan) => {
+                match self.hir.exprs.at(target as usize) {
+                    .Const(c) => { // `config.SIZE`, `config.COUNT`
+                        if self.ast.consts.at(c as usize).isStatic { return true }
+                        self.report(target, what, "`{self.ast.str(name)}` is a constant", note, "")
+                        return false
+                    }
+                    _ => {}
+                }
+                let bt0 = self.exprTypes.at(base as usize)
+                if bt0 == NONE { return false }
+                let bt = self.resolve(bt0)
+                if self.types.isError(bt) { return false }
+                if self.kind(bt) == Kind.Ref {
+                    if self.isMut(bt) { return true }
+                    let isSelf = match self.ast.expr(base).node {
+                        .Name(bn) => self.ast.str(bn) == "self",
+                        _ => false,
+                    }
+                    var p = self.placeText(base)
+                    self.report(target, what, "`{p.text()}` is a `&` reference, which is read-only", note,
+                                if isSelf { "change the method to take `mut self`" } else { "use a `&mut` reference to change it" })
+                    return false
+                }
+                if self.isPlace(base) { return self.checkMutablePlace(base, what, note) }
+                self.report(target, what, "this is a temporary value", note, "")
+                return false
+            }
+            .Unary(op, operand) => {
+                let t0 = self.exprTypes.at(operand as usize)
+                if t0 == NONE { return false }
+                let t = self.resolve(t0)
+                if self.types.isError(t) { return false }
+                if (self.kind(t) == Kind.Ref || self.kind(t) == Kind.Ptr) && self.isMut(t) { return true }
+                var p = self.placeText(operand)
+                if self.kind(t) == Kind.Ptr {
+                    self.report(target, what, "`{p.text()}` is a `*const` pointer, which is read-only", note, "use a `*mut` pointer to change it")
+                } else {
+                    self.report(target, what, "`{p.text()}` is a `&` reference, which is read-only", note, "use a `&mut` reference to change it")
+                }
+                return false
+            }
+            .Index(base, index, isRange, inclusive, lo, hi, more) => return self.checkMutableIndex(target, base, what, note),
+            _ => return false,
+        }
+    }
+
+    // ---- calls -------------------------------------------------------------------------------
+
+    function checkCall(mut self, e: u32, callee: u32, args: Range, expected: u32): u32 {
+        match self.ast.expr(callee).node {
+            .Field(base, name, nameSpan) => return self.checkMethodCall(e, callee, base, name, nameSpan, args, expected),
+            .Index(base, index, isRange, inclusive, lo, hi, more) => {
+                // `max[i32](a, b)`: a generic function with its type arguments written.
+                if index != NONE && lo == NONE && hi == NONE {
+                    match self.hir.exprs.at(base as usize) {
+                        .Function(gf) => {
+                            var explicit: List[u32] = List.new()
+                            explicit.push(self.exprAsType(index))
+                            for m in self.ast.idsOf(more) { explicit.push(self.exprAsType(m)) }
+                            self.exprTypes.set(callee as usize, UNIT)
+                            let out = self.checkFunctionCall(e, self.span(base), gf, args, explicit.items(), true)
+                            return out
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Name(_) => {
+                match self.hir.exprs.at(callee as usize) {
+                    .Function(f) => {
+                        if self.intrinsicName(f) == "error" { return self.checkErrorCall(e, f, args) }
+                        return self.checkFunctionCall(e, self.span(callee), f, args, &[], false)
+                    }
+                    .Local(_) => {
+                        let ft = self.check(callee, NONE, true)
+                        return self.checkValueCall(e, callee, args, ft)
+                    }
+                    _ => {
+                        // not a function (reported by name resolution); its arguments are checked
+                        self.checkArgsOf(args)
+                        return ERROR
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ft = self.check(callee, NONE, true)
+        return self.checkValueCall(e, callee, args, ft)
+    }
+
+    // The `items(self): &[]T` (`mutable`: `itemsMut(mut self): &mut []T`) function of struct
+    // type t (a list), or NONE: `for x in list` goes over them.
+    function itemsOf(mut self, t: u32, mutable: bool): u32 {
+        if self.kind(t) != Kind.Struct && self.kind(t) != Kind.Enum { return NONE }
+        if let sym = self.ast.names.find(if mutable { "itemsMut" } else { "items" }) {
+            let f = self.hir.findMethod(self.types.get(t).decl, sym)
+            if f == NONE { return NONE }
+            let d = self.ast.functions.at(f as usize)
+            let want = if mutable { SelfKind.MutRef } else { SelfKind.Ref }
+            if d.selfKind != want || d.params.count != 1 || d.typeParams.count > 0 { return NONE }
+            let r = self.fnRet.at(f as usize)
+            if r == NONE || self.kind(r) != Kind.Ref || self.isMut(r) != mutable { return NONE }
+            if self.kind(self.resolve(self.pointee(r))) != Kind.Slice { return NONE }
+            return f
+        }
+        return NONE
+    }
+
+    // The `next(mut self): T?` function of struct or enum type t (an iterator), or NONE.
+    public function iterNext(self, t: u32): u32 {
+        let k = self.kind(t)
+        if k != Kind.Struct && k != Kind.Enum { return NONE }
+        if let sym = self.ast.names.find("next") {
+            let f = self.hir.findMethod(self.types.get(t).decl, sym)
+            if f == NONE { return NONE }
+            let d = self.ast.functions.at(f as usize)
+            if d.selfKind != SelfKind.MutRef || d.params.count != 1 || d.typeParams.count > 0 { return NONE }
+            let r = self.fnRet.at(f as usize)
+            if r == NONE || self.kind(r) != Kind.Optional { return NONE }
+            return f
+        }
+        return NONE
+    }
+
+    // ---- function values and closures --------------------------------------------------------
+
+    // Function f used as a value: `function(A, B): R`.
+    function fnValueType(mut self, e: u32, f: u32): u32 {
+        let d = self.ast.functions.at(f as usize)
+        let n = self.ast.str(d.name)
+        let owner = self.hir.fnOwner.at(f as usize)
+        if d.typeParams.count > 0 || (owner != NONE && self.ast.structs.at(owner as usize).typeParams.count > 0) {
+            self.error(self.span(e), "the generic function `{n}` cannot be used as a value (yet)")
+            self.help("wrap it in a closure with the types written, e.g. `(x: i32) => {n}(x)`")
+            return ERROR
+        }
+        if self.intrinsicName(f) != "" {
+            self.error(self.span(e), "`{n}` is built into the compiler and cannot be used as a value")
+            return ERROR
+        }
+        if d.isAsync {
+            self.error(self.span(e), "the `async function` `{n}` cannot be used as a value (yet)")
+            self.help("call it: `{n}(...)` gives a `Future` you can keep, pass and `await`")
+            return ERROR
+        }
+        var ps: List[u32] = List.new()
+        for i in 0..d.params.count {
+            let t = self.localTypes.at(self.ast.params.at((d.params.start + i) as usize).local as usize)
+            if t == NONE { return ERROR }
+            ps.push(t)
+        }
+        let r = self.fnRet.at(f as usize)
+        if r == NONE { return ERROR }
+        if self.isCFunction(f) { return self.types.cfn(ps.items(), r) } // its address
+        let out = self.types.fn(ps.items(), r, false)
+        return out
+    }
+
+    // A call of a function value (a closure, or a function used as a value).
+    function checkValueCall(mut self, e: u32, callee: u32, args: Range, ft0: u32): u32 {
+        var ft = self.resolve(ft0)
+        while self.kind(ft) == Kind.Ref { ft = self.resolve(self.pointee(ft)) }
+        if self.types.isError(ft) || self.types.isNever(ft) {
+            self.checkArgsOf(args)
+            return if self.types.isNever(ft) { ft } else { ERROR }
+        }
+        if self.kind(ft) != Kind.Fn && self.kind(ft) != Kind.CFn {
+            self.checkArgsOf(args)
+            var q = self.valueOf(ft)
+            self.error(self.span(callee), "only functions can be called, but this is {q.text()}")
+            return ERROR
+        }
+        if self.kind(ft) == Kind.CFn && self.unsafeDepth == 0 {
+            self.error(self.span(e), "calling a C function through its address is unsafe")
+            self.help("wrap the call in `unsafe {{ ... }}`: Bnlang cannot check what the address points to")
+        }
+        let r = self.types.get(ft).args
+        let ret = self.types.get(ft).pointee
+        if args.count != r.count {
+            self.error(self.span(e), "this function takes {r.count} argument{if r.count == 1 { "" } else { "s" }} but {args.count} {if args.count == 1 { "was" } else { "were" }} given")
+        }
+        for i, a in self.ast.idsOf(args) {
+            let pt = if (i as u32) < r.count { self.types.argIds.at((r.start + i as u32) as usize) } else { NONE }
+            let at = self.check(a, pt, true)
+            if pt != NONE { self.coerceExpr(a, at, pt, "") }
+        }
+        self.callValue.set(e as usize, true)
+        return ret
+    }
+
+    // `(x) => x * 2`, `function(x: i32): i32 { ... }`. The types of parameters left out come
+    // from the function type expected. The body is checked here, where the closure is written.
+    function checkClosure(mut self, e: u32, f: u32, isMove: bool, expected: u32): u32 {
+        let d = self.ast.functions.at(f as usize)
+        var want = if expected != NONE { self.resolve(expected) } else { NONE }
+        if want != NONE && (self.kind(want) != Kind.Fn || self.types.get(want).args.count != d.params.count) { want = NONE }
+        let wantArgs = if want != NONE { self.types.get(want).args } else { Range { start: 0, count: 0 } }
+        var ps: List[u32] = List.new()
+        for i in 0..d.params.count {
+            let p = self.ast.params.at((d.params.start + i) as usize)
+            var t = ERROR
+            if p.typeExpr != NONE {
+                t = self.lowerType(p.typeExpr)
+            } else if want != NONE {
+                t = self.resolve(self.types.argIds.at((wantArgs.start + i) as usize))
+            } else {
+                let lv = self.ast.local(p.local)
+                let name = self.ast.str(lv.name)
+                self.error(lv.span, "the type of `{name}` is not known here")
+                self.help("write it: `({name}: i32) => ...`")
+            }
+            self.localTypes.set(p.local as usize, t)
+            ps.push(t)
+        }
+        var ret = UNIT
+        if d.retExpr != NONE {
+            ret = self.lowerType(d.retExpr)
+        } else if d.closure == CLOSURE_ARROW {
+            ret = if want != NONE { self.resolve(self.pointee(want)) } else { self.newVar(Kind.TypeVar) }
+        }
+        self.fnRet.set(f as usize, ret)
+        // the body, as a function of its own
+        let savedCurrent = self.current
+        var savedLoops = replace(&mut self.loops, List.new())
+        let savedUnsafe = self.unsafeDepth
+        self.unsafeDepth = 0
+        self.current = f
+        self.closureStack.push(f)
+        if d.closure == CLOSURE_ARROW {
+            let bt = self.check(d.body, ret, true)
+            // `(x) => { ... }` for a `!` function may end without `return`, as a function does
+            var ends = false
+            match self.ast.expr(d.body).node {
+                .Block(stmts, close, isUnsafe) => {
+                    ends = self.resolve(bt) == UNIT && self.kind(ret) == Kind.Result && self.resolve(self.pointee(ret)) == UNIT
+                }
+                _ => {}
+            }
+            if !ends && !self.isNeverType(bt) { self.coerceExpr(d.body, bt, ret, "") }
+        } else {
+            let bt = self.checkBlock(d.body, NONE, false)
+            let unitResult = self.kind(ret) == Kind.Result && self.pointee(ret) == UNIT
+            if ret != UNIT && !unitResult && !self.types.isError(ret) && !self.isNeverType(bt) {
+                match self.ast.expr(d.body).node {
+                    .Block(stmts, close, isUnsafe) => {
+                        self.error(close, "this function can reach its end without returning a value")
+                        self.label("returns nothing here")
+                        var q = self.quote(ret)
+                        self.help("add `return` with a value of type {q.text()} before the closing `}}`")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.closureStack.pop()
+        self.current = savedCurrent
+        self.unsafeDepth = savedUnsafe
+        self.loops = replace(&mut savedLoops, List.new())
+        // how it holds the variables it uses
+        let caps = self.hir.captures.at(f as usize)
+        for i in 0..caps.count {
+            let k = (caps.start + i) as usize
+            let v = self.hir.captureIds.at(k)
+            let vt = self.localTypes.at(v as usize)
+            if isMove {
+                self.captureMode.set(k, CAPTURE_MOVE)
+            } else if vt != NONE && self.kind(self.resolve(vt)) == Kind.Ref && self.isMut(self.resolve(vt)) {
+                self.captureMode.set(k, CAPTURE_MUT) // changing through it needs it alone
+            }
+        }
+        let send = want != NONE && self.isMut(want)
+        if send { self.checkSendCaptures(e, f, isMove) }
+        let out = self.types.fn(ps.items(), ret, send)
+        return out
+    }
+
+    // `function(A): R` for `function(A): R + Send`.
+    public function plainFn(mut self, t: u32): u32 {
+        let r = self.types.get(t).args
+        var ps: List[u32] = List.new()
+        for i in 0..r.count { ps.push(self.types.argIds.at((r.start + i) as usize)) }
+        let ret = self.pointee(t)
+        return self.types.fn(ps.items(), ret, false)
+    }
+
+    // A closure that goes to another thread (`+ Send`) must own what it uses, and all of it
+    // must be Send.
+    function checkSendCaptures(mut self, e: u32, f: u32, isMove: bool) {
+        let caps = self.hir.captures.at(f as usize)
+        if caps.count == 0 { return }
+        if !isMove {
+            let v = self.hir.captureIds.at(caps.start as usize)
+            self.error(self.span(e), "a closure that runs on another thread must own what it uses, but this one borrows `{self.ast.str(self.ast.local(v).name)}`")
+            self.note("the other thread may run longer than this function: a borrowed variable could be gone")
+            self.help("write `move` before the closure: `move () => ...`")
+            return
+        }
+        for i in 0..caps.count {
+            let v = self.hir.captureIds.at((caps.start + i) as usize)
+            let t = self.resolve(self.localTypes.at(v as usize))
+            if self.isSend(t) { continue }
+            var q = self.quote(t)
+            self.error(self.span(e), "`{self.ast.str(self.ast.local(v).name)}` cannot go to another thread: {q.text()} is not Send")
+            self.sendNote(t)
+        }
+    }
+
+    public function sendNote(mut self, t: u32) {
+        self.note("references (they may outlive what they point to), `shared` (its count of owners is not safe between threads) and values holding them cannot go to another thread")
+        self.help("send an owned copy, or share it with `Mutex` / `Atomic` (std.sync), or pass values through a channel")
+    }
+}

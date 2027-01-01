@@ -1,0 +1,400 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Working with text (`&str`): searching, splitting, trimming, numbers.
+// Positions are byte positions (UTF-8); results are views into the given text.
+//
+//     import core.text
+//     if text.startsWith(line, "// exit: ") { ... }
+
+import alloc.list { List }
+import alloc.iter { Iter }
+
+// Whether `part` is in `text` at byte position `at` (compared byte by byte, so `at` may be
+// anywhere, even inside a character).
+public function isAt(text: &str, at: usize, part: &str): bool {
+    let t = text.bytes()
+    let p = part.bytes()
+    if at > t.len() || p.len() > t.len() - at { return false }
+    for i in 0..p.len() {
+        if t[at + i] != p[i] { return false }
+    }
+    return true
+}
+
+@alias("শুরুতে")
+public function startsWith(text: &str, prefix: &str): bool {
+    return isAt(text, 0, prefix)
+}
+
+@alias("শেষে")
+public function endsWith(text: &str, suffix: &str): bool {
+    return text.len() >= suffix.len() && isAt(text, text.len() - suffix.len(), suffix)
+}
+
+// The position of the first `pattern` in `text`, or null.
+@alias("খুঁজুন")
+public function find(text: &str, pattern: &str): usize? {
+    if pattern.len() > text.len() { return null }
+    for i in 0..=text.len() - pattern.len() {
+        if isAt(text, i, pattern) { return i }
+    }
+    return null
+}
+
+// The position of the last `pattern` in `text`, or null.
+public function findLast(text: &str, pattern: &str): usize? {
+    if pattern.len() > text.len() { return null }
+    var i = text.len() - pattern.len()
+    for {
+        if isAt(text, i, pattern) { return i }
+        if i == 0 { return null }
+        i -= 1
+    }
+}
+
+@alias("আছে")
+public function contains(text: &str, pattern: &str): bool {
+    return find(text, pattern) != null
+}
+
+// The text with spaces, tabs and line breaks removed at both ends.
+@alias("ছাঁটাই")
+public function trim(text: &str): &str {
+    let b = text.bytes()
+    var lo: usize = 0
+    var hi = b.len()
+    while lo < hi && isSpace(b[lo]) { lo += 1 }
+    while hi > lo && isSpace(b[hi - 1]) { hi -= 1 }
+    return &text[lo..hi]
+}
+
+// The lines of `text` (without the line breaks; "\r\n" also ends a line). A last line
+// break does not start another (empty) line.
+@alias("লাইনগুলো")
+public function lines(text: &str): List[&str] {
+    var out: List[&str] = List.new()
+    let b = text.bytes()
+    var start: usize = 0
+    for i, c in b {
+        if c == '\n' as u8 {
+            var end = i
+            if end > start && b[end - 1] == '\r' as u8 { end -= 1 }
+            out.push(&text[start..end])
+            start = i + 1
+        }
+    }
+    if start < b.len() { out.push(&text[start..]) }
+    return out
+}
+
+// The parts of `text` between each `separator`.
+@alias("ভাগ")
+public function split(text: &str, separator: &str): List[&str] {
+    var out: List[&str] = List.new()
+    var rest = text
+    while let i = find(rest, separator) {
+        out.push(&rest[0..i])
+        rest = &rest[i + separator.len()..]
+    }
+    out.push(rest)
+    return out
+}
+
+// The words of `text`: the parts between runs of spaces, tabs and line breaks.
+public function words(text: &str): List[&str] {
+    var out: List[&str] = List.new()
+    let b = text.bytes()
+    var i: usize = 0
+    while i < b.len() {
+        while i < b.len() && isSpace(b[i]) { i += 1 }
+        let start = i
+        while i < b.len() && !isSpace(b[i]) { i += 1 }
+        if i > start { out.push(&text[start..i]) }
+    }
+    return out
+}
+
+// A whole number written in decimal (with an optional `-`), or null.
+public function parseInt(text: &str): i64? {
+    let b = text.bytes()
+    if b.len() == 0 { return null }
+    var i: usize = 0
+    let negative = b[0] == '-' as u8
+    if negative { i = 1 }
+    if i == b.len() { return null }
+    var n: i64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' as u8 || c > '9' as u8 { return null }
+        let digit = (c - '0' as u8) as i64
+        if n > (9223372036854775807 - digit) / 10 { return null } // too big
+        n = n * 10 + digit
+        i += 1
+    }
+    return if negative { 0 - n } else { n }
+}
+
+public function isSpace(b: u8): bool {
+    return b == ' ' as u8 || b == '\t' as u8 || b == '\n' as u8 || b == '\r' as u8
+}
+
+// ---- Making new text ---------------------------------------------------------
+
+// `text` with every `from` replaced by `to` (left to right, not overlapping). An empty
+// `from` changes nothing.
+@alias("বদল")
+public function replace(text: &str, from: &str, to: &str): string {
+    var out = string.new()
+    if from.len() == 0 {
+        out.push(text)
+        return out
+    }
+    var i: usize = 0
+    var start: usize = 0
+    while i + from.len() <= text.len() {
+        if isAt(text, i, from) {
+            out.push(&text[start..i])
+            out.push(to)
+            i += from.len()
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(&text[start..])
+    return out
+}
+
+// The parts with `separator` between them: join(["a", "b"], ", ") is "a, b".
+public function join(parts: &[]&str, separator: &str): string {
+    var out = string.new()
+    for i, p in parts {
+        if i > 0 { out.push(separator) }
+        out.push(p)
+    }
+    return out
+}
+
+// `text` `count` times one after the other.
+public function repeat(text: &str, count: usize): string {
+    var out = string.new()
+    for i in 0..count { out.push(text) }
+    return out
+}
+
+// `text` with the letters A-Z made a-z (other characters, Bangla too, stay as they are).
+@alias("ছোটহাতের")
+public function toLower(text: &str): string {
+    var out = string.new()
+    for b in text.bytes() { out.pushByte(if b >= 'A' as u8 && b <= 'Z' as u8 { b + 32 } else { b }) }
+    return out
+}
+
+// `text` with the letters a-z made A-Z (other characters stay as they are).
+@alias("বড়হাতের")
+public function toUpper(text: &str): string {
+    var out = string.new()
+    for b in text.bytes() { out.pushByte(if b >= 'a' as u8 && b <= 'z' as u8 { b - 32 } else { b }) }
+    return out
+}
+
+// The text without spaces, tabs and line breaks at its start / at its end.
+public function trimStart(text: &str): &str {
+    let b = text.bytes()
+    var lo: usize = 0
+    while lo < b.len() && isSpace(b[lo]) { lo += 1 }
+    return &text[lo..]
+}
+
+public function trimEnd(text: &str): &str {
+    let b = text.bytes()
+    var hi = b.len()
+    while hi > 0 && isSpace(b[hi - 1]) { hi -= 1 }
+    return &text[0..hi]
+}
+
+// How many times `pattern` is in `text` (not overlapping).
+public function count(text: &str, pattern: &str): usize {
+    if pattern.len() == 0 { return 0 }
+    var n: usize = 0
+    var i: usize = 0
+    while i + pattern.len() <= text.len() {
+        if isAt(text, i, pattern) {
+            n += 1
+            i += pattern.len()
+        } else {
+            i += 1
+        }
+    }
+    return n
+}
+
+// A number written in decimal, like "3.25", "-0.5", "1e-3" or "42", or null. Close to the
+// nearest f64 (not always the very nearest for numbers with many digits).
+public function parseFloat(text: &str): f64? {
+    let b = text.bytes()
+    var i: usize = 0
+    var negative = false
+    if i < b.len() && (b[i] == '-' as u8 || b[i] == '+' as u8) {
+        negative = b[i] == '-' as u8
+        i += 1
+    }
+    var mantissa: f64 = 0.0
+    var digits = 0
+    var scale: i32 = 0
+    while i < b.len() && b[i] >= '0' as u8 && b[i] <= '9' as u8 {
+        mantissa = mantissa * 10.0 + (b[i] - '0' as u8) as f64
+        digits += 1
+        i += 1
+    }
+    if i < b.len() && b[i] == '.' as u8 {
+        i += 1
+        while i < b.len() && b[i] >= '0' as u8 && b[i] <= '9' as u8 {
+            mantissa = mantissa * 10.0 + (b[i] - '0' as u8) as f64
+            scale -= 1
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return null }
+    if i < b.len() && (b[i] == 'e' as u8 || b[i] == 'E' as u8) {
+        i += 1
+        if let e = parseInt(&text[i..]) {
+            if e > 400 || e < -400 { return null }
+            scale += e as i32
+            i = b.len()
+        } else {
+            return null
+        }
+    }
+    if i != b.len() { return null }
+    var value = mantissa
+    var power: f64 = 1.0
+    var k = if scale < 0 { 0 - scale } else { scale }
+    var ten: f64 = 10.0
+    while k > 0 { // 10^|scale| by squaring
+        if k % 2 == 1 { power = power * ten }
+        ten = ten * ten
+        k = k / 2
+    }
+    value = if scale < 0 { value / power } else { value * power }
+    return if negative { 0.0 - value } else { value }
+}
+
+// ---- Characters --------------------------------------------------------------
+
+// The characters of `text`, one at a time (a Bangla letter is one, though UTF-8 takes 3
+// bytes for it):
+//
+//     for c in text.chars("বাংলা") { ... }
+public function chars(text: &str): Iter[char] {
+    var at: usize = 0
+    return Iter.new(move () => {
+        if at >= text.len() { return null }
+        let b = text.bytes()
+        let n = utf8Width(b[at])
+        var c = (b[at] & (0xFF >> (if n == 1 { 1 } else { n + 1 }) as u8)) as u32
+        for k in 1..n { c = (c << 6) | (b[at + k] & 0x3F) as u32 }
+        at += n
+        unsafe { return *(&c as *const u32 as *const char) } // valid UTF-8: a valid character
+    })
+}
+
+// The character with Unicode number `code` (`charOf(0x0995)` is 'ক'), or null if there is
+// none (above 0x10FFFF, or a UTF-16 surrogate 0xD800 to 0xDFFF). `c as u32` goes back.
+public function charOf(code: u32): char? {
+    if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return null }
+    unsafe { return *(&code as *const u32 as *const char) }
+}
+
+// How many characters `text` has (not bytes: "বাংলা" has 5, in 15 bytes).
+public function charCount(text: &str): usize {
+    var n: usize = 0
+    for b in text.bytes() {
+        if b < 0x80 || b >= 0xC0 { n += 1 }
+    }
+    return n
+}
+
+// How many bytes the UTF-8 character starting with byte `lead` takes (1 to 4).
+public function utf8Width(lead: u8): usize {
+    if lead < 0xC0 { return 1 }
+    if lead < 0xE0 { return 2 }
+    if lead < 0xF0 { return 3 }
+    return 4
+}
+
+// The text functions as methods of `&str` and `string`, in every program:
+// `line.trim()`, `csv.split(",")`, `name.startsWith("Dr. ")`, `s.parseInt()`.
+public interface TextMethods {
+    function isAt(self, at: usize, part: &str): bool
+    function startsWith(self, prefix: &str): bool
+    function endsWith(self, suffix: &str): bool
+    function contains(self, part: &str): bool
+    function find(self, part: &str): usize?
+    function findLast(self, part: &str): usize?
+    function count(self, part: &str): usize
+    function trim(self): &str
+    function trimStart(self): &str
+    function trimEnd(self): &str
+    function split(self, separator: &str): List[&str]
+    function lines(self): List[&str]
+    function words(self): List[&str]
+    function replace(self, from: &str, to: &str): string
+    function repeat(self, times: usize): string
+    function toLower(self): string
+    function toUpper(self): string
+    function parseInt(self): i64?
+    function parseFloat(self): f64?
+    function chars(self): Iter[char]
+    function charCount(self): usize
+}
+
+implement TextMethods for str {
+    function isAt(self, at: usize, part: &str): bool { return isAt(self, at, part) }
+    function startsWith(self, prefix: &str): bool { return startsWith(self, prefix) }
+    function endsWith(self, suffix: &str): bool { return endsWith(self, suffix) }
+    function contains(self, part: &str): bool { return contains(self, part) }
+    function find(self, part: &str): usize? { return find(self, part) }
+    function findLast(self, part: &str): usize? { return findLast(self, part) }
+    function count(self, part: &str): usize { return count(self, part) }
+    function trim(self): &str { return trim(self) }
+    function trimStart(self): &str { return trimStart(self) }
+    function trimEnd(self): &str { return trimEnd(self) }
+    function split(self, separator: &str): List[&str] { return split(self, separator) }
+    function lines(self): List[&str] { return lines(self) }
+    function words(self): List[&str] { return words(self) }
+    function replace(self, from: &str, to: &str): string { return replace(self, from, to) }
+    function repeat(self, times: usize): string { return repeat(self, times) }
+    function toLower(self): string { return toLower(self) }
+    function toUpper(self): string { return toUpper(self) }
+    function parseInt(self): i64? { return parseInt(self) }
+    function parseFloat(self): f64? { return parseFloat(self) }
+    function chars(self): Iter[char] { return chars(self) }
+    function charCount(self): usize { return charCount(self) }
+}
+
+implement TextMethods for string {
+    function isAt(self, at: usize, part: &str): bool { return isAt(self.text(), at, part) }
+    function startsWith(self, prefix: &str): bool { return startsWith(self.text(), prefix) }
+    function endsWith(self, suffix: &str): bool { return endsWith(self.text(), suffix) }
+    function contains(self, part: &str): bool { return contains(self.text(), part) }
+    function find(self, part: &str): usize? { return find(self.text(), part) }
+    function findLast(self, part: &str): usize? { return findLast(self.text(), part) }
+    function count(self, part: &str): usize { return count(self.text(), part) }
+    function trim(self): &str { return trim(self.text()) }
+    function trimStart(self): &str { return trimStart(self.text()) }
+    function trimEnd(self): &str { return trimEnd(self.text()) }
+    function split(self, separator: &str): List[&str] { return split(self.text(), separator) }
+    function lines(self): List[&str] { return lines(self.text()) }
+    function words(self): List[&str] { return words(self.text()) }
+    function replace(self, from: &str, to: &str): string { return replace(self.text(), from, to) }
+    function repeat(self, times: usize): string { return repeat(self.text(), times) }
+    function toLower(self): string { return toLower(self.text()) }
+    function toUpper(self): string { return toUpper(self.text()) }
+    function parseInt(self): i64? { return parseInt(self.text()) }
+    function parseFloat(self): f64? { return parseFloat(self.text()) }
+    function chars(self): Iter[char] { return chars(self.text()) }
+    function charCount(self): usize { return charCount(self.text()) }
+}

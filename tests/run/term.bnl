@@ -1,0 +1,12 @@
+// exit: 0
+// std.term: styles with colors turned on and off (a test's output is not a terminal).
+import std.term
+function main() {
+    println("terminal: {term.isTerminal(1)}, size known: {term.size() != null}")
+    println("auto: {term.green("plain").text()}")
+    term.setColors(true)
+    println("{term.green("green").text()}|{term.bold(term.red("bold red").text()).text()}|{term.rgb("orange", 255, 128, 0).text()}")
+    println("{term.style("custom", "1;4;35").text()}")
+    term.setColors(false)
+    println("off: {term.cyan("cyan").text()}")
+}

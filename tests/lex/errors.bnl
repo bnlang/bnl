@@ -1,0 +1,12 @@
+let a = 4২
+let b = 42abc
+let c = 0x
+let d = $
+let e = 'কি'
+let f = ''
+let g = "bad \q escape"
+let h = "empty {} braces"
+let i = "stray } brace"
+let j = 0b102
+let k = 1.5u8
+let l = "unterminated

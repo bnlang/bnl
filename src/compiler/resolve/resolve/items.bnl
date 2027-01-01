@@ -1,0 +1,346 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Name resolution (app.resolve.resolve): the functions of Resolver for items and imports.
+
+import alloc.list { List }
+import app.ast.ast { emptyRange, NONE, Span, Range }
+import app.basic.similar { closest }
+import app.hir.hir { Item, ItemKind, builtinType, key }
+import app.resolve.resolve { Resolver }
+
+implement Resolver {
+    // ---- items and imports -------------------------------------------------------------------
+
+    function defineItem(mut self, m: u32, name: u32, item: Item) {
+        let k = key(m, name)
+        if self.hir.own.has(k) {
+            self.error(item.span, "`{self.ast.str(name)}` is defined more than once")
+            self.help("give each function, type, interface and constant of a file a different name")
+            return
+        }
+        self.hir.own.set(k, item)
+    }
+
+    // The other name of `item` (named `name`): its `@alias`, or its own name if `name` is the
+    // alias. NONE if it has none.
+    function otherName(self, item: Item, name: u32): u32 {
+        let a = self.ast
+        var own = NONE
+        var attrs = emptyRange()
+        match item.kind {
+            .Function => { own = a.functions.at(item.id as usize).name; attrs = a.functions.at(item.id as usize).attrs }
+            .Struct => { own = a.structs.at(item.id as usize).name; attrs = a.structs.at(item.id as usize).attrs }
+            .Const => { own = a.consts.at(item.id as usize).name; attrs = a.consts.at(item.id as usize).attrs }
+            .Interface => { own = a.interfaces.at(item.id as usize).name; attrs = a.interfaces.at(item.id as usize).attrs }
+            .TypeAlias => { own = a.typeAliases.at(item.id as usize).name; attrs = a.typeAliases.at(item.id as usize).attrs }
+            .Module => return NONE,
+        }
+        let alias = a.aliasOf(attrs)
+        if alias == NONE { return NONE }
+        return if name == alias { own } else { alias }
+    }
+
+    // `@alias("নাম")`: the same item under another name.
+    function defineAlias(mut self, m: u32, attrs: Range, item: Item) {
+        let alias = self.ast.aliasOf(attrs)
+        if alias != NONE { self.defineItem(m, alias, item) }
+    }
+
+    function declareStructs(mut self) {
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for s in self.ast.idsOf(items.structs) {
+                let d = self.ast.structs.at(s as usize)
+                let name = self.ast.str(d.name)
+                if builtinType(name) != NONE {
+                    self.error(d.nameSpan, "`{name}` is a built-in type name")
+                    self.help("choose another name for the {if d.isEnum { "enum" } else { "struct" }}")
+                } else {
+                    let item = Item { kind: ItemKind.Struct, id: s, home: mi as u32, isPublic: d.isPublic, span: d.nameSpan }
+                    self.defineItem(mi as u32, d.name, item)
+                    self.defineAlias(mi as u32, d.attrs, item)
+                }
+                for f in self.ast.idsOf(d.methods) {
+                    let fd = self.ast.functions.at(f as usize)
+                    let k = key(s, fd.name)
+                    if self.hir.methods.has(k) {
+                        self.error(fd.nameSpan, "`{name}` already has a function `{self.ast.str(fd.name)}`")
+                    } else {
+                        self.hir.methods.set(k, f)
+                    }
+                    let alias = self.ast.aliasOf(fd.attrs)
+                    if alias != NONE {
+                        if self.hir.methods.has(key(s, alias)) {
+                            self.error(fd.nameSpan, "`{name}` already has a function `{self.ast.str(alias)}` (the alias of `{self.ast.str(fd.name)}`)")
+                        } else {
+                            self.hir.methods.set(key(s, alias), f)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function declareInterfaces(mut self) {
+        for mi in 0..self.program.modules.len() {
+            let items = self.program.modules.items()[mi].items
+            for i in self.ast.idsOf(items.interfaces) {
+                let d = self.ast.interfaces.at(i as usize)
+                let name = self.ast.str(d.name)
+                if builtinType(name) != NONE {
+                    self.error(d.nameSpan, "`{name}` is a built-in type name")
+                    self.help("choose another name for the interface")
+                } else {
+                    let item = Item { kind: ItemKind.Interface, id: i, home: mi as u32, isPublic: d.isPublic, span: d.nameSpan }
+                    self.defineItem(mi as u32, d.name, item)
+                    self.defineAlias(mi as u32, d.attrs, item)
+                }
+            }
+        }
+    }
+
+    // Files are loaded in import order, so going backwards resolves a module's imports
+    // before modules that import it (needed for names it re-exports with `public import`).
+    function resolveImports(mut self) {
+        self.passOnImports()
+        var mi = self.program.modules.len()
+        while mi > 0 {
+            mi -= 1
+            let m = mi as u32
+            self.current = m
+            let imports = self.program.modules.items()[mi].items.imports
+            for id in self.ast.idsOf(imports) {
+                let im = self.ast.imports.at(id as usize)
+                let target = self.program.importTargets.at(id as usize)
+                if target == NONE { continue } // not found: reported while loading
+                if target == m {
+                    self.error(im.pathSpan, "a file cannot import itself")
+                    continue
+                }
+                if !im.hasItems {
+                    let name = if im.alias != 0 { im.alias } else { self.program.modules.items()[target as usize].name }
+                    self.addImport(m, name, Item { kind: ItemKind.Module, id: target, home: target, isPublic: im.isPublic, span: im.pathSpan })
+                    continue
+                }
+                if im.alias != 0 {
+                    self.error(im.pathSpan, "`as` names the module, but `{{ ... }}` imports only some of its names")
+                    self.help("rename the names instead: `{{ name as other }}`")
+                }
+                for k in 0..im.items.count {
+                    let it = self.ast.importItems.at((im.items.start + k) as usize)
+                    let k = key(target, it.name)
+                    if !self.hir.own.has(k) && !self.hir.imported.has(k) && self.program.isLeftOut(target, it.name) {
+                        continue // for another system: left out, like the code that uses it
+                    }
+                    if let found = self.findIn(target, it.name, it.span, true) {
+                        var copy = found
+                        copy.isPublic = im.isPublic // re-exported only by `public import`
+                        copy.span = it.span
+                        self.addImport(m, if it.alias != 0 { it.alias } else { it.name }, copy)
+                        // its other name (`@alias`) comes with it, unless the file uses that name
+                        let other = if it.alias != 0 { NONE } else { self.otherName(copy, it.name) }
+                        if other != NONE && !self.hir.own.has(key(m, other)) && !self.hir.imported.has(key(m, other)) {
+                            self.hir.imported.set(key(m, other), copy)
+                        }
+                    }
+                }
+            }
+        }
+        self.current = NONE
+    }
+
+    // The names each `public import` passes on, before the other imports: a file may import a
+    // name from a module that passes it on from a file loaded after it. Repeated until no
+    // more are found (a chain of `public import`s); what is not found is reported later.
+    function passOnImports(mut self) {
+        var more = true
+        while more {
+            more = false
+            for mi in 0..self.program.modules.len() {
+                let m = mi as u32
+                self.current = m
+                let imports = self.program.modules.items()[mi].items.imports
+                for id in self.ast.idsOf(imports) {
+                    let im = self.ast.imports.at(id as usize)
+                    let target = self.program.importTargets.at(id as usize)
+                    if !im.isPublic || !im.hasItems || target == NONE || target == m { continue }
+                    for k in 0..im.items.count {
+                        let it = self.ast.importItems.at((im.items.start + k) as usize)
+                        let name = if it.alias != 0 { it.alias } else { it.name }
+                        if self.hir.imported.has(key(m, name)) || self.hir.own.has(key(m, name)) { continue }
+                        if let found = self.findIn(target, it.name, it.span, false) {
+                            var copy = found
+                            copy.isPublic = true
+                            copy.span = it.span
+                            self.hir.imported.set(key(m, name), copy)
+                            more = true
+                        }
+                    }
+                }
+            }
+        }
+        self.current = NONE
+    }
+
+    function addImport(mut self, m: u32, name: u32, item: Item) {
+        let n = self.ast.str(name)
+        if self.hir.own.has(key(m, name)) {
+            self.error(item.span, "`{n}` is imported, but this file also defines `{n}`")
+            self.help("rename one of them, or import it with another name: `{n} as other`")
+            return
+        }
+        let k = key(m, name)
+        if let old = self.hir.imported.get(k) {
+            if old.kind != item.kind || old.id != item.id {
+                self.error(item.span, "`{n}` is imported more than once")
+                self.help("import one of them with another name: `as other`")
+            }
+            return
+        }
+        self.hir.imported.set(k, item)
+    }
+
+    // In the current module: its own items, then imported ones, then the prelude's.
+    function findItem(self, name: u32): Item? {
+        if let i = self.hir.own.get(key(self.current, name)) { return i }
+        if let i = self.hir.imported.get(key(self.current, name)) { return i }
+        if self.hir.prelude != NONE && self.current != self.hir.prelude {
+            if let i = self.hir.own.get(key(self.hir.prelude, name)) {
+                if i.isPublic { return i }
+            }
+            // `public import` in the prelude
+            if let i = self.hir.imported.get(key(self.hir.prelude, name)) {
+                if i.isPublic { return i }
+            }
+        }
+        return null
+    }
+
+    // `geometry.Point`: an item of module `m`; reports a missing or private item if `report`.
+    function findIn(mut self, m: u32, name: u32, span: Span, report: bool): Item? {
+        let n = self.ast.str(name)
+        if let i = self.hir.own.get(key(m, name)) {
+            if !i.isPublic && !self.program.sharesPrivate(self.current, m) {
+                if report {
+                    var mt = self.moduleText(m)
+                    self.error(span, "`{n}` is private to {mt.text()}")
+                    self.note("only `public` items can be used from other files")
+                    let path = self.program.modules.items()[m as usize].path.text()
+                    var h = self.privacyHelp(m, "mark it `public` in {path} to share it")
+                    self.help(h.text())
+                }
+                return null
+            }
+            return i
+        }
+        // a name `m` re-exports with `public import`
+        if let j = self.hir.imported.get(key(m, name)) {
+            if j.isPublic { return j }
+        }
+        if report {
+            var mt = self.moduleText(m)
+            self.error(span, "{mt.text()} has no `{n}`")
+            let near = self.similarName(n, m)
+            if near.len() > 0 { self.help("did you mean `{near}`?") }
+        }
+        return null
+    }
+
+    // A name close to `n` (for "did you mean"): of module m's public items, or (m: NONE)
+    // the variables in scope and the items this module can use. "" if none is close.
+    function similarName(self, n: &str, m: u32): string {
+        var names: List[&str] = List.new()
+        if m == NONE {
+            for b in self.bindings.items() { names.push(self.ast.str(b.name)) }
+        }
+        let own = self.hir.own.keys()
+        for k in own {
+            let km = (k >> 32) as u32
+            let here = if m == NONE { km == self.current || km == self.hir.prelude } else { km == m }
+            if !here { continue }
+            if let i = self.hir.own.get(k) {
+                if !i.isPublic && !self.program.sharesPrivate(self.current, km) { continue }
+            }
+            names.push(self.ast.str((k & 0xFFFFFFFF) as u32))
+        }
+        let imported = self.hir.imported.keys()
+        for k in imported {
+            if (k >> 32) as u32 == (if m == NONE { self.current } else { m }) { names.push(self.ast.str((k & 0xFFFFFFFF) as u32)) }
+        }
+        return string.from(closest(n, names.items()))
+    }
+
+    function findKind(self, name: u32, kind: ItemKind): u32 {
+        if let i = self.findItem(name) {
+            if i.kind == kind { return i.id }
+        }
+        return NONE
+    }
+
+    function findFunction(self, name: u32): u32 { return self.findKind(name, ItemKind.Function) }
+    function findStruct(self, name: u32): u32 { return self.findKind(name, ItemKind.Struct) }
+    function findInterface(self, name: u32): u32 { return self.findKind(name, ItemKind.Interface) }
+    function moduleNamed(self, name: u32): u32 { return self.findKind(name, ItemKind.Module) }
+
+    // `e` names a module (an import), and not a variable: the module, else NONE.
+    function moduleNamedExpr(self, e: u32): u32 {
+        match self.ast.expr(e).node {
+            .Name(name) => {
+                if !self.isNone(self.lookup(name)) { return NONE } // a variable hides the module
+                return self.moduleNamed(name)
+            }
+            _ => return NONE,
+        }
+    }
+
+    function memberVisible(self, home: u32, isPublic: bool): bool {
+        return isPublic || home == NONE || self.program.sharesPrivate(self.current, home)
+    }
+
+    function findMethod(self, s: u32, name: u32): u32 {
+        if let f = self.hir.methods.get(key(s, name)) { return f }
+        return NONE
+    }
+
+    function findVariant(self, s: u32, name: u32): u32 {
+        let r = self.ast.structs.at(s as usize).variants
+        for k in 0..r.count {
+            let v = self.ast.variants.at((r.start + k) as usize)
+            if v.name == name || v.alias == name { return r.start + k }
+        }
+        return NONE
+    }
+
+    function findField(self, s: u32, name: u32): bool {
+        let r = self.ast.structs.at(s as usize).fields
+        for k in 0..r.count {
+            let f = self.ast.fieldDecls.at((r.start + k) as usize)
+            if f.name == name || f.alias == name { return true }
+        }
+        return false
+    }
+
+    function variantList(self, s: u32): string {
+        var out = string.new()
+        let r = self.ast.structs.at(s as usize).variants
+        for k in 0..r.count {
+            let v = self.ast.variants.at((r.start + k) as usize)
+            if k > 0 { out.push(", ") }
+            out.push("`.{self.ast.str(v.name)}{if v.fields.count == 0 { "`" } else { "(...)`" }}")
+        }
+        return out
+    }
+
+    function fieldList(self, s: u32): string {
+        var out = string.new()
+        let r = self.ast.structs.at(s as usize).fields
+        for k in 0..r.count {
+            if k > 0 { out.push(", ") }
+            let f = self.ast.fieldDecls.at((r.start + k) as usize)
+            out.push(self.ast.str(f.name))
+            if f.alias != NONE { out.push(" ({self.ast.str(f.alias)})") }
+        }
+        return out
+    }
+}

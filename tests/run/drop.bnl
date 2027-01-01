@@ -1,0 +1,60 @@
+// exit: 0
+// `drop` runs once, when a value goes away; moved values are not dropped twice.
+struct Noisy {
+    name: &str
+
+    function drop(mut self) { println("drop {self.name}") }
+}
+
+struct Pair {
+    a: Noisy
+    b: Noisy
+}
+
+enum Slot {
+    Empty
+    Full(n: Noisy)
+}
+
+function make(name: &str): Noisy { return Noisy { name } }
+function take(n: Noisy) { println("take {n.name}") }
+
+function early(flag: bool): i32 {
+    let x = make("early-x")
+    if flag { return 1 }
+    let y = make("early-y")
+    return 2
+}
+
+function pass(n: Noisy): Noisy { return n }
+
+function main() {
+    let a = make("a")
+    let b = make("b")
+    take(b)
+    {
+        let c = make("c")
+        println("inner")
+    }
+    var d = make("d1")
+    d = make("d2")
+    let p = Pair { a: make("pa"), b: make("pb") }
+    let moved = p.a
+    take(moved)
+    for i in 0..2 {
+        let l = make("loop")
+        if i == 1 { break }
+    }
+    let o: Noisy? = make("opt")
+    if let v = o { println("got {v.name}") }
+    early(true)
+    early(false)
+    let kept = pass(make("passed"))
+    let s = Slot.Full(make("slot"))
+    match s {
+        .Full(n) => take(n),
+        .Empty => {}
+    }
+    let arr: [2]Noisy = [make("e0"), make("e1")]
+    println("end")
+}

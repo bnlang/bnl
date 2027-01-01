@@ -1,0 +1,12 @@
+function half(n: int): int {
+    if n > 0 {
+        return n / 2
+    }
+}
+
+function main() {
+    break
+    let v = if true { 1 }
+    unknown_fn()
+    let t: text = 1
+}

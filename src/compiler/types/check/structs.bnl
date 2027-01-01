@@ -1,0 +1,941 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (app.types.check): the functions of Checker for structs, fields and
+// methods, constant values.
+
+import alloc.list { List }
+import core.text
+import app.ast.ast { FORMAT_PRECISION, NONE, Span, Range, TypeKind, SelfKind, UnaryOp, BinaryOp, isComparison }
+import app.hir.hir { Item, ItemKind }
+import app.resolve.load { LIBRARY_PREFIX }
+import app.types.types { Kind, ERROR, UNIT, BOOL, U8, F64, ISIZE, USIZE, SKIPPED }
+import app.types.check { Checker, ConstValue, I64_MIN_BITS, Marks, Subst, failed, falses, floatValue, fmod, intValue, pow2, trunc }
+
+implement Checker {
+    // ---- structs, fields and methods ---------------------------------------------------------
+
+    public function memberVisible(self, home: u32, isPublic: bool): bool {
+        return isPublic || home == NONE || self.program.sharesPrivate(self.module, home)
+    }
+
+    public function moduleText(self, m: u32): string {
+        return "module `{self.ast.str(self.program.modules.items()[m as usize].name)}`"
+    }
+
+    public function privacyHelp(self, m: u32, normal: &str): string {
+        if m != NONE && text.startsWith(self.program.modules.items()[m as usize].path.text(), LIBRARY_PREFIX) {
+            return string.from("it is internal to the library; use its public functions")
+        }
+        return string.from(normal)
+    }
+
+    // The position of field `name` in struct `s`, or NONE.
+    public function findField(self, s: u32, name: u32): u32 {
+        let r = self.ast.structs.at(s as usize).fields
+        for k in 0..r.count {
+            let f = self.ast.fieldDecls.at((r.start + k) as usize)
+            if f.name == name || f.alias == name { return k }
+        }
+        return NONE
+    }
+
+    public function findVariant(self, s: u32, name: u32): u32 {
+        let r = self.ast.structs.at(s as usize).variants
+        for k in 0..r.count {
+            let v = self.ast.variants.at((r.start + k) as usize)
+            if v.name == name || v.alias == name { return r.start + k }
+        }
+        return NONE
+    }
+
+    function fieldList(self, s: u32): string {
+        var out = string.new()
+        let r = self.ast.structs.at(s as usize).fields
+        for k in 0..r.count {
+            if k > 0 { out.push(", ") }
+            let f = self.ast.fieldDecls.at((r.start + k) as usize)
+            out.push(self.ast.str(f.name))
+            if f.alias != NONE { out.push(" ({self.ast.str(f.alias)})") }
+        }
+        return out
+    }
+
+    function variantList(self, s: u32): string {
+        var out = string.new()
+        let r = self.ast.structs.at(s as usize).variants
+        for k in 0..r.count {
+            let v = self.ast.variants.at((r.start + k) as usize)
+            if k > 0 { out.push(", ") }
+            out.push("`.{self.ast.str(v.name)}{if v.fields.count == 0 { "`" } else { "(...)`" }}")
+        }
+        return out
+    }
+
+    function checkArgsOf(mut self, args: Range) {
+        for a in self.ast.idsOf(args) { self.check(a, NONE, true) }
+    }
+
+    function checkField(mut self, e: u32, base: u32, name: u32, nameSpan: Span, expected: u32): u32 {
+        let n = self.ast.str(name)
+        if base == NONE { // `.Red`
+            let en = self.enumFromContext(e, name, expected)
+            if en == NONE { return ERROR }
+            return self.checkVariantValue(e, base, name, nameSpan, en, NONE, Range { start: 0, count: 0 }, expected, NONE)
+        }
+        match self.hir.exprs.at(base as usize) {
+            .Module(m) => { // `config.SIZE` (the rest was reported by name resolution)
+                self.exprTypes.set(base as usize, UNIT)
+                match self.hir.exprs.at(e as usize) {
+                    .Const(c) => return self.constUse(e, c),
+                    _ => return ERROR,
+                }
+            }
+            _ => {}
+        }
+        let tn = self.typeNameOf(base)
+        if tn.s != NONE {
+            let sd = self.ast.structs.at(tn.s as usize)
+            if sd.isEnum && (self.findVariant(tn.s, name) != NONE || self.hir.findMethod(tn.s, name) == NONE) {
+                return self.checkVariantValue(e, base, name, nameSpan, tn.s, NONE, Range { start: 0, count: 0 }, expected, tn.inst)
+            }
+            return ERROR // reported by name resolution
+        }
+        let bt = self.resolve(self.check(base, NONE, true))
+        if self.types.isError(bt) || self.types.isNever(bt) { return bt }
+        var t = bt
+        // fields are reached through references
+        while self.kind(t) == Kind.Ref { t = self.pointee(t) }
+        if self.kind(t) == Kind.Enum {
+            self.error(nameSpan, "enum values have no fields; `{n}` cannot be read")
+            if self.hir.findMethod(self.types.get(t).decl, name) != NONE {
+                var p = self.placeText(base)
+                self.help("`{n}` is a method; call it: `{p.text()}.{n}(...)`")
+            } else {
+                self.help("use `match` to look at the data inside a variant")
+            }
+            return ERROR
+        }
+        if self.kind(t) != Kind.Struct {
+            var v = self.valueOf(bt)
+            self.error(nameSpan, "{v.text()} has no field `{n}`")
+            return ERROR
+        }
+        let s = self.types.get(t).decl
+        let idx = self.findField(s, name)
+        let sd = self.ast.structs.at(s as usize)
+        if idx == NONE {
+            if self.hir.findMethod(s, name) != NONE {
+                var p = self.placeText(base)
+                self.error(nameSpan, "`{n}` is a method; call it: `{p.text()}.{n}(...)`")
+            } else {
+                self.error(nameSpan, "struct `{self.ast.str(sd.name)}` has no field `{n}`")
+                if sd.fields.count > 0 {
+                    var list = self.fieldList(s)
+                    self.help("its fields are: {list.text()}")
+                }
+            }
+            return ERROR
+        }
+        self.fieldIndex.set(e as usize, idx)
+        let fd = sd.fields.start + idx
+        self.fieldDecl.set(e as usize, fd)
+        let home = self.hir.structModule.at(s as usize)
+        if !self.memberVisible(home, self.ast.fieldDecls.at(fd as usize).isPublic) {
+            var mt = self.moduleText(home)
+            self.error(nameSpan, "field `{n}` of `{self.ast.str(sd.name)}` is private to {mt.text()}")
+            var h = self.privacyHelp(home, "mark the field `public` to use it from other files, or use a public function")
+            self.help(h.text())
+        }
+        var map = self.substOf(t)
+        let out = self.subst(self.fieldTypes.at(fd as usize), &map)
+        return out
+    }
+
+    // The enum that `.Name` refers to: the expected type must be an enum.
+    function enumFromContext(mut self, e: u32, name: u32, expected: u32): u32 {
+        var t = if expected != NONE { self.resolve(expected) } else { NONE }
+        if t == SKIPPED { return NONE }
+        // `.Circle(1.0)` where a `Shape?` is expected
+        if t != NONE && self.isWrapper(t) { t = self.pointee(t) }
+        if t != NONE && self.kind(t) == Kind.Enum { return self.types.get(t).decl }
+        let n = self.ast.str(name)
+        self.error(self.span(e), "cannot tell which enum `.{n}` belongs to")
+        if t != NONE && !self.types.isError(t) && !self.types.isVar(t) {
+            var q = self.quote(t)
+            self.note("{q.text()} is expected here, which is not an enum")
+        }
+        self.help("write the enum's name in front, e.g. `MyEnum.{n}`")
+        return NONE
+    }
+
+    // `Color.Red` / `.Red` (call NONE) or `Shape.Circle(1.0)` / `.Circle(1.0)` (call: the
+    // call expression, with `args`).
+    function checkVariantValue(mut self, fe: u32, base: u32, name: u32, nameSpan: Span, en: u32, call: u32, args: Range, expected: u32, inst: u32): u32 {
+        let ed = self.ast.structs.at(en as usize)
+        let enName = self.ast.str(ed.name)
+        let n = self.ast.str(name)
+        let v = self.findVariant(en, name)
+        // The enum's type: for a generic enum, with type arguments from the context, written
+        // (`Tree[i32].Leaf`), or inferred from the data.
+        var et = self.structTypes.at(en as usize)
+        if ed.typeParams.count > 0 {
+            var want = if expected != NONE { self.resolve(expected) } else { NONE }
+            if want != NONE && self.isWrapper(want) { want = self.resolve(self.pointee(want)) }
+            let wantIs = want != NONE && (self.kind(want) == Kind.Struct || self.kind(want) == Kind.Enum) && self.types.get(want).decl == en
+            if inst != NONE {
+                et = inst
+            } else if wantIs {
+                et = want
+            } else if en != self.currentStruct || base != NONE {
+                var list: List[u32] = List.new()
+                let what = "`{enName}`"
+                let hint = "give the type where the value is stored, e.g. `let x: {enName}[...] = ...`"
+                for k in 0..ed.typeParams.count { list.push(self.freshTypeArg(ed.typeParams.start + k, self.span(fe), what.text(), hint.text())) }
+                et = self.instance(en, list.items())
+            }
+        }
+        self.exprTypes.set(fe as usize, et)
+        if v == NONE {
+            if call != NONE { self.checkArgsOf(args) }
+            if base == NONE { // (with a name in front: reported by name resolution)
+                self.error(nameSpan, "enum `{enName}` has no variant `{n}`")
+                if ed.variants.count > 0 {
+                    var list = self.variantList(en)
+                    self.help("its variants are: {list.text()}")
+                }
+            }
+            return ERROR
+        }
+        self.exprVariant.set((if call != NONE { call } else { fe }) as usize, v)
+        var map = self.substOf(et)
+        let vd = self.ast.variants.at(v as usize)
+        let written = "{if base != NONE { enName } else { "" }}.{n}"
+        let w = written.text()
+        let count = vd.fields.count
+        if call == NONE {
+            if count > 0 {
+                self.error(self.span(fe), "`{w}` needs its data")
+                self.help("give {count} value{if count == 1 { "" } else { "s" }}: `{w}(...)`")
+            }
+        } else if count == 0 {
+            self.checkArgsOf(args)
+            self.error(self.span(call), "`{w}` has no data")
+            self.help("write it without `()`: `{w}`")
+        } else {
+            if args.count != count {
+                self.error(self.span(call), "`{w}` takes {count} value{if count == 1 { "" } else { "s" }}, but {args.count} {if args.count == 1 { "was" } else { "were" }} given")
+            }
+            for i, a in self.ast.idsOf(args) {
+                let ft = if (i as u32) < count { self.subst(self.fieldTypes.at((vd.fields.start + i as u32) as usize), &map) } else { NONE }
+                let at = self.check(a, ft, true)
+                if ft != NONE { self.coerceExpr(a, at, ft, "") }
+            }
+        }
+        return et
+    }
+
+    function checkStructLit(mut self, e: u32, typeName: u32, fields: Range, expected: u32): u32 {
+        let te = self.ast.typeExpr(typeName)
+        var t = NONE
+        if te.kind == TypeKind.Named && te.args.count == 0 {
+            match self.hir.types.at(typeName as usize) {
+                .Struct(gs) => {
+                    let gd = self.ast.structs.at(gs as usize)
+                    // `Pair { a: 1, b: 2.0 }`: type arguments from the fields
+                    if gd.typeParams.count > 0 {
+                        let want = if expected != NONE { self.resolve(expected) } else { NONE }
+                        if want != NONE && (self.kind(want) == Kind.Struct || self.kind(want) == Kind.Enum) && self.types.get(want).decl == gs {
+                            t = want
+                        } else {
+                            let gn = self.ast.str(gd.name)
+                            var list: List[u32] = List.new()
+                            let what = "`{gn}`"
+                            let hint = "give the type where the value is stored, e.g. `let x: {gn}[...] = ...`"
+                            for k in 0..gd.typeParams.count { list.push(self.freshTypeArg(gd.typeParams.start + k, self.span(e), what.text(), hint.text())) }
+                            t = self.instance(gs, list.items())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if t == NONE { t = self.lowerType(typeName) }
+        if !self.types.isError(t) && self.kind(t) != Kind.Struct {
+            var q = self.quote(t)
+            self.error(te.span, "{q.text()} is not a struct")
+            t = ERROR
+        }
+        if self.types.isError(t) {
+            for k in 0..fields.count { self.check(self.ast.fieldInits.at((fields.start + k) as usize).value, NONE, true) }
+            return t
+        }
+        let s = self.types.get(t).decl
+        let sd = self.ast.structs.at(s as usize)
+        let sn = self.ast.str(sd.name)
+        let home = self.hir.structModule.at(s as usize)
+        var given: List[bool] = falses(sd.fields.count as usize)
+        var map = self.substOf(t)
+        for k in 0..fields.count {
+            let fi = self.ast.fieldInits.at((fields.start + k) as usize)
+            let fname = self.ast.str(fi.name)
+            let idx = self.findField(s, fi.name)
+            if idx == NONE {
+                self.error(fi.span, "struct `{sn}` has no field `{fname}`")
+                if sd.fields.count > 0 {
+                    var list = self.fieldList(s)
+                    self.help("its fields are: {list.text()}")
+                }
+                self.check(fi.value, NONE, true)
+                continue
+            }
+            if given.at(idx as usize) { self.error(fi.span, "field `{fname}` is given more than once") }
+            given.set(idx as usize, true)
+            let fd = sd.fields.start + idx
+            if !self.memberVisible(home, self.ast.fieldDecls.at(fd as usize).isPublic) {
+                var mt = self.moduleText(home)
+                self.error(fi.span, "field `{fname}` of `{sn}` is private to {mt.text()}")
+                let normal = "create the value with a public function of `{sn}` (like `new`), or mark the field `public`"
+                var h = self.privacyHelp(home, normal.text())
+                self.help(h.text())
+            }
+            let ft = self.subst(self.fieldTypes.at(fd as usize), &map)
+            let vt = self.check(fi.value, ft, true)
+            self.coerceExpr(fi.value, vt, ft, "")
+        }
+        var missing = string.new()
+        var count = 0
+        for i in 0..sd.fields.count {
+            if given.at(i as usize) { continue }
+            if missing.len() > 0 { missing.push(", ") }
+            missing.push("`{self.ast.str(self.ast.fieldDecls.at((sd.fields.start + i) as usize).name)}`")
+            count += 1
+        }
+        if count > 0 {
+            self.error(self.span(e), "missing field{if count > 1 { "s " } else { " " }}{missing.text()} in `{sn}`")
+            self.help("give every field a value")
+        }
+        return t
+    }
+
+    // `Type.function(args)`, `module.function(args)`, `value.method(args)` or a variant.
+    function checkMethodCall(mut self, e: u32, callee: u32, base: u32, name: u32, nameSpan: Span, args: Range, expected: u32): u32 {
+        let n = self.ast.str(name)
+        if base == NONE { // `.Circle(2.0)`
+            let en = self.enumFromContext(callee, name, expected)
+            if en == NONE {
+                self.checkArgsOf(args)
+                return ERROR
+            }
+            return self.checkVariantValue(callee, NONE, name, nameSpan, en, e, args, expected, NONE)
+        }
+        match self.hir.exprs.at(base as usize) {
+            .Module(m) => { // `geometry.area(c)`
+                self.exprTypes.set(base as usize, UNIT)
+                self.exprTypes.set(callee as usize, UNIT)
+                match self.hir.exprs.at(callee as usize) {
+                    .Function(f) => return self.checkFunctionCall(e, self.span(callee), f, args, &[], false),
+                    _ => {
+                        self.checkArgsOf(args)
+                        return ERROR // reported by name resolution
+                    }
+                }
+            }
+            _ => {}
+        }
+        let tn = self.typeNameOf(base)
+        if tn.s != NONE {
+            let sd = self.ast.structs.at(tn.s as usize)
+            if sd.isEnum && (self.findVariant(tn.s, name) != NONE || self.hir.findMethod(tn.s, name) == NONE) {
+                // `Shape.Circle(2.0)`
+                return self.checkVariantValue(callee, base, name, nameSpan, tn.s, e, args, expected, tn.inst)
+            }
+            self.exprTypes.set(callee as usize, UNIT)
+            match self.hir.exprs.at(callee as usize) {
+                .Function(f) => {
+                    self.callTarget.set(e as usize, f)
+                    var map = if sd.typeParams.count > 0 || self.ast.functions.at(f as usize).typeParams.count > 0 {
+                        self.instantiate(e, self.span(callee), f, tn.inst, &[], false)
+                    } else { Subst.new() }
+                    self.keepInst(e, &map)
+                    self.checkArgs(e, f, args, 0, &map) // `User.greet(&u)` passes `self` explicitly
+                    let ret = self.subst(self.fnRet.at(f as usize), &map)
+                    return self.callResult(f, ret)
+                }
+                _ => {
+                    self.checkArgsOf(args)
+                    return ERROR // reported by name resolution
+                }
+            }
+        }
+
+        let bt = self.resolve(self.check(base, NONE, true))
+        self.exprTypes.set(callee as usize, UNIT)
+        if self.types.isError(bt) || self.types.isNever(bt) {
+            self.checkArgsOf(args)
+            return if self.types.isNever(bt) { bt } else { ERROR }
+        }
+        if self.isWrapper(bt) && (n == "or" || n == "context") { return self.checkWrapperMethod(e, n, args, bt) }
+        var st = bt
+        var depth = 0
+        while self.kind(st) == Kind.Ref {
+            st = self.pointee(st)
+            depth += 1
+        }
+        let sk = self.kind(st)
+        let userType = sk == Kind.Struct || sk == Kind.Enum
+        var f = NONE
+        var map = Subst.new()
+        if sk == Kind.Param {
+            // `x.area()` with x: T where T: Area: the interface's function.
+            var bs = self.boundsOf(st)
+            for iface in bs {
+                for m in self.ast.idsOf(self.ast.interfaces.at(iface as usize).methods) {
+                    if self.ast.functions.at(m as usize).name != name { continue }
+                    if f != NONE {
+                        self.error(nameSpan, "`{n}` is in more than one bound of `{self.types.name(st)}`")
+                        break
+                    }
+                    f = m
+                    map.add(self.ifaceSelf.at(iface as usize), st)
+                    self.callIface.set(e as usize, true)
+                }
+            }
+            if f == NONE {
+                self.checkArgsOf(args)
+                self.error(nameSpan, "type parameter `{self.types.name(st)}` has no function `{n}`")
+                var with = NONE
+                for mod in self.program.modules {
+                    for i in self.ast.idsOf(mod.items.interfaces) {
+                        for m in self.ast.idsOf(self.ast.interfaces.at(i as usize).methods) {
+                            if self.ast.functions.at(m as usize).name == name && with == NONE { with = i }
+                        }
+                    }
+                }
+                if with != NONE {
+                    self.help("interface `{self.ifaceName(with)}` has it: add the bound `{self.types.name(st)}: {self.ifaceName(with)}`")
+                } else {
+                    self.note("a type parameter has only the functions of its bounds (interfaces)")
+                }
+                return ERROR
+            }
+        } else {
+            if userType { f = self.hir.findMethod(self.types.get(st).decl, name) }
+            if f == NONE { f = self.findImplMethod(st, name, nameSpan, &mut map) }
+            if f == NONE && self.types.isVar(st) {
+                // `5.show()`: the methods come from `implement` blocks for one number type.
+                for i in 0..self.impls.len() {
+                    let x = self.impls.at(i)
+                    let fits = if sk == Kind.IntVar { self.types.isInt(x.target) } else { self.types.isFloat(x.target) }
+                    if !fits { continue }
+                    for m in self.ast.idsOf(self.ast.impls.at(x.block as usize).methods) {
+                        if self.ast.functions.at(m as usize).name != name { continue }
+                        self.checkArgsOf(args)
+                        var p = self.placeText(base)
+                        self.error(self.span(base), "the type of this number is not known yet, so `{n}` cannot be found")
+                        let tname = self.types.name(x.target)
+                        self.help("give it a type, e.g. `let n: {tname} = ...` or `({p.text()} as {tname}).{n}()`")
+                        return ERROR
+                    }
+                }
+            }
+            if f == NONE && !userType {
+                return self.checkBuiltinMethod(e, base, name, nameSpan, args, bt)
+            }
+            if f != NONE {
+                let owner = self.hir.fnOwner.at(f as usize)
+                if owner != NONE && (self.ast.structs.at(owner as usize).typeParams.count > 0 || self.ast.functions.at(f as usize).typeParams.count > 0) {
+                    map = self.instantiate(e, self.span(callee), f, st, &[], false)
+                }
+            }
+        }
+        if f == NONE && sk == Kind.Struct { // a field holding a function: `self.next()` calls it
+            let k = self.findField(self.types.get(st).decl, name)
+            if k != NONE {
+                let fd = self.ast.structs.at(self.types.get(st).decl as usize).fields.start + k
+                let fk = self.kind(self.resolve(self.fieldTypeIn(st, fd)))
+                if fk == Kind.Fn || fk == Kind.CFn {
+                    let ft = self.check(callee, NONE, true)
+                    return self.checkValueCall(e, callee, args, ft)
+                }
+            }
+        }
+        if f == NONE {
+            self.checkArgsOf(args)
+            if sk == Kind.Enum && self.findVariant(self.types.get(st).decl, name) != NONE {
+                self.error(nameSpan, "`{n}` is a variant, not a method")
+                self.help("build a value with `{self.ast.str(self.ast.structs.at(self.types.get(st).decl as usize).name)}.{n}(...)`")
+            } else if sk == Kind.Struct && self.findField(self.types.get(st).decl, name) != NONE {
+                var p = self.placeText(base)
+                self.error(nameSpan, "`{n}` is a field, not a method")
+                self.help("read it without `()`: `{p.text()}.{n}`")
+            } else {
+                var v = self.valueOf(bt)
+                self.error(nameSpan, "{v.text()} has no method `{n}`")
+                let near = if sk == Kind.Struct || sk == Kind.Enum { self.similarMethod(self.types.get(st).decl, n) } else { string.new() }
+                if near.len() > 0 { self.help("did you mean `{near}`?") } else { self.wrapperHelp(n) }
+            }
+            return ERROR
+        }
+        let fd = self.ast.functions.at(f as usize)
+        if self.hir.fnOwner.at(f as usize) != NONE && !self.memberVisible(self.hir.fnModule.at(f as usize), fd.isPublic) {
+            let home = self.hir.fnModule.at(f as usize)
+            var mt = self.moduleText(home)
+            self.error(nameSpan, "method `{n}` of `{self.ownerName(st, userType)}` is private to {mt.text()}")
+            var h = self.privacyHelp(home, "mark it `public` to use it from other files")
+            self.help(h.text())
+        }
+        if fd.selfKind == SelfKind.None {
+            self.checkArgsOf(args)
+            self.error(nameSpan, "`{n}` does not take `self`")
+            self.help("call it on the type: `{self.ownerName(st, userType)}.{n}(...)`")
+            return ERROR
+        }
+        // through references to references: the one to the value counts
+        var near = bt
+        while self.kind(near) == Kind.Ref && self.kind(self.resolve(self.pointee(near))) == Kind.Ref { near = self.resolve(self.pointee(near)) }
+        let mutNote = "`{n}` changes the value (it takes `mut self`)"
+        if fd.selfKind == SelfKind.Ref || fd.selfKind == SelfKind.MutRef {
+            if depth >= 1 {
+                if fd.selfKind == SelfKind.MutRef && !self.isMut(near) {
+                    var q = self.quote(near)
+                    self.error(self.span(base), "cannot call `{n}` through a `&` reference")
+                    self.label("this is {q.text()}, which is read-only")
+                    self.note(mutNote.text())
+                }
+            } else if fd.selfKind == SelfKind.MutRef && self.isPlace(base) {
+                var p = self.placeText(base)
+                let what = "cannot call `{n}` on `{p.text()}`"
+                self.checkMutablePlace(base, what.text(), mutNote.text())
+            }
+        }
+        self.callTarget.set(e as usize, f)
+        self.callRecv.set(e as usize, true)
+        if !self.callIface.at(e as usize) { self.keepInst(e, &map) }
+        self.noteNeedsCopy(f, &map, nameSpan)
+        self.checkArgs(e, f, args, 1, &map)
+        let ret = self.subst(self.fnRet.at(f as usize), &map)
+        return self.callResult(f, ret)
+    }
+
+    // .len() .bytes() .ptr() on arrays, slices and text; .add(n) on pointers; wrapping
+    // arithmetic on integers.
+    function checkBuiltinMethod(mut self, e: u32, base: u32, name: u32, nameSpan: Span, args: Range, bt: u32): u32 {
+        let n = self.ast.str(name)
+        var st = bt
+        while self.kind(st) == Kind.Ref { st = self.pointee(st) }
+        let sk = self.kind(st)
+        let sequence = sk == Kind.Array || sk == Kind.Slice || sk == Kind.Str
+        if (sequence && n == "len") || (sk == Kind.Str && n == "bytes") || (sequence && n == "ptr") {
+            self.checkArgsOf(args)
+            if args.count > 0 { self.error(self.span(e), "`{n}` takes no arguments") }
+            if n == "len" { return USIZE }
+            if n == "bytes" {
+                let s = self.types.slice(U8)
+                return self.types.ref(s, false)
+            }
+            return self.types.ptr(if sk == Kind.Str { U8 } else { self.pointee(st) }, false)
+        }
+        if self.kind(bt) == Kind.Ptr && n == "add" {
+            if self.unsafeDepth == 0 {
+                self.error(self.span(e), "moving a pointer with `add` is unsafe")
+                self.help("wrap it in `unsafe {{ ... }}`")
+            }
+            if args.count != 1 {
+                self.checkArgsOf(args)
+                self.error(self.span(e), "`add` takes 1 argument (how many elements to move)")
+            } else {
+                let a = self.ast.ids.at(args.start as usize)
+                let at = self.check(a, USIZE, true)
+                self.coerceExpr(a, at, USIZE, "")
+            }
+            return bt
+        }
+        if self.types.isInt(st) && (n == "wrappingAdd" || n == "wrappingSub" || n == "wrappingMul") {
+            if args.count != 1 {
+                self.checkArgsOf(args)
+                self.error(self.span(e), "`{n}` takes 1 argument")
+                return st
+            }
+            let a = self.ast.ids.at(args.start as usize)
+            let at = self.check(a, st, true)
+            return self.unify(st, at, self.span(a), "both numbers must have the same type")
+        }
+        self.checkArgsOf(args)
+        var v = self.valueOf(bt)
+        self.error(nameSpan, "{v.text()} has no method `{n}`")
+        if n == "or" || n == "context" {
+            self.wrapperHelp(n)
+        } else if sequence {
+            self.help(if sk == Kind.Str { "text has `len()`, `bytes()`, `trim()`, `split(...)`, `find(...)`, `contains(...)`, `replace(...)`, `parseInt()` and more (library/core/text.bnl)" } else { "arrays and slices have `len()` and `ptr()`" })
+        } else if self.kind(bt) == Kind.Ptr {
+            self.help("pointers have `add(n)`")
+        } else if self.types.isInt(st) {
+            self.help("integers have `wrappingAdd`, `wrappingSub` and `wrappingMul`")
+        }
+        return ERROR
+    }
+
+    // Is `t` text: `&str` (or `&mut str`)?
+    public function isText(mut self, t: u32): bool {
+        return self.kind(t) == Kind.Ref && self.kind(self.resolve(self.pointee(t))) == Kind.Str
+    }
+
+    // Is `t` the prelude's `string`?
+    public function isString(self, t: u32): bool {
+        if self.kind(t) != Kind.Struct { return false }
+        if let s = self.preludeItem("string") {
+            return s.kind == ItemKind.Struct && self.types.get(t).decl == s.id
+        }
+        return false
+    }
+
+    // An item the prelude defines or re-exports, if any.
+    function preludeItem(self, name: &str): Item? {
+        if let sym = self.ast.names.find(name) { return self.hir.itemOf(self.hir.prelude, sym) }
+        return null
+    }
+
+    // "a {x} b": each value must be text (`&str`) or have `Display`. The result is a new
+    // `string`; passed straight to a function that wants `&str`, it is given as text.
+    function checkInterp(mut self, e: u32, parts: Range, expected: u32): u32 {
+        let mayBeText = self.textArg == e
+        self.textArg = NONE
+        var sd = NONE
+        var display = NONE
+        if let s = self.preludeItem("string") {
+            if s.kind == ItemKind.Struct { sd = s.id }
+        }
+        if let d = self.preludeItem("Display") {
+            if d.kind == ItemKind.Interface { display = d.id }
+        }
+        if sd == NONE || display == NONE {
+            self.error(self.span(e), "string interpolation needs `string` and `Display` from the library")
+            self.checkArgsOf(parts)
+            return ERROR
+        }
+        for p in self.ast.idsOf(parts) {
+            match self.ast.expr(p).node {
+                .StrLit(_) => {
+                    self.check(p, NONE, true)
+                    continue
+                }
+                _ => {}
+            }
+            var t = self.resolve(self.check(p, NONE, true))
+            // "{40}": a number not otherwise fixed is shown as `int` / `float`.
+            if self.kind(t) == Kind.IntVar { t = self.unify(t, ISIZE, self.span(p), "") }
+            if self.kind(t) == Kind.FloatVar { t = self.unify(t, F64, self.span(p), "") }
+            var v = t
+            while self.kind(v) == Kind.Ref && self.kind(self.resolve(self.pointee(v))) != Kind.Str { v = self.resolve(self.pointee(v)) }
+            if let f = self.ast.formats.get(p) {
+                if (f >> FORMAT_PRECISION) != 0 && !self.types.isFloat(v) {
+                    var q = self.quote(v)
+                    self.error(self.span(p), "`.N` (digits after the point) is for `f32` and `f64`, not {q.text()}")
+                    self.help("formats: `{{x:10}}` width, `{{x:<10}}` / `{{x:>10}}` / `{{x:^10}}` left, right, centered, `{{n:05}}` zeros, `{{x:.2}}` two digits after the point")
+                }
+            }
+            if self.kind(v) == Kind.Ref || self.satisfies(v, display) { continue }
+            var q = self.quote(v)
+            self.error(self.span(p), "{q.text()} cannot be put in a string: it does not have `Display`")
+            let vk = self.kind(v)
+            if vk == Kind.Struct {
+                self.help("add `implement Display for {self.types.name(v)} {{ function format(self, out: &mut string) {{ ... }} }}`")
+            } else if vk == Kind.Param {
+                self.help("add the bound: `{self.types.name(v)}: Display`")
+            } else if vk == Kind.Optional || vk == Kind.Result {
+                self.help("take the value out first, with `if let` or `match`")
+            }
+        }
+        let want = if expected != NONE { self.resolve(expected) } else { NONE }
+        if want != NONE && self.kind(want) == Kind.Ref && self.kind(self.resolve(self.pointee(want))) == Kind.Str {
+            if !mayBeText {
+                self.error(self.span(e), "this makes a `string` (text that owns its memory), but `&str` is needed here")
+                self.help("keep the string in a variable (`let text = \"...\"`) and use `text.text()`")
+            }
+            return want
+        }
+        return self.structTypes.at(sd as usize)
+    }
+
+    // ---- constant values ---------------------------------------------------------------------
+
+    public function marks(self): Marks {
+        return Marks {
+            vars: self.vars.len(), literals: self.literals.len(), negations: self.negations.len(),
+            uses: self.constUses.len(),
+        }
+    }
+
+    // The settled type of a checked expression.
+    function exprType(mut self, e: u32): u32 {
+        let t = self.exprTypes.at(e as usize)
+        return if t == NONE { ERROR } else { self.resolve(t) }
+    }
+
+    function bitsOf(self, t: u32): u32 { return self.types.get(t).bits }
+    function signedOf(self, t: u32): bool { return self.types.get(t).isSigned }
+
+    // Keeps the low bits of `raw` that type `t` has, sign- or zero-extended to 64 bits.
+    function normalize(self, t: u32, raw0: u64): u64 {
+        let bits = self.bitsOf(t)
+        if bits >= 64 { return raw0 }
+        let mask = ((1 as u64) << (bits as u64)).wrappingSub(1)
+        var raw = raw0 & mask
+        if self.signedOf(t) && bits > 0 && ((raw >> ((bits - 1) as u64)) & 1) == 1 { raw = raw | !mask }
+        return raw
+    }
+
+    function fitsSigned(self, t: u32, v: i64): bool {
+        let bits = self.bitsOf(t)
+        if !self.signedOf(t) { return v >= 0 && (bits >= 64 || ((v as u64) >> (bits as u64)) == 0) }
+        if bits >= 64 { return true }
+        let limit = (1 as i64) << ((bits - 1) as i64)
+        return v >= -limit && v < limit
+    }
+
+    function fitsUnsigned(self, t: u32, v: u64): bool {
+        let bits = self.bitsOf(t)
+        return bits >= 64 || (v >> (bits as u64)) == 0
+    }
+
+    function roundFloat(self, t: u32, f: f64): f64 {
+        return if self.bitsOf(t) == 32 { (f as f32) as f64 } else { f }
+    }
+
+    // Float to integer, like `as` at run time: rounds toward zero, saturates, NaN becomes 0.
+    function floatToInt(self, t: u32, f0: f64): u64 {
+        if f0 != f0 { return 0 }
+        let f = trunc(f0)
+        let bits = self.bitsOf(t)
+        if self.signedOf(t) {
+            let lo = if bits >= 64 { -9223372036854775808.0 } else { -pow2(bits - 1) }
+            let hi = -lo
+            if f <= lo { return if bits >= 64 { I64_MIN_BITS } else { (lo as i64) as u64 } }
+            if f >= hi { return if bits >= 64 { I64_MIN_BITS - 1 } else { ((hi as i64) - 1) as u64 } }
+            return (f as i64) as u64
+        }
+        if f <= 0.0 { return 0 }
+        let hi = if bits >= 64 { 18446744073709551616.0 } else { pow2(bits) }
+        if f >= hi { return if bits >= 64 { 0xFFFFFFFFFFFFFFFF } else { ((1 as u64) << (bits as u64)) - 1 } }
+        return f as u64
+    }
+
+    function overflow(mut self, e: u32, t: u32): ConstValue {
+        var q = self.quote(t)
+        self.error(self.span(e), "the result does not fit in {q.text()}")
+        self.note("this is computed while compiling, because it is part of a constant")
+        return failed()
+    }
+
+    // The value of an expression that passed constShapeOk and type checking. Reports
+    // overflow, division by zero and shifts by too many bits.
+    public function evalConst(mut self, e: u32): ConstValue {
+        let t = self.exprType(e)
+        match self.ast.expr(e).node {
+            .IntLit(digits, suffix, value, tooLarge) => {
+                if tooLarge { return failed() }
+                if self.types.isFloat(t) { return floatValue(self.roundFloat(t, value as f64)) }
+                return intValue(self.normalize(t, value))
+            }
+            .FloatLit(digits, suffix, value) => return floatValue(self.roundFloat(t, value)),
+            .BoolLit(v) => return intValue(if v { 1 } else { 0 }),
+            .CharLit(v) => return intValue(v as u64),
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Const(c) => {
+                        if !self.constOk.at(c as usize) || self.ast.consts.at(c as usize).isStatic { return failed() }
+                        var out = ConstValue { ok: true, bits: self.constBits.at(c as usize), f: self.constFloat.at(c as usize) }
+                        // used here with type t (already range-checked)
+                        if self.constFlexible.at(c as usize) {
+                            if self.types.isFloat(t) { out.f = self.roundFloat(t, out.f) }
+                            if self.types.isInt(t) { out.bits = self.normalize(t, out.bits) }
+                        }
+                        return out
+                    }
+                    _ => return failed(),
+                }
+            }
+            .Unary(op, operand) => {
+                let v = self.evalConst(operand)
+                if !v.ok { return failed() }
+                if op == UnaryOp.Not { return intValue(if t == BOOL { v.bits ^ 1 } else { self.normalize(t, !v.bits) }) }
+                if self.types.isFloat(t) { return floatValue(-v.f) }
+                // The operand of `-5` was range-checked as negative already.
+                let literal = match self.ast.expr(operand).node {
+                    .IntLit(_, _, _, _) => true,
+                    _ => false,
+                }
+                if !literal && self.signedOf(t) && v.bits == I64_MIN_BITS { return self.overflow(e, t) }
+                let r = (0 as i64).wrappingSub(v.bits as i64)
+                if !literal && !self.fitsSigned(t, r) { return self.overflow(e, t) }
+                return intValue(self.normalize(t, r as u64))
+            }
+            .Cast(operand, target) => {
+                let s = self.exprType(operand)
+                let v = self.evalConst(operand)
+                if !v.ok { return failed() }
+                if self.types.isFloat(s) && self.types.isFloat(t) { return floatValue(self.roundFloat(t, v.f)) }
+                if self.types.isFloat(s) { return intValue(self.normalize(t, self.floatToInt(t, v.f))) }
+                if self.types.isFloat(t) {
+                    let f = if self.signedOf(s) { (v.bits as i64) as f64 } else { v.bits as f64 }
+                    return floatValue(self.roundFloat(t, f))
+                }
+                return intValue(self.normalize(t, v.bits)) // int, bool and char: keep the low bits
+            }
+            .Binary(op, lhs, rhs) => return self.evalBinary(e, t, op, lhs, rhs),
+            _ => return failed(),
+        }
+    }
+
+    function evalBinary(mut self, e: u32, t: u32, op: BinaryOp, lhs: u32, rhs: u32): ConstValue {
+        let l = self.evalConst(lhs)
+        if !l.ok { return failed() }
+        let r = self.evalConst(rhs)
+        if !r.ok { return failed() }
+        let ot = self.exprType(lhs) // the operands' type (t is bool for comparisons)
+        if op == BinaryOp.And { return intValue(l.bits & r.bits) }
+        if op == BinaryOp.Or { return intValue(l.bits | r.bits) }
+        if isComparison(op) {
+            var c = 0 // -1, 0, 1
+            if self.types.isFloat(ot) {
+                if l.f != l.f || r.f != r.f { return intValue(if op == BinaryOp.Ne { 1 } else { 0 }) }
+                c = if l.f < r.f { -1 } else if l.f > r.f { 1 } else { 0 }
+            } else if self.types.isInt(ot) && self.signedOf(ot) {
+                let x = l.bits as i64
+                let y = r.bits as i64
+                c = if x < y { -1 } else if x > y { 1 } else { 0 }
+            } else {
+                c = if l.bits < r.bits { -1 } else if l.bits > r.bits { 1 } else { 0 }
+            }
+            let res = match op {
+                .Eq => c == 0,
+                .Ne => c != 0,
+                .Lt => c < 0,
+                .Le => c <= 0,
+                .Gt => c > 0,
+                .Ge => c >= 0,
+                _ => false,
+            }
+            return intValue(if res { 1 } else { 0 })
+        }
+        if self.types.isFloat(t) {
+            var f = 0.0
+            match op {
+                .Add => f = l.f + r.f,
+                .Sub => f = l.f - r.f,
+                .Mul => f = l.f * r.f,
+                .Div => f = l.f / r.f,
+                .Rem => f = fmod(l.f, r.f),
+                _ => return failed(),
+            }
+            return floatValue(self.roundFloat(t, f))
+        }
+        match op {
+            .BitAnd => return intValue(l.bits & r.bits),
+            .BitOr => return intValue(l.bits | r.bits),
+            .BitXor => return intValue(l.bits ^ r.bits),
+            .Shl | .Shr => {
+                let rt = self.exprType(rhs)
+                let negative = self.signedOf(rt) && (r.bits as i64) < 0
+                let bits = self.bitsOf(t)
+                if negative || r.bits >= (bits as u64) || r.bits >= 64 {
+                    var q = self.quote(t)
+                    if negative {
+                        self.error(self.span(rhs), "cannot shift {q.text()} by {r.bits as i64} bits")
+                    } else {
+                        self.error(self.span(rhs), "cannot shift {q.text()} by {r.bits} bits")
+                    }
+                    self.note("{q.text()} has {bits} bits")
+                    return failed()
+                }
+                if op == BinaryOp.Shl { return intValue(self.normalize(t, l.bits << r.bits)) }
+                if self.signedOf(t) { return intValue(((l.bits as i64) >> (r.bits as i64)) as u64) }
+                return intValue(l.bits >> r.bits)
+            }
+            _ => {}
+        }
+        if (op == BinaryOp.Div || op == BinaryOp.Rem) && r.bits == 0 {
+            self.error(self.span(rhs), "division by zero in a constant")
+            return failed()
+        }
+        if self.signedOf(t) {
+            let x = l.bits as i64
+            let y = r.bits as i64
+            let min = I64_MIN_BITS as i64
+            let max = (I64_MIN_BITS - 1) as i64
+            var z: i64 = 0
+            match op {
+                .Add => {
+                    if (y > 0 && x > max - y) || (y < 0 && x < min - y) { return self.overflow(e, t) }
+                    z = x + y
+                }
+                .Sub => {
+                    if (y < 0 && x > max + y) || (y > 0 && x < min + y) { return self.overflow(e, t) }
+                    z = x - y
+                }
+                .Mul => {
+                    if x != 0 && y != 0 {
+                        if (x == -1 && y == min) || (y == -1 && x == min) { return self.overflow(e, t) }
+                        z = x.wrappingMul(y)
+                        if z / y != x { return self.overflow(e, t) }
+                    }
+                }
+                .Div => {
+                    if x == min && y == -1 { return self.overflow(e, t) }
+                    z = x / y
+                }
+                .Rem => z = if y == -1 { 0 } else { x % y },
+                _ => return failed(),
+            }
+            if !self.fitsSigned(t, z) { return self.overflow(e, t) }
+            return intValue(self.normalize(t, z as u64))
+        }
+        let x = l.bits
+        let y = r.bits
+        var z: u64 = 0
+        match op {
+            .Add => {
+                z = x.wrappingAdd(y)
+                if z < x { return self.overflow(e, t) }
+            }
+            .Sub => {
+                if y > x { return self.overflow(e, t) }
+                z = x - y
+            }
+            .Mul => {
+                z = x.wrappingMul(y)
+                if x != 0 && z / x != y { return self.overflow(e, t) }
+            }
+            .Div => z = x / y,
+            .Rem => z = x % y,
+            _ => return failed(),
+        }
+        if !self.fitsUnsigned(t, z) { return self.overflow(e, t) }
+        return intValue(z)
+    }
+
+    // The values of the scalar elements of an array constant (checked, not kept yet).
+    function constLeaves(mut self, e: u32): bool {
+        match self.ast.expr(e).node {
+            .ArrayLit(elems, repeatValue, repeatCount) => {
+                if repeatValue != NONE { return self.constLeaves(repeatValue) }
+                var ok = true
+                for x in self.ast.idsOf(elems) { ok = self.constLeaves(x) && ok }
+                return ok
+            }
+            .StrLit(_) => return true,
+            .Name(_) => {
+                match self.hir.exprs.at(e as usize) {
+                    .Const(c) => {
+                        let ct = self.constTypes.at(c as usize)
+                        if ct != NONE && (self.kind(ct) == Kind.Array || self.kind(ct) == Kind.Ref) { return self.constOk.at(c as usize) }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return self.evalConst(e).ok
+    }
+}

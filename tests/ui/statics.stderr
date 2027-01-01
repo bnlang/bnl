@@ -1,0 +1,37 @@
+error: a static's first value must be computable while compiling
+ --> tests/ui/statics.bnl:4:25
+  |
+4 | static FROM_CALL: u32 = start()
+  |                         ^^^^^^^
+  = help: use numbers, `true`/`false`, characters, text, arrays of these, other constants, operators and `as`; use `let` for other values
+
+error: a constant's value cannot come from the static `COUNT`: a static changes
+ --> tests/ui/statics.bnl:5:26
+  |
+5 | const FROM_STATIC: u32 = COUNT + 1
+  |                          ^^^^^
+
+error: using the static `COUNT` is unsafe
+  --> tests/ui/statics.bnl:10:5
+   |
+10 |     COUNT += 1
+   |     ^^^^^
+   = note: other threads and interrupt handlers may change it at the same time
+   = help: wrap it in `unsafe { ... }`
+
+error: using the static `COUNT` is unsafe
+  --> tests/ui/statics.bnl:11:13
+   |
+11 |     let x = COUNT
+   |             ^^^^^
+   = note: other threads and interrupt handlers may change it at the same time
+   = help: wrap it in `unsafe { ... }`
+
+error: a static cannot be a pattern: its value changes
+  --> tests/ui/statics.bnl:13:9
+   |
+13 |         COUNT => {}
+   |         ^^^^^
+   = help: compare with `==` instead
+
+bnl0: 5 errors

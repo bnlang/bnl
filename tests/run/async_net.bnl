@@ -1,0 +1,112 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// Async TCP (AsyncTcpListener, AsyncTcpStream), the async HTTP server and client,
+// Child.waitAsync, Command.outputAsync and task.blocking, all on one thread with std.task.
+import std.task
+import std.http
+import std.http { Request, Response }
+import std.net { AsyncTcpStream, AsyncTcpListener }
+import std.process
+import std.time { Duration }
+import alloc.list { List }
+import core.json
+import core.text
+
+async function echo(client: AsyncTcpStream) {
+    var c = client
+    var buffer: [256]u8 = [0; 256]
+    for {
+        let got = await c.read(&mut buffer) or err { 0 }
+        if got == 0 { break }
+        await c.writeAll(&buffer[0..got]) or err {}
+    }
+}
+
+async function echoServer(listener: AsyncTcpListener, count: u32) {
+    var l = listener
+    for i in 0..count {
+        let c = await l.accept() or err { return }
+        task.spawn(echo(c))
+    }
+}
+
+async function echoClient(port: u16, id: u32): u32! {
+    var s = await AsyncTcpStream.connect("127.0.0.1:{port}")?
+    var good: u32 = 0
+    var buffer: [64]u8 = [0; 64]
+    for round in 0..5 {
+        let text = "client {id} round {round}"
+        await s.writeAll(text.bytes())?
+        await s.readExact(&mut buffer[0..text.len()])?
+        var same = true
+        for k in 0..text.len() { if buffer[k] != text.bytes()[k] { same = false } }
+        if same { good += 1 }
+        await task.yieldNow()
+    }
+    return good
+}
+
+async function hello(req: Request): Response {
+    await task.sleep(Duration.millis(5))
+    if req.path() == "/json" {
+        let v = req.parseJson() or err { return Response.plain(400, "bad json\n") }
+        return Response.plain(200, "name {v.get("name").text()}\n")
+    }
+    return Response.plain(200, "hello {req.path()}\n")
+}
+
+async function httpServer(l: AsyncTcpListener) {
+    await http.serveAsync(l, (req) => hello(req)) or err { println("server: {err.message}") }
+}
+
+async function get(port: u16, i: u32): bool {
+    let res = await http.getAsync("http://127.0.0.1:{port}/n{i}") or err { return false }
+    let t = res.text() or err { return false }
+    return res.status == 200 && t.text() == "hello /n{i}\n"
+}
+
+function slowSum(n: u64): u64 {
+    var s: u64 = 0
+    for i in 0..n { s = s + i % 7 }
+    return s
+}
+
+async function run(): ! {
+    // 20 echo clients at once
+    var l = AsyncTcpListener.bind("127.0.0.1:0")?
+    let port = (l.localAddress()?).port
+    let server = task.spawn(echoServer(l, 20))
+    var clients: List[Future[u32!]] = List.new()
+    for i in 0..20 { clients.push(echoClient(port, i)) }
+    var echoed: u32 = 0
+    var results = await task.all(clients)
+    while let r = results.pop() { echoed += r or err { 0 } }
+    await server.wait()
+    println("echo: {echoed} of 100")
+
+    // HTTP: 30 requests at once, and JSON
+    let hl = AsyncTcpListener.bind("127.0.0.1:0")?
+    let hport = (hl.localAddress()?).port
+    task.spawn(httpServer(hl))
+    var gets: List[Future[bool]] = List.new()
+    for i in 0..30 { gets.push(get(hport, i)) }
+    var ok = 0
+    for g in (await task.all(gets)) { if g { ok += 1 } }
+    println("http: {ok} of 30")
+    var body = json.object()
+    body.set("name", json.text("বাংলা"))
+    let res = await http.postJsonAsync("http://127.0.0.1:{hport}/json", &body)?
+    println("json: {res.status} {text.trim((res.text()?).text())}")
+
+    // programs and blocking work, while a timer task runs
+    let r = await process.shellCommand("echo hello").outputAsync()?
+    println("output: {text.trim(r.outText().text())} {r.code}")
+    var child = process.shellCommand("exit 3").spawn()?
+    println("exit code {await child.waitAsync()?}")
+    let n: u64 = 1000000
+    println("sum {await task.blocking(move () => slowSum(n))}")
+}
+
+function main() {
+    task.block(run()) or err { println("error: {err.message}") }
+}

@@ -1,0 +1,887 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Type checking (app.types.check): the functions of Checker for match: patterns and
+// exhaustiveness.
+
+import alloc.list { List }
+import core.text
+import app.ast.ast { NONE, Range, TypeKind, PatternKind }
+import app.hir.hir { key }
+import app.types.types { Kind, ERROR, UNIT, NEVER, BOOL, CHAR }
+import app.types.check { Checker, I64_MIN_BITS, Matrix, SYNTH, Subst, Synth, hexText, insertSorted, segmentEnd }
+
+implement Checker {
+    // ---- match -------------------------------------------------------------------------------
+
+    function checkMatch(mut self, e: u32, value: u32, arms: Range, expected: u32, wantValue: bool): u32 {
+        let vt = self.resolve(self.check(value, NONE, true))
+        var t = vt
+        // match through references: `match self`
+        while self.kind(t) == Kind.Ref { t = self.pointee(t) }
+        if self.kind(t) == Kind.Result { return self.checkResultMatch(e, vt, t, arms, expected, wantValue) }
+        if self.kind(t) == Kind.Optional { return self.checkOptionalMatch(e, vt, t, arms, expected, wantValue) }
+        let k = self.kind(t)
+        let okType = k == Kind.Enum || self.types.isInt(t) || t == CHAR || t == BOOL || self.types.isError(t) || self.types.isNever(t)
+        if !okType {
+            var v = self.valueOf(t)
+            self.error(self.span(value), "`match` cannot be used on {v.text()}")
+            if self.types.isFloat(t) {
+                self.help("compare floats with `if` and `<` / `>` instead")
+            } else if k == Kind.Str {
+                self.note("matching text is not supported yet")
+            } else {
+                self.note("`match` works on enums, integers, `char` and `bool`")
+            }
+            t = ERROR
+        }
+        var result = NONE
+        var allNever = true
+        let wrap = wantValue && expected != NONE && self.isWrapper(self.resolve(expected))
+        // Matching something borrowed (through a reference, or an element): parts that are
+        // not Copy are bound as references to them, as they cannot be taken out.
+        let mode: u8 = if self.kind(vt) == Kind.Ref { if self.isMut(vt) { 2 } else { 1 } } else { self.borrowedPlace(value) }
+        for k2 in 0..arms.count {
+            let arm = self.ast.arms.at((arms.start + k2) as usize)
+            self.bindMode = mode
+            self.checkPattern(arm.pattern, t)
+            self.bindMode = 0
+            if arm.guard != NONE {
+                let gt = self.check(arm.guard, BOOL, true)
+                self.coerce(gt, BOOL, self.span(arm.guard), "but the condition after `if` must be `bool`")
+            }
+            let bt = self.check(arm.body, if wantValue { expected } else { NONE }, wantValue)
+            if !self.isNeverType(bt) { allNever = false }
+            if wrap {
+                self.coerceExpr(arm.body, bt, expected, "")
+            } else if wantValue {
+                result = if result == NONE { bt } else { self.unify(result, bt, self.span(arm.body), "the arms of this `match` have different types") }
+            }
+        }
+        self.matches.push(e)
+        if arms.count == 0 { return NEVER } // only possible for an enum with no variants
+        if wrap { return if allNever { NEVER } else { expected } }
+        if wantValue { return result }
+        return if allNever { NEVER } else { UNIT }
+    }
+
+    // `match` on a T!E: arms `.Ok(pattern)`, `.Error(pattern)` (and `_`, a name). Every value must
+    // be matched: an arm `.Ok(x)` (or `.Ok(_)`) and one `.Error(e)`, or one for both, without `if`.
+    function checkResultMatch(mut self, e: u32, vt: u32, t: u32, arms: Range, expected: u32, wantValue: bool): u32 {
+        var result = NONE
+        var allNever = true
+        let wrap = wantValue && expected != NONE && self.isWrapper(self.resolve(expected))
+        let mode: u8 = if self.kind(vt) == Kind.Ref { if self.isMut(vt) { 2 } else { 1 } } else { 0 }
+        for k in 0..arms.count {
+            let arm = self.ast.arms.at((arms.start + k) as usize)
+            self.bindMode = mode
+            self.checkPattern(arm.pattern, t)
+            self.bindMode = 0
+            if arm.guard != NONE {
+                let gt = self.check(arm.guard, BOOL, true)
+                self.coerce(gt, BOOL, self.span(arm.guard), "but the condition after `if` must be `bool`")
+            }
+            let bt = self.check(arm.body, if wantValue { expected } else { NONE }, wantValue)
+            if !self.isNeverType(bt) { allNever = false }
+            if wrap {
+                self.coerceExpr(arm.body, bt, expected, "")
+            } else if wantValue {
+                result = if result == NONE { bt } else { self.unify(result, bt, self.span(arm.body), "the arms of this `match` have different types") }
+            }
+        }
+        self.matches.push(e) // every value handled? (after the function: finishResultMatch)
+        if wrap { return if allNever { NEVER } else { expected } }
+        if wantValue { return if result == NONE { NEVER } else { result } }
+        return if allNever { NEVER } else { UNIT }
+    }
+
+    // `match` on a T?: an arm `null`, and arms with patterns for the value inside (`v`, `5`,
+    // `.Circle(r)`); `_` matches both. Every value must be matched, as for an enum.
+    function checkOptionalMatch(mut self, e: u32, vt: u32, t: u32, arms: Range, expected: u32, wantValue: bool): u32 {
+        var result = NONE
+        var allNever = true
+        let wrap = wantValue && expected != NONE && self.isWrapper(self.resolve(expected))
+        let mode: u8 = if self.kind(vt) == Kind.Ref { if self.isMut(vt) { 2 } else { 1 } } else { self.borrowedPlace(self.matchValue(e)) }
+        let inner = self.resolve(self.pointee(t))
+        for k in 0..arms.count {
+            let arm = self.ast.arms.at((arms.start + k) as usize)
+            let p = arm.pattern
+            let pt = self.ast.pattern(p)
+            if self.isNullPattern(p) {
+                self.patTypes.set(p as usize, t)
+                self.patOptional.set(p as usize, 1)
+            } else if pt.kind == PatternKind.Wild {
+                self.patTypes.set(p as usize, t)
+            } else {
+                var bad = false
+                if pt.kind == PatternKind.Or {
+                    for a in self.ast.idsOf(pt.args) {
+                        if self.isNullPattern(a) && !bad {
+                            let s = self.ast.pattern(a).span
+                            self.error(s, "`null` is matched in an arm of its own")
+                            self.help("write `null => ...` as a separate arm")
+                            bad = true
+                        }
+                    }
+                }
+                self.patOptional.set(p as usize, 2)
+                self.bindMode = mode
+                if bad { // the other alternatives still give their names types
+                    self.patTypes.set(p as usize, inner)
+                    for a in self.ast.idsOf(pt.args) {
+                        if self.isNullPattern(a) { self.patTypes.set(a as usize, t) } else { self.checkPattern(a, inner) }
+                    }
+                } else {
+                    self.checkPattern(p, inner)
+                }
+                self.bindMode = 0
+            }
+            if arm.guard != NONE {
+                let gt = self.check(arm.guard, BOOL, true)
+                self.coerce(gt, BOOL, self.span(arm.guard), "but the condition after `if` must be `bool`")
+            }
+            let bt = self.check(arm.body, if wantValue { expected } else { NONE }, wantValue)
+            if !self.isNeverType(bt) { allNever = false }
+            if wrap {
+                self.coerceExpr(arm.body, bt, expected, "")
+            } else if wantValue {
+                result = if result == NONE { bt } else { self.unify(result, bt, self.span(arm.body), "the arms of this `match` have different types") }
+            }
+        }
+        self.matches.push(e) // every value handled? (after the function: finishOptionalMatch)
+        if wrap { return if allNever { NEVER } else { expected } }
+        if wantValue { return if result == NONE { NEVER } else { result } }
+        return if allNever { NEVER } else { UNIT }
+    }
+
+    function matchValue(self, e: u32): u32 {
+        return match self.ast.expr(e).node {
+            .Match(v, _) => v,
+            _ => NONE,
+        }
+    }
+
+    // The pattern `null`.
+    function isNullPattern(self, p: u32): bool {
+        let pt = self.ast.pattern(p)
+        if pt.kind != PatternKind.Literal || pt.lo == NONE { return false }
+        return match self.ast.expr(pt.lo).node {
+            .Null => true,
+            _ => false,
+        }
+    }
+
+    // `match` on a T?: null and the values are each handled by arms without `if`.
+    function finishOptionalMatch(mut self, e: u32, arms: Range, t: u32) {
+        let inner = self.resolve(self.pointee(t))
+        var nullDone = false
+        var rows = Matrix.new(1)
+        for k in 0..arms.count {
+            let arm = self.ast.arms.at((arms.start + k) as usize)
+            if arm.guard != NONE { continue }
+            let w = self.patOptional.at(arm.pattern as usize)
+            if w == 1 {
+                nullDone = true
+            } else if w == 0 {
+                nullDone = true
+                let q = [NONE]
+                rows.push(&q)
+            } else {
+                let q = [arm.pattern]
+                rows.push(&q)
+            }
+        }
+        let wild = [NONE]
+        let ts = [inner]
+        var missing = string.new()
+        if !nullDone { missing.push("`null => ...`") }
+        if self.useful(&rows, &wild, &ts) {
+            if missing.len() > 0 { missing.push(" and ") }
+            missing.push("`value => ...`")
+        }
+        if missing.len() == 0 { return }
+        self.error(self.span(e), "this `match` does not handle every value")
+        self.help("add {missing.text()} (or arms for the values left)")
+    }
+
+    // `match` on a T!E: the values and the errors are each handled by arms without `if`
+    // (`.Ok(p)` / `.Error(p)`, or `_` / a name for both).
+    function finishResultMatch(mut self, e: u32, arms: Range, t: u32) {
+        var missing = string.new()
+        for which in 1..3 {
+            let inner = self.resolve(if which == 1 { self.pointee(t) } else { self.types.get(t).errorType })
+            var rows = Matrix.new(1)
+            for k in 0..arms.count {
+                let arm = self.ast.arms.at((arms.start + k) as usize)
+                if arm.guard != NONE { continue }
+                let w = self.patResult.at(arm.pattern as usize)
+                if w == 0 && self.irrefutable(arm.pattern) {
+                    let q = [NONE]
+                    rows.push(&q)
+                } else if w == which {
+                    let args = self.ast.idsOf(self.ast.pattern(arm.pattern).args)
+                    let q = [if args.len() == 0 { NONE } else { args[0] }]
+                    rows.push(&q)
+                }
+            }
+            let wild = [NONE]
+            let ts = [inner]
+            if self.useful(&rows, &wild, &ts) {
+                if missing.len() > 0 { missing.push(" and ") }
+                missing.push(if which == 1 { "`.Ok(value) => ...`" } else { "`.Error(err) => ...`" })
+            }
+        }
+        if missing.len() == 0 { return }
+        self.error(self.span(e), "this `match` does not handle every value")
+        self.help("add {missing.text()} (or arms for the values left)")
+    }
+
+    // A pattern that matches every value: `_` or a name (not a constant).
+    function irrefutable(self, p: u32): bool {
+        let pt = self.ast.pattern(p)
+        if pt.kind == PatternKind.Wild { return true }
+        if pt.kind != PatternKind.Bind { return false }
+        return match self.hir.patterns.at(p as usize) {
+            .Local(_) => true,
+            _ => false,
+        }
+    }
+
+    // Checks pattern `p` against values of type `t` (names were resolved before).
+    function checkPattern(mut self, p: u32, t: u32) {
+        self.patTypes.set(p as usize, t)
+        let isErr = self.types.isError(t) || self.types.isNever(t)
+        let pt = self.ast.pattern(p)
+        match pt.kind {
+            .Wild => { return }
+            .Bind => {
+                match self.hir.patterns.at(p as usize) {
+                    .Const(c) => {
+                        self.patternValues(p, t, isErr) // a constant: compare with its value
+                        return
+                    }
+                    .Local(v) => {
+                        let name = self.ast.local(pt.local).name
+                        let n = self.ast.str(name)
+                        if self.kind(t) == Kind.Enum && self.findVariant(self.types.get(t).decl, name) != NONE {
+                            self.error(pt.span, "`{n}` here would match every value and name it `{n}`")
+                            self.help("to match the variant, write `.{n}`")
+                            self.patWild.set(p as usize, true)
+                            return
+                        }
+                        // Bound to a reference to the part when it cannot be taken out.
+                        var bt = t
+                        if self.bindMode != 0 && !self.isErrorType(t) && !self.isCopy(t) {
+                            bt = self.types.ref(t, self.bindMode == 2)
+                            self.refBinding.set(v as usize, 1)
+                        }
+                        if v != pt.local { // a later alternative of `|`: the variable of the first
+                            let first = self.localTypes.at(v as usize)
+                            if !self.types.isError(bt) && first != NONE && !self.isErrorType(first) && !self.sameType(first, bt) {
+                                var qt = self.quote(bt)
+                                var qf = self.quote(first)
+                                self.error(pt.span, "`{n}` is {qt.text()} here, but {qf.text()} in the first alternative")
+                            }
+                            return
+                        }
+                        self.localTypes.set(v as usize, bt)
+                    }
+                    _ => self.patWild.set(p as usize, true), // reported by name resolution
+                }
+            }
+            .Or => {
+                for alt in self.ast.idsOf(pt.args) { self.checkPattern(alt, t) }
+            }
+            .Variant => self.checkVariantPattern(p, t, isErr),
+            .Literal | .Range => self.patternValues(p, t, isErr),
+        }
+    }
+
+    function checkVariantPattern(mut self, p: u32, t: u32, isErr: bool) {
+        let pt = self.ast.pattern(p)
+        let n = self.ast.str(pt.name)
+        var en = NONE
+        if pt.typeName != NONE {
+            let te = self.ast.typeExpr(pt.typeName)
+            var named = NONE
+            if te.kind == TypeKind.Named && te.args.count == 0 && te.module == 0 {
+                // `Tree.Leaf` for a value of type Tree[i32]: the arguments are the value's.
+                match self.hir.types.at(pt.typeName as usize) {
+                    .Struct(gs) => {
+                        if self.ast.structs.at(gs as usize).typeParams.count > 0 {
+                            let same = !isErr && (self.kind(t) == Kind.Struct || self.kind(t) == Kind.Enum) && self.types.get(t).decl == gs
+                            named = if same { t } else { self.structTypes.at(gs as usize) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if named == NONE {
+                match self.hir.types.at(pt.typeName as usize) {
+                    .Struct(s) => {
+                        // reported by name resolution
+                        if !self.ast.structs.at(s as usize).isEnum { return }
+                    }
+                    .SelfType => {}
+                    // reported by name resolution
+                    .Error | .None | .Builtin(_) | .TypeParam(_) => { return }
+                    _ => {}
+                }
+                named = self.lowerType(pt.typeName)
+            }
+            if self.types.isError(named) { return }
+            if self.kind(named) != Kind.Enum {
+                if self.currentSelf != NONE { // `Self` in an `implement` block (else: reported)
+                    var q = self.quote(named)
+                    self.error(te.span, "{q.text()} is not an enum")
+                }
+                return
+            }
+            en = self.types.get(named).decl
+            if !isErr && named != t {
+                var qn = self.quote(named)
+                var qt = self.quote(t)
+                self.error(pt.span, "this pattern is for {qn.text()}, but the value is {qt.text()}")
+                return
+            }
+        } else if !isErr {
+            if self.kind(t) == Kind.Result { // .Ok(x), .Error(e)
+                let inner = if n == "Ok" { self.pointee(t) } else if n == "Error" { self.types.get(t).errorType } else { NONE }
+                if inner == NONE {
+                    for a in self.ast.idsOf(pt.args) { self.checkPattern(a, ERROR) }
+                    self.error(pt.nameSpan, "a value that may fail is matched with `.Ok(value)` or `.Error(err)`, not `.{n}`")
+                    return
+                }
+                self.patResult.set(p as usize, if n == "Ok" { 1 } else { 2 })
+                let args = self.ast.idsOf(pt.args)
+                if args.len() > 1 || (args.len() == 0 && self.kind(self.resolve(inner)) != Kind.Unit) {
+                    for a in args { self.checkPattern(a, ERROR) }
+                    self.error(pt.span, "`.{n}` holds one value: `.{n}({if n == "Ok" { "value" } else { "err" }})`")
+                    return
+                }
+                if args.len() == 1 { self.checkPattern(args[0], inner) }
+                return
+            }
+            if self.kind(t) != Kind.Enum {
+                var q = self.quote(t)
+                self.error(pt.span, "`.{n}` matches an enum variant, but the value is {q.text()}")
+                return
+            }
+            en = self.types.get(t).decl
+        }
+        if en == NONE {
+            for a in self.ast.idsOf(pt.args) { self.checkPattern(a, ERROR) }
+            return
+        }
+        let v = self.findVariant(en, pt.name)
+        if v == NONE {
+            for a in self.ast.idsOf(pt.args) { self.checkPattern(a, ERROR) }
+            self.error(pt.nameSpan, "enum `{self.ast.str(self.ast.structs.at(en as usize).name)}` has no variant `{n}`")
+            if self.ast.structs.at(en as usize).variants.count > 0 {
+                var list = self.variantList(en)
+                self.help("its variants are: {list.text()}")
+            }
+            return
+        }
+        self.patVariant.set(p as usize, v)
+        let vd = self.ast.variants.at(v as usize)
+        let count = vd.fields.count
+        if count == 0 && pt.hasParens {
+            self.error(pt.span, "`.{n}` has no data")
+            self.help("write it without `()`: `.{n}`")
+        } else if count > 0 && !pt.hasParens {
+            var blanks = string.new()
+            for i in 0..count { blanks.push(if i > 0 { ", _" } else { "_" }) }
+            self.error(pt.span, "`.{n}` has data: match it with `.{n}({blanks.text()})`")
+        } else if pt.args.count != count {
+            self.error(pt.span, "`.{n}` has {count} value{if count == 1 { "" } else { "s" }}, but the pattern has {pt.args.count}")
+        }
+        var map = if isErr { Subst.new() } else { self.substOf(t) }
+        for i, a in self.ast.idsOf(pt.args) {
+            let ft = if (i as u32) < count { self.subst(self.fieldTypes.at((vd.fields.start + i as u32) as usize), &map) } else { ERROR }
+            self.checkPattern(a, ft)
+        }
+    }
+
+    // A literal or range (or a constant): values compared with the matched value.
+    function patternValues(mut self, p: u32, t: u32, isErr: bool) {
+        let pt = self.ast.pattern(p)
+        var ok = self.patternValue(pt.lo, t, isErr)
+        if pt.kind == PatternKind.Range {
+            ok = self.patternValue(pt.hi, t, isErr) && ok
+            if ok && !isErr && !(self.types.isInt(t) || t == CHAR) {
+                var q = self.quote(t)
+                self.error(pt.span, "ranges can only match integers and `char`, not {q.text()}")
+                ok = false
+            }
+        }
+        if !ok { self.patTypes.set(p as usize, ERROR) }
+    }
+
+    function patternValue(mut self, x: u32, t: u32, isErr: bool): bool {
+        match self.ast.expr(x).node {
+            .StrLit(_) | .FloatLit(_, _, _) => return false, // reported by name resolution
+            _ => {}
+        }
+        let xt = self.check(x, if isErr { NONE } else { t }, true)
+        if !isErr { self.coerce(xt, t, self.span(x), "but the value being matched has a different type") }
+        return true
+    }
+
+    // ---- after the function: values of literal patterns, and exhaustiveness ------------------
+
+    // Is a pattern a constant compared by value (a `Bind` naming a constant)?
+    function isConstPattern(self, p: u32): bool {
+        return match self.hir.patterns.at(p as usize) {
+            .Const(_) => true,
+            _ => false,
+        }
+    }
+
+    function evalPatternValues(mut self, p: u32): bool {
+        if self.patOptional.at(p as usize) == 1 { return true } // `null`
+        let pt = self.ast.pattern(p)
+        var kind = pt.kind
+        if kind == PatternKind.Bind && self.isConstPattern(p) { kind = PatternKind.Literal }
+        match kind {
+            .Or => {
+                var ok = true
+                for a in self.ast.idsOf(pt.args) { ok = self.evalPatternValues(a) && ok }
+                return ok
+            }
+            .Variant => {
+                var ok = true
+                for a in self.ast.idsOf(pt.args) { ok = self.evalPatternValues(a) && ok }
+                return ok && (self.patVariant.at(p as usize) != NONE || self.patResult.at(p as usize) != 0)
+            }
+            .Literal | .Range => {
+                let t0 = self.patTypes.at(p as usize)
+                if t0 == NONE { return false }
+                let t = self.resolve(t0)
+                if self.types.isError(t) || !self.intLike(t) { return false }
+                let lo = self.evalConst(pt.lo)
+                if !lo.ok { return false }
+                self.patLo.set(p as usize, lo.bits)
+                if kind == PatternKind.Literal {
+                    self.patHi.set(p as usize, lo.bits)
+                    return true
+                }
+                let hi = self.evalConst(pt.hi)
+                if !hi.ok { return false }
+                let a = self.keyOf(t, lo.bits)
+                let b = self.keyOf(t, hi.bits)
+                let empty = if pt.inclusive { a > b } else { a >= b }
+                if empty {
+                    self.patEmpty.set(p as usize, true)
+                    self.error(pt.span, "this range matches nothing")
+                    self.help(if pt.inclusive { "the start must not be larger than the end" } else { "the start must be smaller than the end (`..` leaves out the end)" })
+                    return false
+                }
+                // the last value included
+                self.patHi.set(p as usize, if pt.inclusive { hi.bits } else { hi.bits.wrappingSub(1) })
+                return true
+            }
+            _ => return true,
+        }
+    }
+
+    // Integer-like values are compared as unsigned "keys": signed values are shifted so the
+    // order is kept (minimum -> 0).
+    function keyOf(self, t: u32, bits: u64): u64 {
+        return if self.kind(t) == Kind.Int && self.signedOf(t) { bits ^ I64_MIN_BITS } else { bits }
+    }
+
+    function intLike(self, t: u32): bool {
+        let k = self.kind(t)
+        return k == Kind.Int || k == Kind.Char || k == Kind.Bool
+    }
+
+    function domainLo(self, t: u32): u64 {
+        let k = self.kind(t)
+        if k == Kind.Bool || k == Kind.Char || !self.signedOf(t) { return 0 }
+        let bits = self.bitsOf(t)
+        let max = if bits >= 64 { 0xFFFFFFFFFFFFFFFF >> 1 } else { ((1 as u64) << ((bits - 1) as u64)) - 1 }
+        return self.keyOf(t, !max) // !max is the minimum, sign-extended
+    }
+
+    function domainHi(self, t: u32): u64 {
+        let k = self.kind(t)
+        if k == Kind.Bool { return 1 }
+        if k == Kind.Char { return 0x10FFFF }
+        let bits = self.bitsOf(t)
+        if !self.signedOf(t) { return if bits >= 64 { 0xFFFFFFFFFFFFFFFF } else { ((1 as u64) << (bits as u64)) - 1 } }
+        let max = if bits >= 64 { 0xFFFFFFFFFFFFFFFF >> 1 } else { ((1 as u64) << ((bits - 1) as u64)) - 1 }
+        return self.keyOf(t, max)
+    }
+
+    // ---- patterns as the usefulness algorithm sees them (real ones, and made-up ones) --------
+    // A made-up pattern's id is SYNTH + its index in `synth`. NONE stands for `_`.
+
+    function pKind(self, p: u32): PatternKind {
+        if p >= SYNTH { return if self.synth.at((p - SYNTH) as usize).isVariant { PatternKind.Variant } else { PatternKind.Literal } }
+        let k = self.ast.pattern(p).kind
+        if k == PatternKind.Bind && self.isConstPattern(p) { return PatternKind.Literal }
+        return k
+    }
+
+    function pType(mut self, p: u32): u32 {
+        if p >= SYNTH { return self.synth.at((p - SYNTH) as usize).t }
+        let t = self.patTypes.at(p as usize)
+        return if t == NONE { NONE } else { self.resolve(t) }
+    }
+
+    function pVariant(self, p: u32): u32 {
+        if p >= SYNTH { return self.synth.at((p - SYNTH) as usize).variant }
+        return self.patVariant.at(p as usize)
+    }
+
+    function pLo(self, p: u32): u64 {
+        if p >= SYNTH { return self.synth.at((p - SYNTH) as usize).bits }
+        return self.patLo.at(p as usize)
+    }
+
+    function pHi(self, p: u32): u64 {
+        if p >= SYNTH { return self.synth.at((p - SYNTH) as usize).bits }
+        return self.patHi.at(p as usize)
+    }
+
+    function pEmpty(self, p: u32): bool { return p < SYNTH && self.patEmpty.at(p as usize) }
+
+    function pArgs(self, p: u32): Range {
+        if p >= SYNTH { return Range { start: 0, count: 0 } }
+        return self.ast.pattern(p).args
+    }
+
+    function isWild(mut self, p: u32): bool {
+        if p == NONE { return true }
+        if p < SYNTH && self.patWild.at(p as usize) { return true }
+        let k = self.pKind(p)
+        if k == PatternKind.Wild || k == PatternKind.Bind { return true }
+        let t = self.pType(p)
+        return t == NONE || self.types.isError(t)
+    }
+
+    function isOr(self, p: u32): bool { return p != NONE && p < SYNTH && self.ast.pattern(p).kind == PatternKind.Or }
+
+    // Rows starting with `a | b` become one row per alternative.
+    function expand(self, m: &Matrix): Matrix {
+        var out = Matrix.new(m.width)
+        for i in 0..m.rows { self.expandRow(m.row(i), &mut out) }
+        return out
+    }
+
+    function expandRow(self, r: &[]u32, out: &mut Matrix) {
+        if r.len() > 0 && self.isOr(r[0]) {
+            var nr: List[u32] = List.new()
+            nr.pushAll(r)
+            for alt in self.ast.idsOf(self.ast.pattern(r[0]).args) {
+                nr.set(0, alt)
+                self.expandRow(nr.items(), out)
+            }
+        } else {
+            out.push(r)
+        }
+    }
+
+    // Rows that match variant `v` of the first column, with its data as new columns.
+    function specialize(mut self, m: &Matrix, v: u32, arity: u32): Matrix {
+        var out = Matrix.new(arity as usize + m.width - 1)
+        var nr: List[u32] = List.new()
+        for i in 0..m.rows {
+            let r = m.row(i)
+            let h = r[0]
+            nr.clear()
+            if self.isWild(h) {
+                for k in 0..arity { nr.push(NONE) }
+            } else if self.pKind(h) == PatternKind.Variant && self.pVariant(h) == v {
+                let args = self.pArgs(h)
+                for k in 0..arity { nr.push(if k < args.count { self.ast.ids.at((args.start + k) as usize) } else { NONE }) }
+            } else {
+                continue
+            }
+            nr.pushAll(&r[1..])
+            out.push(nr.items())
+        }
+        return out
+    }
+
+    // Rows whose first pattern includes all values lo..=hi (a segment between boundaries).
+    function specializeRange(mut self, m: &Matrix, lo: u64, hi: u64): Matrix {
+        var out = Matrix.new(m.width - 1)
+        for i in 0..m.rows {
+            let r = m.row(i)
+            let h = r[0]
+            if !self.isWild(h) {
+                if self.pEmpty(h) { continue }
+                let t = self.pType(h)
+                let a = self.keyOf(t, self.pLo(h))
+                let b = self.keyOf(t, self.pHi(h))
+                if a > lo || b < hi { continue }
+            }
+            out.push(&r[1..])
+        }
+        return out
+    }
+
+    function defaultRows(mut self, m: &Matrix): Matrix {
+        var out = Matrix.new(m.width - 1)
+        for i in 0..m.rows {
+            let r = m.row(i)
+            if self.isWild(r[0]) { out.push(&r[1..]) }
+        }
+        return out
+    }
+
+    // Splits lo..=hi into pieces where every pattern in the first column either includes a
+    // piece completely or not at all: the start of each piece, in order.
+    function segments(mut self, m: &Matrix, lo: u64, hi: u64): List[u64] {
+        var starts: List[u64] = List.new()
+        starts.push(lo)
+        for i in 0..m.rows {
+            let h = m.row(i)[0]
+            if self.isWild(h) || self.pEmpty(h) { continue }
+            let t = self.pType(h)
+            let a = self.keyOf(t, self.pLo(h))
+            let b = self.keyOf(t, self.pHi(h))
+            if a > lo && a <= hi { insertSorted(&mut starts, a) }
+            if b >= lo && b < hi { insertSorted(&mut starts, b + 1) }
+        }
+        return starts
+    }
+
+    // Some value matches row `q` but no row of `matrix` (columns of types `ts`).
+    function useful(mut self, matrix: &Matrix, q: &[]u32, ts: &[]u32): bool {
+        if q.len() == 0 { return matrix.rows == 0 }
+        let h = q[0]
+        if self.isOr(h) {
+            var nq: List[u32] = List.new()
+            nq.pushAll(q)
+            var found = false
+            for alt in self.ast.idsOf(self.ast.pattern(h).args) {
+                nq.set(0, alt)
+                if self.useful(matrix, nq.items(), ts) {
+                    found = true
+                    break
+                }
+            }
+            return found
+        }
+        var m = self.expand(matrix)
+        let t = ts[0]
+        let rest = &ts[1..]
+        var out = false
+        if !self.isWild(h) {
+            if self.pKind(h) == PatternKind.Variant {
+                out = self.tryVariant(&m, q, t, rest, self.pVariant(h))
+            } else if !self.pEmpty(h) {
+                // A literal or range: useful if one of its pieces is.
+                let a = self.keyOf(self.pType(h), self.pLo(h))
+                let b = self.keyOf(self.pType(h), self.pHi(h))
+                out = self.usefulPieces(&m, &q[1..], rest, a, b)
+            }
+        } else if self.kind(t) == Kind.Enum {
+            // `_`: useful if it covers a value no row covers.
+            let d = self.ast.structs.at(self.types.get(t).decl as usize)
+            var complete = true
+            for k in 0..d.variants.count {
+                let v = d.variants.start + k
+                var seen = false
+                for i in 0..m.rows {
+                    let r0 = m.row(i)[0]
+                    if !self.isWild(r0) && self.pKind(r0) == PatternKind.Variant && self.pVariant(r0) == v { seen = true }
+                }
+                if !seen { complete = false }
+            }
+            if !complete {
+                var dm = self.defaultRows(&m)
+                out = self.useful(&dm, &q[1..], rest)
+            } else {
+                for k in 0..d.variants.count {
+                    if self.tryVariant(&m, q, t, rest, d.variants.start + k) {
+                        out = true
+                        break
+                    }
+                }
+            }
+        } else if self.intLike(t) {
+            out = self.usefulPieces(&m, &q[1..], rest, self.domainLo(t), self.domainHi(t))
+        } else {
+            var dm = self.defaultRows(&m)
+            out = self.useful(&dm, &q[1..], rest)
+        }
+        return out
+    }
+
+    function usefulPieces(mut self, m: &Matrix, qTail: &[]u32, rest: &[]u32, lo: u64, hi: u64): bool {
+        var starts = self.segments(m, lo, hi)
+        var out = false
+        for i in 0..starts.len() {
+            var sm = self.specializeRange(m, starts.at(i), segmentEnd(&starts, i, hi))
+            let u = self.useful(&sm, qTail, rest)
+            if u {
+                out = true
+                break
+            }
+        }
+        return out
+    }
+
+    function tryVariant(mut self, m: &Matrix, q: &[]u32, t: u32, rest: &[]u32, v: u32): bool {
+        let vd = self.ast.variants.at(v as usize)
+        let arity = vd.fields.count
+        var qm = Matrix.new(q.len())
+        qm.push(q)
+        var nqm = self.specialize(&qm, v, arity)
+        var sm = self.specialize(m, v, arity)
+        var nts: List[u32] = List.new()
+        var map = self.substOf(t)
+        for k in 0..arity { nts.push(self.subst(self.fieldTypes.at((vd.fields.start + k) as usize), &map)) }
+        nts.pushAll(rest)
+        let out = self.useful(&sm, nqm.row(0), nts.items())
+        return out
+    }
+
+    function mentionsVariant(self, p: u32, v: u32): bool {
+        if p == NONE { return false }
+        let k = self.pKind(p)
+        if k == PatternKind.Variant { return self.pVariant(p) == v }
+        if k == PatternKind.Or {
+            for a in self.ast.idsOf(self.pArgs(p)) {
+                if self.mentionsVariant(a, v) { return true }
+            }
+        }
+        return false
+    }
+
+    function makeSynth(mut self, t: u32, isVariant: bool, variant: u32, bits: u64): u32 {
+        self.synth.push(Synth { isVariant, t, variant, bits })
+        return SYNTH + (self.synth.len() - 1) as u32
+    }
+
+    // A value shown in "not handled: ...".
+    function keyText(self, t: u32, key: u64): string {
+        let bits = if self.kind(t) == Kind.Int && self.signedOf(t) { key ^ I64_MIN_BITS } else { key }
+        if self.kind(t) == Kind.Char {
+            var out = string.from("'")
+            if bits >= 0x20 && bits < 0x7F && bits != 0x27 && bits != 0x5C {
+                out.pushByte(bits as u8)
+            } else {
+                out.push("\\u{{")
+                out.push(hexText(bits).text())
+                out.push("}}")
+            }
+            out.push("'")
+            return out
+        }
+        if self.signedOf(t) { return "{bits as i64}" }
+        return "{bits}"
+    }
+
+    function finishMatch(mut self, e: u32) {
+        var value = NONE
+        var arms = Range { start: 0, count: 0 }
+        match self.ast.expr(e).node {
+            .Match(v, a) => {
+                value = v
+                arms = a
+            }
+            _ => { return }
+        }
+        var ok = true
+        for k in 0..arms.count { ok = self.evalPatternValues(self.ast.arms.at((arms.start + k) as usize).pattern) && ok }
+        var t = self.exprType(value)
+        while self.kind(t) == Kind.Ref { t = self.pointee(t) }
+        // errors were reported already
+        if !ok || self.types.isError(t) || self.types.isNever(t) { return }
+        if self.kind(t) == Kind.Result {
+            self.finishResultMatch(e, arms, t)
+            return
+        }
+        if self.kind(t) == Kind.Optional {
+            self.finishOptionalMatch(e, arms, t)
+            return
+        }
+
+        var rows = Matrix.new(1)
+        let ts = [t]
+        for k in 0..arms.count {
+            let arm = self.ast.arms.at((arms.start + k) as usize)
+            let q = [arm.pattern]
+            if !self.useful(&rows, &q, &ts) {
+                let ps = self.ast.pattern(arm.pattern).span
+                self.diag.warning(ps.lo, ps.hi, "this arm is never used")
+                self.label("the arms above already match every value it matches")
+            }
+            if arm.guard == NONE { rows.push(&q) }
+        }
+        let wild = [NONE]
+        if !self.useful(&rows, &wild, &ts) {
+            return
+        }
+
+        // Not every value is handled: say which.
+        var missing = string.new()
+        if self.kind(t) == Kind.Enum {
+            let d = self.ast.structs.at(self.types.get(t).decl as usize)
+            for k in 0..d.variants.count {
+                let v = d.variants.start + k
+                let q = [self.makeSynth(t, true, v, 0)]
+                if !self.useful(&rows, &q, &ts) { continue }
+                let vd = self.ast.variants.at(v as usize)
+                var partly = false
+                for j in 0..arms.count {
+                    if self.mentionsVariant(self.ast.arms.at((arms.start + j) as usize).pattern, v) { partly = true }
+                }
+                if missing.len() > 0 { missing.push(", ") }
+                let text = "`.{self.ast.str(vd.name)}{if vd.fields.count == 0 { "`" } else { "(...)`" }}"
+                if partly { missing.push("some {text.text()} values") } else { missing.push(text.text()) }
+            }
+        } else if t == BOOL {
+            let f = [self.makeSynth(t, false, NONE, 0)]
+            if self.useful(&rows, &f, &ts) { missing.push("`false`") }
+            let tr = [self.makeSynth(t, false, NONE, 1)]
+            if self.useful(&rows, &tr, &ts) {
+                if missing.len() > 0 { missing.push(", ") }
+                missing.push("`true`")
+            }
+        } else if self.intLike(t) {
+            // Name the first few values no arm covers.
+            var flat = self.expand(&rows)
+            let lo = self.domainLo(t)
+            let hi = self.domainHi(t)
+            var starts = self.segments(&flat, lo, hi)
+            var shown = 0
+            for i in 0..starts.len() {
+                let a = starts.at(i)
+                let b = segmentEnd(&starts, i, hi)
+                var sm = self.specializeRange(&flat, a, b)
+                let covered = sm.rows > 0
+                if covered { continue }
+                if missing.len() > 0 { missing.push(", ") }
+                if shown == 3 {
+                    missing.push("...")
+                    break
+                }
+                var x = self.keyText(t, a)
+                missing.push("`")
+                missing.push(x.text())
+                if a != b {
+                    var y = self.keyText(t, b)
+                    missing.push("..=")
+                    missing.push(y.text())
+                }
+                missing.push("`")
+                shown += 1
+            }
+        }
+        self.error(self.span(value), "this `match` does not handle every possible value")
+        if missing.len() > 0 {
+            self.note("not handled: {missing.text()}")
+            self.help("add arms for them, or `_ => ...` for everything else")
+        } else {
+            self.note("some {if t == CHAR { "characters" } else { "numbers" }} are not handled")
+            self.help("add `_ => ...` for everything else")
+        }
+        self.synth.clear()
+    }
+}

@@ -1,0 +1,109 @@
+error: `helper` is private to module `shapes`
+ --> tests/ui/module_errors.bnl:4:37
+  |
+4 | import app.modules.shapes { Square, helper, Missing }
+  |                                     ^^^^^^
+  = note: only `public` items can be used from other files
+  = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: module `shapes` has no `Missing`
+ --> tests/ui/module_errors.bnl:4:45
+  |
+4 | import app.modules.shapes { Square, helper, Missing }
+  |                                             ^^^^^^^
+
+error: `twice` is imported, but this file also defines `twice`
+ --> tests/ui/module_errors.bnl:5:29
+  |
+5 | import app.modules.shapes { twice }
+  |                             ^^^^^
+  = help: rename one of them, or import it with another name: `twice as other`
+
+error: `helper` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:10:20
+   |
+10 |     let a = shapes.helper()
+   |                    ^^^^^^
+   = note: only `public` items can be used from other files
+   = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: `LIMIT` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:11:20
+   |
+11 |     let b = shapes.LIMIT
+   |                    ^^^^^
+   = note: only `public` items can be used from other files
+   = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: `Internal` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:12:12
+   |
+12 |     let c: shapes.Internal = shapes.Internal { v: 1 }
+   |            ^^^^^^^^^^^^^^^
+   = note: only `public` items can be used from other files
+   = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: `Internal` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:12:30
+   |
+12 |     let c: shapes.Internal = shapes.Internal { v: 1 }
+   |                              ^^^^^^^^^^^^^^^
+   = note: only `public` items can be used from other files
+   = help: mark it `public` in tests/ui/modules/shapes.bnl to share it
+
+error: field `secret` of `Square` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:13:31
+   |
+13 |     let s = Square { side: 1, secret: 2 }
+   |                               ^^^^^^
+   = help: create the value with a public function of `Square` (like `new`), or mark the field `public`
+
+error: field `secret` of `Square` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:14:27
+   |
+14 |     let d = Square.new(2).secret
+   |                           ^^^^^^
+   = help: mark the field `public` to use it from other files, or use a public function
+
+error: method `hidden` of `Square` is private to module `shapes`
+  --> tests/ui/module_errors.bnl:15:27
+   |
+15 |     let e = Square.new(2).hidden()
+   |                           ^^^^^^
+   = help: mark it `public` to use it from other files
+
+error: module `shapes` has no `unknown`
+  --> tests/ui/module_errors.bnl:16:20
+   |
+16 |     let f = shapes.unknown(1)
+   |                    ^^^^^^^
+
+error: `shapes` is a module, not a value
+  --> tests/ui/module_errors.bnl:17:13
+   |
+17 |     let g = shapes
+   |             ^^^^^^
+   = help: use one of its items: `shapes.name`
+
+error: the constant `MAX` is 300, which does not fit in `u8`
+  --> tests/ui/module_errors.bnl:18:17
+   |
+18 |     let h: u8 = shapes.MAX
+   |                 ^^^^^^^^^^
+   = note: `u8` holds 0 to 255
+
+error: `Area` is an interface, not a type
+  --> tests/ui/module_errors.bnl:20:12
+   |
+20 |     let j: shapes.Area = Square.new(1)
+   |            ^^^^^^^^^^^
+   = help: use a type parameter with it as a bound: `function f[T: shapes.Area](x: T)`
+
+error: cannot find `nomodule` here
+  --> tests/ui/module_errors.bnl:21:13
+   |
+21 |     let k = nomodule.thing()
+   |             ^^^^^^^^
+   = help: declare it first, e.g. `let nomodule = ...`
+
+bnl0: 15 errors

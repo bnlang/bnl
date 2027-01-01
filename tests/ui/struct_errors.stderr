@@ -1,0 +1,111 @@
+error: cannot change `self.y`
+  --> tests/ui/struct_errors.bnl:14:9
+   |
+14 |         self.y = 0
+   |         ^^^^^^ `self` is a `&` reference, which is read-only
+   = help: change the method to take `mut self`
+
+error: struct `Loop` contains itself, so it would have no end
+  --> tests/ui/struct_errors.bnl:19:8
+   |
+19 | struct Loop {
+   |        ^^^^
+   = help: store a reference instead, e.g. `&Loop`
+
+error: `self` can only be used in methods, inside a `struct`
+  --> tests/ui/struct_errors.bnl:23:17
+   |
+23 | function helper(self) { }
+   |                 ^^^^
+
+error: missing field `y` in `Point`
+  --> tests/ui/struct_errors.bnl:26:13
+   |
+26 |     let p = Point { x: 1, z: 2 }
+   |             ^^^^^^^^^^^^^^^^^^^^
+   = help: give every field a value
+
+error: struct `Point` has no field `z`
+  --> tests/ui/struct_errors.bnl:26:27
+   |
+26 |     let p = Point { x: 1, z: 2 }
+   |                           ^
+   = help: its fields are: x, y
+
+error: missing field `y` in `Point`
+  --> tests/ui/struct_errors.bnl:27:13
+   |
+27 |     let q = Point { x: 1 }
+   |             ^^^^^^^^^^^^^^
+   = help: give every field a value
+
+error: cannot call `shift` on `r`
+  --> tests/ui/struct_errors.bnl:29:5
+   |
+29 |     r.shift()
+   |     ^ `r` was declared with `let`
+   = note: `shift` changes the value (it takes `mut self`)
+   = help: declare it with `var r = ...` to make it changeable
+
+error: cannot change `r.x`
+  --> tests/ui/struct_errors.bnl:30:5
+   |
+30 |     r.x = 5
+   |     ^ `r` was declared with `let`
+   = help: declare it with `var r = ...` to make it changeable
+
+error: struct `Point` has no field `w`
+  --> tests/ui/struct_errors.bnl:31:15
+   |
+31 |     let a = r.w
+   |               ^
+   = help: its fields are: x, y
+
+error: `new` does not take `self`
+  --> tests/ui/struct_errors.bnl:32:15
+   |
+32 |     let b = r.new(1, 2)
+   |               ^^^
+   = help: call it on the type: `Point.new(...)`
+
+error: `Point.shift` is a function; call it: `Point.shift(...)`
+  --> tests/ui/struct_errors.bnl:33:13
+   |
+33 |     let c = Point.shift
+   |             ^^^^^^^^^^^
+
+error: `Point` is a type, not a value
+  --> tests/ui/struct_errors.bnl:34:13
+   |
+34 |     let d = Point
+   |             ^^^^^
+   = help: create a value with `Point { ... }` or call one of its functions, e.g. `Point.new(...)`
+
+error: an integer has no field `x`
+  --> tests/ui/struct_errors.bnl:35:15
+   |
+35 |     let e = 5.x
+   |               ^
+
+error: cannot call `shift` through a `&` reference
+  --> tests/ui/struct_errors.bnl:37:5
+   |
+37 |     view.shift()
+   |     ^^^^ this is `&Point`, which is read-only
+   = note: `shift` changes the value (it takes `mut self`)
+
+error: cannot borrow `n` as `&mut`
+  --> tests/ui/struct_errors.bnl:39:18
+   |
+39 |     let m = &mut n
+   |                  ^ `n` was declared with `let`
+   = help: declare it with `var n = ...` to make it changeable
+
+error: cannot use `*` on an integer
+  --> tests/ui/struct_errors.bnl:40:13
+   |
+40 |     let k = *n
+   |             ^^
+   = help: `*` reads the value behind a reference (`&T`) or pointer
+
+bnl0: 16 errors

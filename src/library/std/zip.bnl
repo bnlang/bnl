@@ -1,0 +1,396 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Zip archives: read them (stored and deflated entries, ZIP64 sizes) and write them.
+//
+//     import std.zip { ZipReader, ZipWriter }
+//
+//     let zip = ZipReader.open("photos.zip")?
+//     for e in zip.entries().iter() { println("{e.name}  {e.size} bytes") }
+//     let readme = zip.read("docs/readme.txt")?          // the bytes (CRC checked)
+//     zip.extractAll("out")?                              // into a folder
+//
+//     var w = ZipWriter.new()
+//     w.add("hello.txt", "Hello!".bytes())?
+//     w.addFile("data/report.csv", "report.csv")?        // its name in the archive, the file
+//     w.addDir("empty/")
+//     w.save("bundle.zip")?                               // or w.finish(): the bytes
+//
+// Encrypted entries, and methods other than store and deflate, are refused. Names with
+// ".." or a leading "/" are refused when extracting (they would write outside the folder).
+
+import alloc.list { List }
+import core.compress
+import core.mem { replace }
+import std.fs
+import std.time
+import std.time { DateTime }
+
+// One file (or folder) in an archive.
+public struct ZipEntry {
+    public name: string
+    public size: u64             // uncompressed
+    public compressedSize: u64
+    public method: u16           // 0 stored, 8 deflate
+    public crc: u32
+    public modified: DateTime    // as the archive says (local time of whoever made it)
+    public isDir: bool
+    offset: u64                  // its local header
+    flags: u16
+}
+
+// An archive read into memory.
+public struct ZipReader {
+    data: List[u8]
+    list: List[ZipEntry]
+    limit: u64
+
+    // Reads the archive file.
+    public function open(path: &str): ZipReader! { return ZipReader.fromBytes(fs.readBytes(path)?)? }
+
+    // An archive in memory.
+    public function fromBytes(data: List[u8]): ZipReader! {
+        var z = ZipReader { data: data, list: List.new(), limit: 4294967296 }
+        z.readDirectory()?
+        return z
+    }
+
+    // The most bytes one entry may unpack to (default 4 GiB): against "zip bombs".
+    public function setLimit(mut self, bytes: u64) { self.limit = bytes }
+
+    public function entries(self): &List[ZipEntry] { return &self.list }
+
+    public function len(self): usize { return self.list.len() }
+
+    // The entry named `name`, if there is one.
+    public function find(self, name: &str): &ZipEntry? {
+        for e in self.list.iter() {
+            if e.name.text() == name { return e }
+        }
+        return null
+    }
+
+    // The contents of the entry named `name`.
+    public function read(self, name: &str): List[u8]! {
+        if let e = self.find(name) { return self.readEntry(e)? }
+        return error(Error.of(ErrorKind.NotFound, "zip: no entry {name}"))
+    }
+
+    // The contents as text.
+    public function readText(self, name: &str): string! {
+        let b = self.read(name)?
+        if let s = string.fromBytes(b) { return s }
+        return error(Error.of(ErrorKind.InvalidData, "zip: {name} is not UTF-8 text"))
+    }
+
+    public function readEntry(self, e: &ZipEntry): List[u8]! {
+        if (e.flags & 1) != 0 { return error(Error.of(ErrorKind.Unsupported, "zip: {e.name} is encrypted")) }
+        let d = self.data.items()
+        let at = e.offset as usize
+        if at + 30 > d.len() || u32At(d, at) != 0x04034B50 { return error(broken("a broken local header")) }
+        let start = at + 30 + u16At(d, at + 26) as usize + u16At(d, at + 28) as usize
+        let end = start as u64 + e.compressedSize
+        if end > d.len() as u64 { return error(broken("an entry past the end")) }
+        let packed = &d[start..end as usize]
+        var out: List[u8] = List.new()
+        if e.method == 0 {
+            out.pushAll(packed)
+        } else if e.method == 8 {
+            let limit = if e.size < self.limit { e.size } else { self.limit }
+            out = compress.inflateLimit(packed, limit as usize)?
+        } else {
+            return error(Error.of(ErrorKind.Unsupported, "zip: {e.name} uses compression method {e.method}"))
+        }
+        if out.len() as u64 != e.size { return error(broken("{e.name}: the size does not match")) }
+        if compress.crc32(0, out.items()) != e.crc { return error(broken("{e.name}: the CRC does not match (damaged)")) }
+        return out
+    }
+
+    // Writes every entry into the folder `dir` (made if needed), keeping the folders.
+    public function extractAll(self, dir: &str): ! {
+        fs.createDirAll(dir)?
+        for e in self.list.iter() {
+            checkName(e.name.text())?
+            let path = string.from("{dir}/{e.name}")
+            if e.isDir {
+                fs.createDirAll(path.text())?
+                continue
+            }
+            var slash: usize = 0
+            var hasSlash = false
+            for i in 0..path.len() {
+                if path.bytes()[i] == '/' as u8 { slash = i; hasSlash = true }
+            }
+            if hasSlash { fs.createDirAll(&path.text()[0..slash])? }
+            let data = self.readEntry(e)?
+            fs.writeBytes(path.text(), data.items())?
+        }
+    }
+
+    function readDirectory(mut self): ! {
+        let d = self.data.items()
+        if d.len() < 22 { return error(broken("not a zip archive (too short)")) }
+        // the end record: in the last 64 KiB + 22 bytes
+        var eocd: usize = d.len()
+        var i = d.len() - 22
+        for {
+            if u32At(d, i) == 0x06054B50 { eocd = i; break }
+            if i == 0 || d.len() - i > 65557 { break }
+            i -= 1
+        }
+        if eocd == d.len() { return error(broken("not a zip archive (no end record)")) }
+        var count = u16At(d, eocd + 10) as u64
+        var size = u32At(d, eocd + 12) as u64
+        var offset = u32At(d, eocd + 16) as u64
+        if (count == 0xFFFF || offset == 0xFFFFFFFF) && eocd >= 20 && u32At(d, eocd - 20) == 0x07064B50 {
+            // ZIP64
+            let at64 = u64At(d, eocd - 12) as usize
+            if at64 + 56 > d.len() || u32At(d, at64) != 0x06064B50 { return error(broken("a broken ZIP64 end record")) }
+            count = u64At(d, at64 + 32)
+            size = u64At(d, at64 + 40)
+            offset = u64At(d, at64 + 48)
+        }
+        if offset + size > d.len() as u64 { return error(broken("the directory is past the end")) }
+        var at = offset as usize
+        for n in 0..count {
+            if at + 46 > d.len() || u32At(d, at) != 0x02014B50 { return error(broken("a broken directory entry")) }
+            let flags = u16At(d, at + 8)
+            let method = u16At(d, at + 10)
+            let time = u16At(d, at + 12)
+            let date = u16At(d, at + 14)
+            let crc = u32At(d, at + 16)
+            var csize = u32At(d, at + 20) as u64
+            var usize_ = u32At(d, at + 24) as u64
+            let nameLen = u16At(d, at + 28) as usize
+            let extraLen = u16At(d, at + 30) as usize
+            let commentLen = u16At(d, at + 32) as usize
+            var local = u32At(d, at + 42) as u64
+            if at + 46 + nameLen + extraLen > d.len() { return error(broken("a broken directory entry")) }
+            var nameBytes: List[u8] = List.new()
+            nameBytes.pushAll(&d[at + 46..at + 46 + nameLen])
+            var name = string.new()
+            if let s = string.fromBytes(nameBytes) { name = s } else { return error(broken("a name that is not UTF-8")) }
+            // ZIP64 sizes in the extra field
+            var e = at + 46 + nameLen
+            let extraEnd = e + extraLen
+            while e + 4 <= extraEnd {
+                let id = u16At(d, e)
+                let len = u16At(d, e + 2) as usize
+                if id == 1 {
+                    var p = e + 4
+                    if usize_ == 0xFFFFFFFF && p + 8 <= e + 4 + len { usize_ = u64At(d, p); p += 8 }
+                    if csize == 0xFFFFFFFF && p + 8 <= e + 4 + len { csize = u64At(d, p); p += 8 }
+                    if local == 0xFFFFFFFF && p + 8 <= e + 4 + len { local = u64At(d, p) }
+                }
+                e += 4 + len
+            }
+            let modified = DateTime.new(1980 + (date >> 9) as i32, ((date >> 5) & 15) as u32, (date & 31) as u32,
+                                        (time >> 11) as u32, ((time >> 5) & 63) as u32, ((time & 31) * 2) as u32) or err {
+                DateTime.fromUnix(315532800) // 1980-01-01 if broken
+            }
+            let isDir = name.len() > 0 && name.bytes()[name.len() - 1] == '/' as u8
+            self.list.push(ZipEntry {
+                name: name, size: usize_, compressedSize: csize, method: method, crc: crc, modified: modified,
+                isDir: isDir, offset: local, flags: flags,
+            })
+            at = extraEnd + commentLen
+        }
+    }
+}
+
+function checkName(name: &str): ! {
+    let b = name.bytes()
+    if b.len() == 0 || b[0] == '/' as u8 || b[0] == '\\' as u8 || (b.len() > 1 && b[1] == ':' as u8) {
+        return error(Error.of(ErrorKind.InvalidData, "zip: the entry {name} would be written outside the folder"))
+    }
+    var start: usize = 0
+    for i in 0..b.len() + 1 {
+        if i == b.len() || b[i] == '/' as u8 || b[i] == '\\' as u8 {
+            if i - start == 2 && b[start] == '.' as u8 && b[start + 1] == '.' as u8 {
+                return error(Error.of(ErrorKind.InvalidData, "zip: the entry {name} would be written outside the folder"))
+            }
+            start = i + 1
+        }
+    }
+}
+
+function broken(message: &str): Error { return Error.of(ErrorKind.InvalidData, "zip: {message}") }
+
+function u16At(d: &[]u8, at: usize): u16 { return d[at] as u16 | (d[at + 1] as u16) << 8 }
+
+function u32At(d: &[]u8, at: usize): u32 {
+    return d[at] as u32 | (d[at + 1] as u32) << 8 | (d[at + 2] as u32) << 16 | (d[at + 3] as u32) << 24
+}
+
+function u64At(d: &[]u8, at: usize): u64 { return u32At(d, at) as u64 | (u32At(d, at + 4) as u64) << 32 }
+
+// ---- writing ----
+
+// Builds an archive in memory.
+public struct ZipWriter {
+    out: List[u8]
+    directory: List[u8]
+    count: u64
+    level: u32
+    stamp: DateTime
+
+    public function new(): ZipWriter {
+        return ZipWriter { out: List.new(), directory: List.new(), count: 0, level: 6, stamp: time.utcNow() }
+    }
+
+    // The compression level for what is added next: 0 (store) to 9.
+    public function setLevel(mut self, level: u32) { self.level = level }
+
+    // The date and time put on what is added next (default: now, UTC).
+    public function setTime(mut self, when: DateTime) { self.stamp = when }
+
+    // Adds a file named `name` (folders separated by "/") with these contents.
+    public function add(mut self, name: &str, data: &[]u8): ! {
+        checkName(name)?
+        var method: u16 = 0
+        var packed: List[u8] = List.new()
+        if self.level > 0 && data.len() > 0 {
+            packed = compress.deflate(data, self.level)
+            method = 8
+        }
+        if method == 0 || packed.len() >= data.len() {
+            packed.clear()
+            packed.pushAll(data)
+            method = 0
+        }
+        self.entry(name, data.len() as u64, compress.crc32(0, data), method, packed.items())
+    }
+
+    public function addText(mut self, name: &str, text: &str): ! { self.add(name, text.bytes())? }
+
+    // Adds the file at `path` under the name `name`.
+    public function addFile(mut self, name: &str, path: &str): ! {
+        let data = fs.readBytes(path)?
+        self.add(name, data.items())?
+    }
+
+    // Adds an empty folder ("name/").
+    public function addDir(mut self, name: &str) {
+        var n = string.from(name)
+        if n.len() == 0 || n.bytes()[n.len() - 1] != '/' as u8 { n.push("/") }
+        self.entry(n.text(), 0, 0, 0, &[])
+    }
+
+    // The finished archive (the writer is then empty again).
+    public function finish(mut self): List[u8] {
+        let dirStart = self.out.len() as u64
+        let dirSize = self.directory.len() as u64
+        self.out.pushAll(self.directory.items())
+        let big = self.count >= 0xFFFF || dirStart >= 0xFFFFFFFF || dirSize >= 0xFFFFFFFF
+        if big {
+            let at64 = self.out.len() as u64
+            put32(&mut self.out, 0x06064B50)
+            put64(&mut self.out, 44)
+            put16(&mut self.out, 45)
+            put16(&mut self.out, 45)
+            put32(&mut self.out, 0)
+            put32(&mut self.out, 0)
+            put64(&mut self.out, self.count)
+            put64(&mut self.out, self.count)
+            put64(&mut self.out, dirSize)
+            put64(&mut self.out, dirStart)
+            put32(&mut self.out, 0x07064B50)
+            put32(&mut self.out, 0)
+            put64(&mut self.out, at64)
+            put32(&mut self.out, 1)
+        }
+        put32(&mut self.out, 0x06054B50)
+        put16(&mut self.out, 0)
+        put16(&mut self.out, 0)
+        let n16 = if self.count >= 0xFFFF { 0xFFFF } else { self.count as u16 }
+        put16(&mut self.out, n16)
+        put16(&mut self.out, n16)
+        put32(&mut self.out, if dirSize >= 0xFFFFFFFF { 0xFFFFFFFF } else { dirSize as u32 })
+        put32(&mut self.out, if dirStart >= 0xFFFFFFFF { 0xFFFFFFFF } else { dirStart as u32 })
+        put16(&mut self.out, 0)
+        var done: List[u8] = List.new()
+        let result = replace(&mut self.out, done)
+        self.directory.clear()
+        self.count = 0
+        return result
+    }
+
+    // Writes the finished archive to `path`.
+    public function save(mut self, path: &str): ! {
+        let bytes = self.finish()
+        fs.writeBytes(path, bytes.items())?
+    }
+
+    function entry(mut self, name: &str, size: u64, crc: u32, method: u16, packed: &[]u8) {
+        let offset = self.out.len() as u64
+        let large = size >= 0xFFFFFFFF || packed.len() as u64 >= 0xFFFFFFFF || offset >= 0xFFFFFFFF
+        let s = self.stamp
+        let dosTime = ((s.hour << 11) | (s.minute << 5) | (s.second / 2)) as u16
+        let year = if s.year < 1980 { 0 } else { (s.year - 1980) as u32 }
+        let dosDate = ((year << 9) | (s.month << 5) | s.day) as u16
+        let version: u16 = if large { 45 } else { 20 }
+        // local header
+        put32(&mut self.out, 0x04034B50)
+        put16(&mut self.out, version)
+        put16(&mut self.out, 0x800) // UTF-8 names
+        put16(&mut self.out, method)
+        put16(&mut self.out, dosTime)
+        put16(&mut self.out, dosDate)
+        put32(&mut self.out, crc)
+        put32(&mut self.out, if large { 0xFFFFFFFF } else { packed.len() as u32 })
+        put32(&mut self.out, if large { 0xFFFFFFFF } else { size as u32 })
+        put16(&mut self.out, name.len() as u16)
+        put16(&mut self.out, if large { 20 } else { 0 })
+        self.out.pushAll(name.bytes())
+        if large {
+            put16(&mut self.out, 1)
+            put16(&mut self.out, 16)
+            put64(&mut self.out, size)
+            put64(&mut self.out, packed.len() as u64)
+        }
+        self.out.pushAll(packed)
+        // directory entry
+        put32(&mut self.directory, 0x02014B50)
+        put16(&mut self.directory, 0x0300 | version) // made on Unix (so the mode below counts)
+        put16(&mut self.directory, version)
+        put16(&mut self.directory, 0x800)
+        put16(&mut self.directory, method)
+        put16(&mut self.directory, dosTime)
+        put16(&mut self.directory, dosDate)
+        put32(&mut self.directory, crc)
+        put32(&mut self.directory, if large { 0xFFFFFFFF } else { packed.len() as u32 })
+        put32(&mut self.directory, if large { 0xFFFFFFFF } else { size as u32 })
+        put16(&mut self.directory, name.len() as u16)
+        put16(&mut self.directory, if large { 28 } else { 0 })
+        put16(&mut self.directory, 0)
+        put16(&mut self.directory, 0)
+        put16(&mut self.directory, 0)
+        let isDir = name.len() > 0 && name.bytes()[name.len() - 1] == '/' as u8
+        put32(&mut self.directory, if isDir { 0x41ED0010 } else { 0x81A40000 }) // drwxr-xr-x / -rw-r--r--
+        put32(&mut self.directory, if large { 0xFFFFFFFF } else { offset as u32 })
+        self.directory.pushAll(name.bytes())
+        if large {
+            put16(&mut self.directory, 1)
+            put16(&mut self.directory, 24)
+            put64(&mut self.directory, size)
+            put64(&mut self.directory, packed.len() as u64)
+            put64(&mut self.directory, offset)
+        }
+        self.count += 1
+    }
+}
+
+function put16(out: &mut List[u8], v: u16) {
+    out.push(v as u8)
+    out.push((v >> 8) as u8)
+}
+
+function put32(out: &mut List[u8], v: u32) {
+    put16(out, v as u16)
+    put16(out, (v >> 16) as u16)
+}
+
+function put64(out: &mut List[u8], v: u64) {
+    put32(out, v as u32)
+    put32(out, (v >> 32) as u32)
+}

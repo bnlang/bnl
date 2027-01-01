@@ -1,0 +1,34 @@
+error: `f64` does not implement `Hash`, which `K` needs in `Map`
+  --> tests/ui/map_errors.bnl:11:16
+   |
+11 |     var b: Map[f64, i32] = Map.new()
+   |                ^^^
+   = help: add `implement Hash for f64 { ... }`
+
+error: `Shape` does not implement `Hash`, which `K` needs in `Map`
+  --> tests/ui/map_errors.bnl:12:16
+   |
+12 |     var c: Map[Shape, i32] = Map.new()
+   |                ^^^^^
+   = help: add `implement Hash for Shape { ... }`
+
+error: mismatched types: expected `&str`, found an integer
+  --> tests/ui/map_errors.bnl:14:11
+   |
+14 |     d.set(1, 2)
+   |           ^ this is an integer
+
+error: `wrappingMul` takes 1 argument
+  --> tests/ui/map_errors.bnl:17:13
+   |
+17 |     let z = x.wrappingMul(1, 2)
+   |             ^^^^^^^^^^^^^^^^^^^
+
+error: a value of type `u8` has no method `saturatingAdd`
+  --> tests/ui/map_errors.bnl:18:15
+   |
+18 |     let w = x.saturatingAdd(1)
+   |               ^^^^^^^^^^^^^
+   = help: integers have `wrappingAdd`, `wrappingSub` and `wrappingMul`
+
+bnl0: 5 errors

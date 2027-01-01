@@ -1,0 +1,8 @@
+// A `;` inside a struct value: the parser reports it and goes on.
+
+struct P { a: i32, b: i32 }
+
+function main() {
+    let p = P { a: x; 1], b: 0 }
+    let q = P { a: 1; b: 2 }
+}

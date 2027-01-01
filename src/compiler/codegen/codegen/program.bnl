@@ -1,0 +1,589 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Code generation (app.codegen.codegen): the functions of Codegen for the whole program and
+// its entry.
+
+import alloc.list { List }
+import app.llvm.llvm { c, fromC }
+import app.llvm.llvm as ll
+import app.ast.ast { NONE, Span }
+import app.types.types { Kind }
+import app.codegen.header { cHeader }
+import core.text
+import app.basic.path
+import app.codegen.runtime.memory { X86_64_MEMORY }
+import app.codegen.runtime.windows { WINDOWS_RUNTIME, WINDOWS_X86_RUNTIME }
+import app.codegen.runtime.linux {
+    LINUX_START, LINUX_LIBRARY_START, LINUX_RUNTIME, LINUX_ARM64_START,
+    LINUX_ARM64_LIBRARY_START, LINUX_ARM64_RUNTIME, LINUX_X86_START, LINUX_X86_LIBRARY_START,
+    LINUX_X86_RUNTIME,
+}
+import app.codegen.runtime.cortex_m {
+    CORTEX_M_RUNTIME, CORTEX_M0_RUNTIME, NO_RANDOM, SEMIHOSTING, BOARD_PARTS,
+}
+import app.codegen.runtime.riscv {
+    RISCV_RUNTIME, RISCV_SEMIHOSTING, RISCV_BOARD_PARTS, RISCV_NO_RANDOM,
+}
+import app.codegen.runtime.avr { AVR_RUNTIME, AVR_QEMU_PARTS, AVR_BOARD_PARTS, AVR_NO_RANDOM }
+import app.codegen.abi { Abi }
+import app.codegen.codegen { Codegen, CC_STDCALL, EMIT_ASSEMBLY, EMIT_IR, avrVectorTable, hasName, riscvVectorTable, vectorTable, weakened }
+
+implement Codegen {
+    // ---- the whole program -------------------------------------------------------------------
+
+    // Generates the program and writes it to `out` (EMIT_*). Returns an error message, or
+    // an empty string.
+    public function emit(mut self, kind: u32, out: &str): string {
+        var tripleC = c(self.target.triple)
+        var nameC = c("main")
+        var cpuC = c(self.target.cpu)
+        var featuresC = c(self.target.features)
+        if self.target.moreFeatures.len() > 0 {
+            featuresC = if self.target.features.len() > 0 { c("{self.target.features},{self.target.moreFeatures}") } else { c(self.target.moreFeatures) }
+        }
+        var message = 0 as *mut u8
+        unsafe {
+            if self.target.cpu == "native" { // this computer's processor, with all its features
+                let name = ll.LLVMGetHostCPUName()
+                cpuC = c(fromC(name))
+                ll.LLVMDisposeMessage(name)
+                let features = ll.LLVMGetHostCPUFeatures()
+                featuresC = c(fromC(features))
+                ll.LLVMDisposeMessage(features)
+            }
+            if self.target.arch == "arm" {
+                ll.LLVMInitializeARMTargetInfo()
+                ll.LLVMInitializeARMTarget()
+                ll.LLVMInitializeARMTargetMC()
+                ll.LLVMInitializeARMAsmPrinter()
+                ll.LLVMInitializeARMAsmParser()
+            } else if self.target.arch == "riscv32" {
+                ll.LLVMInitializeRISCVTargetInfo()
+                ll.LLVMInitializeRISCVTarget()
+                ll.LLVMInitializeRISCVTargetMC()
+                ll.LLVMInitializeRISCVAsmPrinter()
+                ll.LLVMInitializeRISCVAsmParser()
+            } else if self.target.arch == "wasm32" {
+                ll.LLVMInitializeWebAssemblyTargetInfo()
+                ll.LLVMInitializeWebAssemblyTarget()
+                ll.LLVMInitializeWebAssemblyTargetMC()
+                ll.LLVMInitializeWebAssemblyAsmPrinter()
+                ll.LLVMInitializeWebAssemblyAsmParser()
+            } else if self.target.arch == "avr" {
+                ll.LLVMInitializeAVRTargetInfo()
+                ll.LLVMInitializeAVRTarget()
+                ll.LLVMInitializeAVRTargetMC()
+                ll.LLVMInitializeAVRAsmPrinter()
+                ll.LLVMInitializeAVRAsmParser()
+            } else if self.target.arch == "arm64" {
+                ll.LLVMInitializeAArch64TargetInfo()
+                ll.LLVMInitializeAArch64Target()
+                ll.LLVMInitializeAArch64TargetMC()
+                ll.LLVMInitializeAArch64AsmPrinter()
+                ll.LLVMInitializeAArch64AsmParser()
+            } else {
+                ll.LLVMInitializeX86TargetInfo()
+                ll.LLVMInitializeX86Target()
+                ll.LLVMInitializeX86TargetMC()
+                ll.LLVMInitializeX86AsmPrinter()
+                ll.LLVMInitializeX86AsmParser()
+            }
+            var target = 0 as *mut u8
+            if ll.LLVMGetTargetFromTriple(tripleC.items().ptr(), &mut target, &mut message) != 0 {
+                return string.from(fromC(message))
+            }
+            self.machine = ll.LLVMCreateTargetMachine(target, tripleC.items().ptr(), cpuC.items().ptr(), featuresC.items().ptr(),
+                                                      // AVR: optimized in debug builds too (the program's code
+                                                      // is not: checks stay); at level 0 the code would not fit
+                                                      // the chips' flash, and LLVM's is wrong in places
+                                                      if self.release || self.target.isAvr() { 2 } else { 0 },
+                                                      if self.target.isWindows() { 0 } else if self.positionIndependent() { 2 } else { 1 },
+                                                      0) // microcontrollers, 32-bit x86 Linux: static
+            self.ctx = ll.LLVMContextCreate()
+            self.module = ll.LLVMModuleCreateWithNameInContext(nameC.items().ptr(), self.ctx)
+            ll.LLVMSetTarget(self.module, tripleC.items().ptr())
+            ll.LLVMSetModuleDataLayout(self.module, ll.LLVMCreateTargetDataLayout(self.machine))
+            self.layout = ll.LLVMGetModuleDataLayout(self.module)
+            self.abi = Abi.new(self.ctx, self.layout, &self.target)
+            self.b = ll.LLVMCreateBuilderInContext(self.ctx)
+            self.ab = ll.LLVMCreateBuilderInContext(self.ctx)
+            var profC = c("prof")
+            self.profKind = ll.LLVMGetMDKindIDInContext(self.ctx, profC.items().ptr(), 4)
+            var weights: List[*mut u8] = List.new()
+            weights.push(ll.LLVMMDStringInContext2(self.ctx, "branch_weights".ptr(), 14))
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            weights.push(ll.LLVMValueAsMetadata(ll.LLVMConstInt(i32t, 1, 0)))
+            weights.push(ll.LLVMValueAsMetadata(ll.LLVMConstInt(i32t, 1 << 20, 0)))
+            self.unlikely = ll.LLVMMetadataAsValue(self.ctx, ll.LLVMMDNodeInContext2(self.ctx, weights.items().ptr(), 3))
+        }
+        if self.debug { self.debugStart() }
+
+        self.generate()
+        unsafe { if self.di != 0 as *mut u8 { ll.LLVMDIBuilderFinalize(self.di) } }
+        if self.target.isNone() { ll.sectionPerItem(self.module) }
+
+        unsafe {
+            if ll.LLVMVerifyModule(self.module, 2, &mut message) != 0 {
+                var e = string.from("internal compiler error: invalid LLVM IR\n")
+                e.push(fromC(message))
+                ll.LLVMDisposeMessage(message)
+                var irC = c("bnl-invalid.ll")
+                ll.LLVMPrintModuleToFile(self.module, irC.items().ptr(), &mut message)
+                return e
+            }
+            var oe = ll.optimize(self.ctx, self.module, self.machine, self.release,
+                                 !self.target.isWindows() && !self.target.isNone() && !self.target.isWasm())
+            if self.target.isAvr() { ll.expandFunnelShifts(self.module, self.b) }
+            if !oe.isEmpty() {
+                var e = string.from("cannot optimize: ")
+                e.push(oe.text())
+                return e
+            }
+            var outC = c(out)
+            var failed = 0
+            if kind == EMIT_IR {
+                failed = ll.LLVMPrintModuleToFile(self.module, outC.items().ptr(), &mut message)
+            } else {
+                failed = ll.LLVMTargetMachineEmitToFile(self.machine, self.module, outC.items().ptr(),
+                                                         if kind == EMIT_ASSEMBLY { 0 } else { 1 }, &mut message)
+            }
+            if failed != 0 {
+                var e = string.from("cannot write {out}: ")
+                e.push(fromC(message))
+                ll.LLVMDisposeMessage(message)
+                return e
+            }
+        }
+        return string.new()
+    }
+
+    // Linux: an object with an empty function for each function the program calls from
+    // libX.so (`@link("X")`); link.bnl makes a stand-in libX.so of it, for the linker to read.
+    // The real libX.so (next to the program) is the one loaded when the program starts.
+    // Call after emit. Returns an error message, or an empty string.
+    public function stubObject(self, lib: &str, out: &str): string {
+        var message = 0 as *mut u8
+        var error = string.new()
+        unsafe {
+            var nameC = c("stub")
+            let m = ll.LLVMModuleCreateWithNameInContext(nameC.items().ptr(), self.ctx)
+            var tripleC = c(self.target.triple)
+            ll.LLVMSetTarget(m, tripleC.items().ptr())
+            let none = 0 as *const *mut u8
+            let fty = ll.LLVMFunctionType(ll.LLVMVoidTypeInContext(self.ctx), none, 0, 0)
+            let b = ll.LLVMCreateBuilderInContext(self.ctx)
+            for im in self.imports {
+                if im.lib.text() != lib { continue }
+                var n = c(im.name.text())
+                let f = ll.LLVMAddFunction(m, n.items().ptr(), fty)
+                ll.LLVMPositionBuilderAtEnd(b, ll.LLVMAppendBasicBlockInContext(self.ctx, f, "".ptr()))
+                ll.LLVMBuildRetVoid(b)
+            }
+            var outC = c(out)
+            if ll.LLVMTargetMachineEmitToFile(self.machine, m, outC.items().ptr(), 1, &mut message) != 0 {
+                error.push("cannot write {out}: ")
+                error.push(fromC(message))
+                ll.LLVMDisposeMessage(message)
+            }
+            ll.LLVMDisposeBuilder(b)
+            ll.LLVMDisposeModule(m)
+        }
+        return error
+    }
+
+    function generate(mut self) {
+        // Every function that is not generic (generic ones are made when called).
+        var plain: List[u32] = List.new()
+        for m in self.program.modules {
+            for s in self.ast.idsOf(m.items.structs) {
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) {
+                    if !self.isGeneric(f) { plain.push(f) }
+                }
+            }
+        }
+        for m in self.program.modules {
+            for i in self.ast.idsOf(m.items.impls) {
+                for f in self.ast.idsOf(self.ast.impls.at(i as usize).methods) {
+                    if !self.isGeneric(f) { plain.push(f) }
+                }
+            }
+        }
+        for m in self.program.modules {
+            for f in self.ast.idsOf(m.items.functions) {
+                if !self.isGeneric(f) && self.ck.intrinsicName(f) == "" { plain.push(f) }
+            }
+        }
+        for f in plain { self.instance(f, &[]) }
+        for f in plain {
+            let d = self.ast.functions.at(f as usize)
+            // (the page calls those)
+            if self.ck.hasAttribute(d.attrs, "export") || (d.isJs && d.body != NONE) {
+                self.exports.push(f)
+                self.cThunk(f)
+            }
+        }
+        var i = 0
+        while i < self.pending.len() {
+            self.define(self.pending.at(i))
+            i += 1
+        }
+        self.emitEntry()
+    }
+
+    // The C names of the `@export` functions (as `exports`).
+    public function exportNames(self): List[string] {
+        var out: List[string] = List.new()
+        for f in self.exports {
+            let a = self.attrArg(f, "export")
+            out.push(string.from(if a != NONE { self.ast.str(a) } else { self.ast.str(self.ast.functions.at(f as usize).name) }))
+        }
+        return out
+    }
+
+    // The C header of a library named `name`: its `@export` functions.
+    public function header(mut self, name: &str): string {
+        var names = self.exportNames()
+        return cHeader(self.ck, self.ast, name, self.exports.items(), names.items())
+    }
+
+    // The `extern "js"` functions, for the page's runner (web.bnl): `{"name": [[kinds], kind]}`
+    // for the page's (`page`, no body) and the program's (with a body); each kind is "text",
+    // "bytes", "bool", "u32", "i64", "u64", "number" or "none".
+    public function jsFunctions(mut self, page: bool): string {
+        var out = string.from("{{")
+        var first = true
+        for f in 0..self.ast.functions.len() {
+            let d = self.ast.functions.at(f)
+            if !d.isJs || (d.body == NONE) != page || d.typeParams.count > 0 { continue }
+            if !first { out.push(", ") }
+            first = false
+            let name = self.ast.str(d.name)
+            out.push("\"{name}\": [[")
+            for i in 0..d.params.count {
+                let p = self.ast.params.at((d.params.start + i) as usize)
+                if i > 0 { out.push(", ") }
+                let kind = self.jsKind(self.ck.localTypes.at(p.local as usize))
+                out.push("\"{kind}\"")
+            }
+            let ret = self.jsKind(self.ck.fnRet.at(f))
+            out.push("], \"{ret}\"]")
+        }
+        out.push("}}")
+        return out
+    }
+
+    function jsKind(mut self, t0: u32): &str {
+        let t = self.ck.resolve(t0)
+        let k = self.ck.kind(t)
+        if k == Kind.Ref {
+            let inner = self.ck.resolve(self.ck.pointee(t))
+            return if self.ck.kind(inner) == Kind.Str { "text" } else { "bytes" }
+        }
+        if k == Kind.Bool { return "bool" }
+        if k == Kind.Unit { return "none" }
+        if k == Kind.Int {
+            let ty = self.ck.types.get(t)
+            if ty.bits == 64 { return if ty.isSigned { "i64" } else { "u64" } }
+            if ty.bits == 32 && !ty.isSigned { return "u32" } // (usize too)
+        }
+        return "number"
+    }
+
+    function isGeneric(self, f: u32): bool {
+        if self.ast.functions.at(f as usize).typeParams.count > 0 { return true }
+        return self.ck.ownerParams(f).count > 0
+    }
+
+    // ---- program entry -----------------------------------------------------------------------
+
+    // __bnl_entry runs `main` and returns the exit code. The OS start routine calls it and
+    // ends the process.
+    function emitEntry(mut self) {
+        if self.program.library { // no start: only what the library's code may call
+            var asm = string.new()
+            if self.target.isLinux() {
+                let arch = self.target.arch
+                asm.push(if arch == "x86" { LINUX_X86_LIBRARY_START } else if arch == "arm64" { LINUX_ARM64_LIBRARY_START } else { LINUX_LIBRARY_START })
+                asm.push(if arch == "x86" { LINUX_X86_RUNTIME } else if arch == "arm64" { LINUX_ARM64_RUNTIME } else { LINUX_RUNTIME })
+                if arch == "x86_64" { asm.push(X86_64_MEMORY) }
+            } else if self.isWindowsX86() {
+                asm.push(WINDOWS_X86_RUNTIME)
+            } else if self.target.isWindows() {
+                asm.push(WINDOWS_RUNTIME)
+                asm.push(X86_64_MEMORY)
+            }
+            var weak = weakened(asm.text())
+            unsafe { ll.LLVMSetModuleInlineAsm2(self.module, weak.text().ptr(), weak.text().len()) }
+            return
+        }
+        var mainFn = NONE
+        for m in self.program.modules {
+            if !m.isRoot { continue }
+            for f in self.ast.idsOf(m.items.functions) {
+                if self.ast.str(self.ast.functions.at(f as usize).name) == "main" { mainFn = f }
+            }
+        }
+        if mainFn == NONE && !self.program.testing { return }
+        unsafe {
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            let entryTy = ll.LLVMFunctionType(i32t, 0 as *const *mut u8, 0, 0)
+            let entry = ll.LLVMAddFunction(self.module, "__bnl_entry".ptr(), entryTy)
+            self.noUnwind(entry)
+            self.fnv = entry
+            let eb = ll.LLVMAppendBasicBlockInContext(self.ctx, entry, "entry".ptr())
+            ll.LLVMPositionBuilderAtEnd(self.b, eb)
+            ll.LLVMPositionBuilderAtEnd(self.ab, eb)
+            self.debugArtificial(entry, "__bnl_entry")
+            self.callPrelude("preludeStart")
+            if self.debug { self.callPrelude("preludeTraceOn") }
+            if self.program.testing {
+                self.testEntry(entry, eb)
+            } else {
+                let mainV = self.instance(mainFn, &[])
+                let rt = self.ck.resolve(self.ck.fnRet.at(mainFn as usize))
+                let code = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(mainV), mainV, 0 as *const *mut u8, 0, "".ptr())
+                ll.LLVMBuildRet(self.b, self.exitCode(code, rt))
+            }
+            self.diScope = 0 as *mut u8
+            self.debugAt(Span { lo: 0, hi: 0 })
+            self.startProgram(entry, entryTy)
+        }
+    }
+
+    // `bnl test`'s program: runs test number testIndex() (library/std/test.bnl); 2 if there is none.
+    function testEntry(mut self, entry: *mut u8, eb: *mut u8) {
+        var index = NONE
+        var tests: List[u32] = List.new()
+        for m in self.program.modules {
+            if m.path.text() == "<bnl>/library/std/test.bnl" {
+                for f in self.ast.idsOf(m.items.functions) {
+                    if self.ast.str(self.ast.functions.at(f as usize).name) == "testIndex" { index = f }
+                }
+            }
+            if m.package != 0 || text.startsWith(m.path.text(), "<bnl>/library/") { continue }
+            for f in self.ast.idsOf(m.items.functions) {
+                let d = self.ast.functions.at(f as usize)
+                if self.ck.hasAttribute(d.attrs, "test") {
+                    tests.push(f)
+                    self.tests.push("{self.ast.str(m.name)}.{self.ast.str(d.name)}")
+                }
+            }
+        }
+        unsafe {
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            // the functions first: making one moves the builder
+            var values: List[*mut u8] = List.new()
+            for f in tests { values.push(self.instance(f, &[])) }
+            let iv = if index == NONE { 0 as *mut u8 } else { self.instance(index, &[]) }
+            self.fnv = entry
+            if index == NONE {
+                ll.LLVMPositionBuilderAtEnd(self.b, eb)
+                ll.LLVMBuildRet(self.b, ll.LLVMConstInt(i32t, 2, 0))
+                return
+            }
+            // eb holds the stack slots (self.ab); the code starts in `body`
+            let body = ll.LLVMAppendBasicBlockInContext(self.ctx, entry, "".ptr())
+            ll.LLVMPositionBuilderAtEnd(self.b, body)
+            ll.LLVMPositionBuilderAtEnd(self.ab, eb)
+            let which = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(iv), iv, 0 as *const *mut u8, 0, "".ptr())
+            for k, f in tests {
+                let run = ll.LLVMAppendBasicBlockInContext(self.ctx, self.fnv, "".ptr())
+                let next = ll.LLVMAppendBasicBlockInContext(self.ctx, self.fnv, "".ptr())
+                let is = ll.LLVMBuildICmp(self.b, 32, which, ll.LLVMConstInt(i32t, k as u64, 0), "".ptr())
+                ll.LLVMBuildCondBr(self.b, is, run, next)
+                ll.LLVMPositionBuilderAtEnd(self.b, run)
+                let tv = values.at(k)
+                let rt = self.ck.resolve(self.ck.fnRet.at(f as usize))
+                let code = ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(tv), tv, 0 as *const *mut u8, 0, "".ptr())
+                ll.LLVMBuildRet(self.b, self.exitCode(code, rt))
+                ll.LLVMPositionBuilderAtEnd(self.b, next)
+            }
+            ll.LLVMBuildRet(self.b, ll.LLVMConstInt(i32t, 2, 0))
+            ll.LLVMBuildBr(self.ab, body)
+        }
+    }
+
+    // `main` (or a test) returned an error: print it (`error: file not found`) to standard
+    // error, by the prelude's preludeMainError. The message of an `Error`; else the error's type.
+    function reportError(mut self, bad: *mut u8, slot: *mut u8, rt: u32) {
+        let report = self.ck.preludeFunction("preludeMainError")
+        if report == NONE { return }
+        let et = self.ck.resolve(self.ck.types.get(rt).errorType)
+        var isError = false
+        if let sym = self.ast.names.find("Error") {
+            if let item = self.hir.itemOf(self.hir.prelude, sym) {
+                isError = self.kind(et) == Kind.Struct && self.ck.types.get(et).decl == item.id
+            }
+        }
+        unsafe {
+            let errB = self.newBlock()
+            let goOn = self.newBlock()
+            ll.LLVMBuildCondBr(self.b, bad, errB, goOn)
+            ll.LLVMPositionBuilderAtEnd(self.b, errB)
+            var message = self.text("")
+            if isError {
+                let at = ll.LLVMBuildStructGEP2(self.b, self.lt(rt), slot, 1, "".ptr())
+                let field = ll.LLVMBuildStructGEP2(self.b, self.lt(et), at, 0, "".ptr())
+                let st = ll.LLVMStructGetTypeAtIndex(self.lt(et), 0) // message: a `string`
+                message = self.stringText(ll.LLVMBuildLoad2(self.b, st, field, "".ptr()))
+            } else {
+                var name = "an error of type `{self.ck.types.get(et).name.text()}`"
+                message = self.text(name.text())
+            }
+            let fv = self.instance(report, &[])
+            var args: [1]*mut u8 = [message]
+            ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(fv), fv, args.ptr(), 1, "".ptr())
+            ll.LLVMBuildBr(self.b, goOn)
+            ll.LLVMPositionBuilderAtEnd(self.b, goOn)
+        }
+    }
+
+    // The exit code for what `main` (or a test) returned.
+    function exitCode(mut self, value: *mut u8, rt: u32): *mut u8 {
+        unsafe {
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            var code = value
+            if self.kind(rt) == Kind.Result {
+                // `main(): !` or `main(): i32!`: an error ends the program with exit code 1.
+                let st = self.lt(rt)
+                let slot = self.spill(code)
+                let tag = ll.LLVMBuildLoad2(self.b, ll.LLVMInt8TypeInContext(self.ctx), ll.LLVMBuildStructGEP2(self.b, st, slot, 0, "".ptr()), "".ptr())
+                let bad = ll.LLVMBuildICmp(self.b, 33, tag, ll.LLVMConstInt(ll.LLVMInt8TypeInContext(self.ctx), 0, 0), "".ptr())
+                self.reportError(bad, slot, rt)
+                var ok = ll.LLVMConstInt(i32t, 0, 0)
+                if self.kind(self.ck.resolve(self.pointee(rt))) == Kind.Int {
+                    ok = ll.LLVMBuildLoad2(self.b, i32t, ll.LLVMBuildStructGEP2(self.b, st, slot, 1, "".ptr()), "".ptr())
+                }
+                code = ll.LLVMBuildSelect(self.b, bad, ll.LLVMConstInt(i32t, 1, 0), ok, "".ptr())
+            } else if self.kind(rt) != Kind.Int {
+                code = ll.LLVMConstInt(i32t, 0, 0)
+            }
+            self.flushOutput()
+            return code
+        }
+    }
+
+    // What print and println kept for standard output is written before the program ends
+    // (the prelude's `flush`).
+    function flushOutput(mut self) { self.callPrelude("flush") }
+
+    // A call of the prelude function `name` (taking nothing), if this target has it.
+    function callPrelude(mut self, name: &str) {
+        let f = self.ck.preludeFunction(name)
+        if f == NONE { return }
+        unsafe {
+            let fnv = self.fnv
+            let at = ll.LLVMGetInsertBlock(self.b)
+            let fv = self.instance(f, &[])
+            self.fnv = fnv
+            ll.LLVMPositionBuilderAtEnd(self.b, at)
+            ll.LLVMBuildCall2(self.b, ll.LLVMGlobalGetValueType(fv), fv, 0 as *const *mut u8, 0, "".ptr())
+        }
+    }
+
+    // What starts the program and calls `entry` (__bnl_entry), per target.
+    function startProgram(mut self, entry: *mut u8, entryTy: *mut u8) {
+        unsafe {
+            let i32t = ll.LLVMInt32TypeInContext(self.ctx)
+            if self.hosted || self.target.isMacos() { // int main(void) { return __bnl_entry(); }
+                let mainC = ll.LLVMAddFunction(self.module, "main".ptr(), entryTy)
+                ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, mainC, "entry".ptr()))
+                ll.LLVMBuildRet(self.b, ll.LLVMBuildCall2(self.b, entryTy, entry, 0 as *const *mut u8, 0, "".ptr()))
+                return
+            }
+            if self.target.isAvr() {
+                var asm = string.from(AVR_RUNTIME)
+                if self.target.chip.len() == 0 {
+                    asm.push(AVR_QEMU_PARTS)
+                } else {
+                    var exported = self.exportNames()
+                    let own = hasName(exported.items(), "bnl_console_write")
+                    let parts = if own { text.replace(AVR_BOARD_PARTS, "    .weak bnl_console_write\n", "") } else { string.from(AVR_BOARD_PARTS) }
+                    asm.push(parts.text())
+                }
+                asm.push(self.target.assembly)
+                var names = self.exportNames()
+                if !hasName(names.items(), "bnl_random_fill") { asm.push(AVR_NO_RANDOM) }
+                var table = avrVectorTable(self.interrupts.items())
+                asm.push(table.text())
+                ll.LLVMSetModuleInlineAsm2(self.module, asm.text().ptr(), asm.text().len())
+                return
+            }
+            if self.target.isWasm() {
+                self.wasmStart(entry, entryTy)
+                return
+            }
+            if self.target.isNone() { // bnl_reset (in the assembly) calls __bnl_entry
+                var asm = string.new()
+                if self.target.isRiscv() {
+                    var runtime = if self.target.vectorAddresses { text.replace(RISCV_RUNTIME, "    ori t0, t0, 1\n", "    ori t0, t0, 3\n") } else { string.from(RISCV_RUNTIME) }
+                    let all = "{self.target.features},{self.target.moreFeatures},"
+                    if text.contains(all.text(), "+f,") || text.contains(all.text(), "+d,") {
+                        // a floating-point unit: on (mstatus.FS), or its first instruction faults
+                        runtime = text.replace(runtime.text(), "    csrw mtvec, t0\n", "    csrw mtvec, t0\n    li t0, 0x2000\n    csrs mstatus, t0\n")
+                    }
+                    asm.push(runtime.text())
+                } else {
+                    asm.push(if self.target.isArmV6m() { CORTEX_M0_RUNTIME } else { CORTEX_M_RUNTIME })
+                }
+                if self.target.chip.len() == 0 {   // QEMU, or a board with a debugger attached
+                    asm.push(if self.target.isRiscv() { RISCV_SEMIHOSTING } else { SEMIHOSTING })
+                } else {
+                    // the program's own bnl_console_write (a package's `@export`), else a weak
+                    // reference: 0, nothing printed
+                    var exported = self.exportNames()
+                    let own = hasName(exported.items(), "bnl_console_write")
+                    let board = if self.target.isRiscv() { RISCV_BOARD_PARTS } else { BOARD_PARTS }
+                    let parts = if own { text.replace(board, "    .weak bnl_console_write\n", "") } else { string.from(board) }
+                    asm.push(parts.text())
+                }
+                asm.push(self.target.assembly) // the chip file's: boot code, image blocks, ...
+                // what a chip's package may give (`@export`), else these: no random bytes, one core
+                var names = self.exportNames()
+                let riscv = self.target.isRiscv()
+                if !hasName(names.items(), "bnl_random_fill") { asm.push(if riscv { RISCV_NO_RANDOM } else { NO_RANDOM }) }
+                if !hasName(names.items(), "bnl_cores_claim") { asm.push(if riscv { "\n    .text\nbnl_cores_claim:\n    ret\n" } else { "\n    .text\n    .thumb_func\nbnl_cores_claim:\n    bx lr\n" }) }
+                if !hasName(names.items(), "bnl_cores_release") { asm.push(if riscv { "\n    .text\nbnl_cores_release:\n    ret\n" } else { "\n    .text\n    .thumb_func\nbnl_cores_release:\n    bx lr\n" }) }
+                let table = if self.target.isRiscv() { riscvVectorTable(self.interrupts.items(), self.target.vectorAddresses) } else { vectorTable(self.interrupts.items()) }
+                asm.push(table.text())
+                ll.LLVMSetModuleInlineAsm2(self.module, asm.text().ptr(), asm.text().len())
+                return
+            }
+            if !self.target.isWindows() { // _start (in the assembly) calls __bnl_entry
+                let arch = self.target.arch
+                var asm = string.from(if arch == "x86" { LINUX_X86_START } else if arch == "arm64" { LINUX_ARM64_START } else { LINUX_START })
+                asm.push(if arch == "x86" { LINUX_X86_RUNTIME } else if arch == "arm64" { LINUX_ARM64_RUNTIME } else { LINUX_RUNTIME })
+                if arch == "x86_64" { asm.push(X86_64_MEMORY) }
+                ll.LLVMSetModuleInlineAsm2(self.module, asm.text().ptr(), asm.text().len())
+                return
+            }
+            let voidT = ll.LLVMVoidTypeInContext(self.ctx)
+            var exitParams: [1]*mut u8 = [i32t]
+            let exitTy = ll.LLVMFunctionType(voidT, exitParams.ptr(), 1, 0)
+            var exitName = if self.isWindowsX86() { self.undecorated("ExitProcess") } else { c("ExitProcess") }
+            // the prelude has it too
+            var exitFn = ll.LLVMGetNamedFunction(self.module, exitName.items().ptr())
+            if exitFn == 0 as *mut u8 { exitFn = ll.LLVMAddFunction(self.module, exitName.items().ptr(), exitTy) }
+            if self.isWindowsX86() { ll.LLVMSetFunctionCallConv(exitFn, CC_STDCALL) }
+            ll.LLVMSetDLLStorageClass(exitFn, 1)
+            self.attribute(exitFn, "noreturn")
+            let startTy = ll.LLVMFunctionType(voidT, 0 as *const *mut u8, 0, 0)
+            let start = ll.LLVMAddFunction(self.module, "__bnl_start".ptr(), startTy)
+            self.attribute(start, "noreturn")
+            self.noUnwind(start)
+            ll.LLVMPositionBuilderAtEnd(self.b, ll.LLVMAppendBasicBlockInContext(self.ctx, start, "entry".ptr()))
+            var exitArgs: [1]*mut u8 = [ll.LLVMBuildCall2(self.b, entryTy, entry, 0 as *const *mut u8, 0, "".ptr())]
+            let exitCall = ll.LLVMBuildCall2(self.b, exitTy, exitFn, exitArgs.ptr(), 1, "".ptr())
+            ll.LLVMSetInstructionCallConv(exitCall, ll.LLVMGetFunctionCallConv(exitFn))
+            ll.LLVMBuildUnreachable(self.b)
+            if self.isWindowsX86() {
+                ll.LLVMSetModuleInlineAsm2(self.module, WINDOWS_X86_RUNTIME.ptr(), WINDOWS_X86_RUNTIME.len())
+            } else {
+                var asm = string.from(WINDOWS_RUNTIME)
+                asm.push(X86_64_MEMORY)
+                ll.LLVMSetModuleInlineAsm2(self.module, asm.text().ptr(), asm.text().len())
+            }
+        }
+    }
+}

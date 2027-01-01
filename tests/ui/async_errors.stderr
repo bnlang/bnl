@@ -1,0 +1,28 @@
+error: `await` can only be used in an `async function`
+  --> tests/ui/async_errors.bnl:14:12
+   |
+14 |     return await count("x")
+   |            ^^^^^^^^^^^^^^^^
+   = help: mark this function `async function`, or run the future from plain code with `task.block(future)` (import std.task)
+
+error: `main` cannot be `async`
+  --> tests/ui/async_errors.bnl:17:16
+   |
+17 | async function main(): u32 {
+   |                ^^^^
+   = help: run the async work from a plain `main`: `task.block(run())` (import std.task)
+
+error: `await` needs a `Future` (what calling an `async function` gives), but this is an integer
+  --> tests/ui/async_errors.bnl:22:19
+   |
+22 |     let x = await 5
+   |                   ^
+
+error: the `async function` `work` cannot be used as a value (yet)
+  --> tests/ui/async_errors.bnl:27:13
+   |
+27 |     let f = work
+   |             ^^^^
+   = help: call it: `work(...)` gives a `Future` you can keep, pass and `await`
+
+bnl0: 4 errors

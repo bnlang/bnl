@@ -1,0 +1,672 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// TLS 1.3 (RFC 8446), client and server, without input or output of its own ("sans-IO"):
+// it is given the bytes that came from the peer and gives the bytes to send, so it works
+// over any transport, with or without an operating system. std.tls puts it on TCP.
+//
+//     var c = Connection.new("example.com", &alpn, true, now, randomBytes)?   // 96 random bytes
+//     send(c.takeOutput())                         // the ClientHello
+//     while !c.isConnected() {
+//         c.receive(bytesFromServer, &roots)?    // checks the certificate, the handshake
+//         send(c.takeOutput())
+//     }
+//     c.write("GET / HTTP/1.1 ...".bytes())?    // encrypted into the output
+//     c.receive(more, &roots)?                  // decrypted into c.takePlain(...)
+//
+// A server: Connection.server(&identities, &alpn, ClientAuth.None, now, randomBytes) (128
+// random bytes), then the same receive / takeOutput loop. An Identity is a certificate chain
+// and its private key; the one for the name the client asks (SNI) is used.
+//
+// Supported: TLS 1.3 with AES-GCM and ChaCha20-Poly1305, X25519, ECDSA and RSA-PSS, SNI,
+// ALPN, HelloRetryRequest, KeyUpdate; a client also speaks TLS 1.2 (ECDHE) to servers without
+// 1.3. No session resumption; a client sends no certificate; a server may ask for one.
+//
+// The Connection's functions for the handshake messages, TLS 1.2, the server's side and
+// records are in core/tls/ (`implement Connection`): hello, tls12, server, records.
+
+import alloc.list { List }
+import core.bytes
+import core.text
+import core.mem { replace }
+import core.crypto.hash { Algorithm }
+import core.crypto.hash
+import core.crypto.hmac
+import core.crypto.hkdf
+import core.crypto.gcm { AesGcm }
+import core.crypto.chacha { ChaCha20Poly1305 }
+import core.crypto.x25519
+import core.crypto.ecdsa
+import core.crypto.ecdsa { Curve }
+import core.x509 { Certificate, Pool, Options, Purpose }
+import core.x509
+import core.keys { PrivateKey }
+import core.pem
+import core.tls.hello
+import core.tls.tls12
+import core.tls.server
+import core.tls.records
+
+const CHANGE_CIPHER_SPEC: u8 = 20
+const ALERT: u8 = 21
+const HANDSHAKE: u8 = 22
+const APPLICATION_DATA: u8 = 23
+
+const CLIENT_HELLO: u8 = 1
+const SERVER_HELLO: u8 = 2
+const NEW_SESSION_TICKET: u8 = 4
+const ENCRYPTED_EXTENSIONS: u8 = 8
+const CERTIFICATE: u8 = 11
+const CERTIFICATE_REQUEST: u8 = 13
+const CERTIFICATE_VERIFY: u8 = 15
+const FINISHED: u8 = 20
+const KEY_UPDATE: u8 = 24
+const HELLO_REQUEST: u8 = 0
+const SERVER_KEY_EXCHANGE: u8 = 12
+const SERVER_HELLO_DONE: u8 = 14
+const CLIENT_KEY_EXCHANGE: u8 = 16
+const MESSAGE_HASH: u8 = 254
+
+const MAX_PLAIN: usize = 16384
+
+// where the handshake is
+const WAIT_SERVER_HELLO: u8 = 0
+const WAIT_ENCRYPTED_EXTENSIONS: u8 = 1
+const WAIT_CERTIFICATE: u8 = 2
+const WAIT_CERTIFICATE_VERIFY: u8 = 3
+const WAIT_FINISHED: u8 = 4
+const CONNECTED: u8 = 5
+const WAIT_CLIENT_HELLO: u8 = 6
+const WAIT_CLIENT_CERTIFICATE: u8 = 7
+const WAIT_CLIENT_CERTIFICATE_VERIFY: u8 = 8
+const WAIT_CLIENT_FINISHED: u8 = 9
+// TLS 1.2 (client)
+const WAIT12_CERTIFICATE: u8 = 10
+const WAIT12_KEY_EXCHANGE: u8 = 11
+const WAIT12_HELLO_DONE: u8 = 12
+const WAIT12_CHANGE_CIPHER: u8 = 13
+const WAIT12_FINISHED: u8 = 14
+
+// Whether a server asks for the client's certificate.
+public enum ClientAuth {
+    None,     // does not ask
+    Request,  // asks; a client without one (or with one the roots do not sign) gets in without one
+    Require,  // asks; a client without one, or with one the roots do not sign, is refused
+}
+
+// A certificate chain (its own first, then the intermediates) and the private key of the
+// first: what a server shows.
+public struct Identity {
+    chain: List[List[u8]]  // DER
+    leaf: Certificate
+    key: PrivateKey
+
+    public function new(chain: &[]Certificate, key: PrivateKey): Identity! {
+        if chain.len() == 0 { return error(Error.of(ErrorKind.InvalidInput, "no certificate for the identity")) }
+        if !key.matches(&chain[0]) {
+            return error(Error.of(ErrorKind.InvalidInput, "the private key is not the key of the certificate for {chain[0].subject}"))
+        }
+        var der: List[List[u8]] = List.new()
+        for c in chain {
+            var d: List[u8] = List.new()
+            d.pushAll(c.der())
+            der.push(d)
+        }
+        return Identity { chain: der, leaf: Certificate.fromDer(chain[0].der())?, key: key }
+    }
+
+    // From PEM texts: the chain (its own certificate first, e.g. Let's Encrypt's
+    // fullchain.pem) and the private key (privkey.pem).
+    public function fromPem(chain: &str, key: &str): Identity! {
+        var certificates: List[Certificate] = List.new()
+        for b in (pem.decode(chain)?) {
+            if b.label.text() == "CERTIFICATE" { certificates.push(Certificate.fromDer(b.data.items())?) }
+        }
+        if certificates.len() == 0 { return error(Error.of(ErrorKind.InvalidData, "no certificate in the PEM text")) }
+        return Identity.new(certificates.items(), PrivateKey.fromPem(key)?)?
+    }
+
+    // The first certificate.
+    public function certificate(self): &Certificate { return &self.leaf }
+
+    public function copy(self): Identity {
+        var der: List[List[u8]] = List.new()
+        for c in self.chain.iter() {
+            var d: List[u8] = List.new()
+            d.pushAll(c.items())
+            der.push(d)
+        }
+        let leaf = Certificate.fromDer(self.leaf.der()) or err { panic("TLS: a certificate read before cannot be read") }
+        return Identity { chain: der, leaf: leaf, key: self.key.copy() }
+    }
+}
+// The sending or the receiving side's keys.
+struct Direction {
+    secret: List[u8]
+    key: List[u8]
+    iv: [12]u8
+    sequence: u64
+    active: bool
+}
+
+public struct Connection {
+    state: u8
+    host: string
+    offeredAlpn: List[string]
+    verify: bool
+    now: i64
+    keySecret: [32]u8
+    random: [32]u8
+    sessionId: [32]u8
+    retried: bool
+    cookie: List[u8]
+    suite: u16
+    algorithm: Algorithm
+    transcript: List[u8]   // every handshake message so far
+    incoming: List[u8]     // received bytes not yet made into records
+    handshake: List[u8]    // handshake bytes not yet made into messages
+    plain: List[u8]        // application data for the program
+    plainStart: usize
+    output: List[u8]       // bytes to send
+    reading: Direction
+    writing: Direction
+    handshakeSecret: List[u8]
+    clientHandshake: List[u8]
+    serverHandshake: List[u8]
+    chain: List[Certificate]
+    certificateRequested: bool
+    requestContext: List[u8]
+    sentChangeCipherSpec: bool
+    public alpn: string    // the protocol the server chose ("" if none)
+    peerClosed: bool
+    closed: bool
+    failure: string
+    isServer: bool
+    identities: List[Identity]
+    chosen: usize
+    clientAuth: ClientAuth
+    salt: List[u8]         // for an RSA-PSS signature
+    echoId: List[u8]       // the client's session id, echoed
+    clientApplication: List[u8]
+    requestedName: string  // the name the client asked for (SNI)
+    updates: u32
+    tls12: bool            // TLS 1.2 was negotiated
+    serverRandom: [32]u8
+    master: List[u8]       // TLS 1.2's master secret
+    extendedMaster: bool
+    peerGroup: u16
+    peerKey: List[u8]      // the server's ECDHE public key
+
+    // Starts a connection to `host` (a DNS name, sent as SNI, or an IP address). `alpn`: the
+    // protocols to offer (e.g. "http/1.1"). `verify`: check the server's certificate (only
+    // a test should say false). `now`: seconds since 1970, for the certificate. `random`:
+    // 96 bytes from a good random source. The ClientHello is then in the output.
+    public function new(host: &str, alpn: &[]&str, verify: bool, now: i64, random: &[]u8): Connection! {
+        if random.len() < 96 { return error(Error.of(ErrorKind.InvalidInput, "TLS needs 96 random bytes")) }
+        var c = blank(WAIT_SERVER_HELLO, verify, now)
+        var h = host
+        if text.endsWith(h, ".") { h = &h[0..h.len() - 1] }
+        if text.startsWith(h, "[") && text.endsWith(h, "]") { h = &h[1..h.len() - 1] }
+        c.host.push(h)
+        for p in alpn {
+            if p.len() == 0 || p.len() > 255 { return error(Error.of(ErrorKind.InvalidInput, "an ALPN protocol name of {p.len()} bytes")) }
+            c.offeredAlpn.push(string.from(p))
+        }
+        for i in 0..32 {
+            c.keySecret[i] = random[i]
+            c.random[i] = random[32 + i]
+            c.sessionId[i] = random[64 + i]
+        }
+        c.sendClientHello()
+        return c
+    }
+
+    // The server side of a connection: `identities` to show (at least one; the first whose
+    // certificate is for the name the client asks, else the first that fits), `alpn` the
+    // protocols it speaks (in the order preferred; none: ALPN is not answered), whether to
+    // ask for a client certificate (checked against the roots given to receive), `now`
+    // (seconds since 1970), and 128 random bytes. Then receive the ClientHello.
+    public function server(identities: &[]Identity, alpn: &[]&str, clientAuth: ClientAuth, now: i64, random: &[]u8): Connection! {
+        if random.len() < 128 { return error(Error.of(ErrorKind.InvalidInput, "a TLS server needs 128 random bytes")) }
+        if identities.len() == 0 { return error(Error.of(ErrorKind.InvalidInput, "a TLS server needs a certificate and its key")) }
+        var c = blank(WAIT_CLIENT_HELLO, clientAuth != ClientAuth.None, now)
+        c.isServer = true
+        c.clientAuth = clientAuth
+        for id in identities { c.identities.push(id.copy()) }
+        for p in alpn {
+            if p.len() == 0 || p.len() > 255 { return error(Error.of(ErrorKind.InvalidInput, "an ALPN protocol name of {p.len()} bytes")) }
+            c.offeredAlpn.push(string.from(p))
+        }
+        for i in 0..32 {
+            c.keySecret[i] = random[i]
+            c.random[i] = random[32 + i]
+        }
+        c.salt.pushAll(&random[64..128])
+        return c
+    }
+
+    // On a server: the name the client asked for (SNI; "" if none).
+    public function serverName(self): &str { return self.requestedName.text() }
+    // Whether the handshake is done: data can be written and read.
+    public function isConnected(self): bool { return self.state == CONNECTED && self.failure.len() == 0 }
+
+    // Whether the server closed its side (close_notify): no more data will come.
+    public function isPeerClosed(self): bool { return self.peerClosed }
+
+    // The negotiated cipher suite, by name.
+    public function cipherSuite(self): &str {
+        if self.suite == 0x1301 { return "TLS_AES_128_GCM_SHA256" }
+        if self.suite == 0x1302 { return "TLS_AES_256_GCM_SHA384" }
+        if self.suite == 0x1303 { return "TLS_CHACHA20_POLY1305_SHA256" }
+        if self.suite == 0xC02B { return "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" }
+        if self.suite == 0xC02C { return "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" }
+        if self.suite == 0xC02F { return "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" }
+        if self.suite == 0xC030 { return "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" }
+        if self.suite == 0xCCA8 { return "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" }
+        if self.suite == 0xCCA9 { return "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" }
+        return ""
+    }
+
+    // The protocol version: "TLS 1.3" or "TLS 1.2" ("" before the ServerHello).
+    public function version(self): &str {
+        if self.suite == 0 { return "" }
+        if self.tls12 { return "TLS 1.2" }
+        return "TLS 1.3"
+    }
+
+    // The server's certificates, its own first (empty before they came).
+    public function peerCertificates(self): &[]Certificate { return self.chain.items() }
+
+    // Whether there are bytes to send.
+    public function hasOutput(self): bool { return self.output.len() > 0 }
+
+    // The bytes to send now (the output is then empty).
+    public function takeOutput(mut self): List[u8] {
+        return replace(&mut self.output, List.new())
+    }
+
+    // How many bytes of application data are waiting to be taken.
+    public function plainLen(self): usize { return self.plain.len() - self.plainStart }
+
+    // Moves up to `buffer.len()` bytes of application data into `buffer`; how many.
+    public function takePlain(mut self, buffer: &mut []u8): usize {
+        var n = self.plainLen()
+        if n > buffer.len() { n = buffer.len() }
+        for i in 0..n { buffer[i] = self.plain.items()[self.plainStart + i] }
+        self.plainStart += n
+        if self.plainStart == self.plain.len() {
+            self.plain.clear()
+            self.plainStart = 0
+        }
+        return n
+    }
+
+    // Bytes that came from the server: records are taken from them as they become whole.
+    // Fails (InvalidData, PermissionDenied for certificates, ...) on anything wrong; then an
+    // alert for the server may be in the output, and the connection is unusable.
+    public function receive(mut self, data: &[]u8, roots: &Pool): ! {
+        if self.failure.len() > 0 { return error(Error.of(ErrorKind.InvalidData, self.failure.text())) }
+        self.incoming.pushAll(data)
+        var at: usize = 0
+        while self.incoming.len() - at >= 5 {
+            let header = &self.incoming.items()[at..at + 5]
+            let kind = header[0]
+            let length = bytes.u16Be(header, 3) as usize
+            if kind < CHANGE_CIPHER_SPEC || kind > APPLICATION_DATA || header[1] != 3 {
+                if self.isServer {
+                    self.fail(10, "the client did not speak TLS (plain HTTP to the TLS port?)")
+                } else {
+                    self.fail(10, "the server did not answer with TLS (is this its TLS port?)")
+                }
+                return error(Error.of(ErrorKind.InvalidData, self.failure.text()))
+            }
+            if length > MAX_PLAIN + 256 {
+                self.fail(22, "{who(self.isServer)} sent a record that is too long")
+                return error(Error.of(ErrorKind.InvalidData, self.failure.text()))
+            }
+            if self.incoming.len() - at < 5 + length { break }
+            var head: [5]u8 = [0; 5]
+            for i in 0..5 { head[i] = header[i] }
+            var body: List[u8] = List.new()
+            body.pushAll(&self.incoming.items()[at + 5..at + 5 + length])
+            at += 5 + length
+            self.record(kind, &head, body, roots) or err {
+                if self.failure.len() == 0 { self.fail(80, err.message.text()) }
+                self.dropIncoming(at)
+                return error(err)
+            }
+            if self.peerClosed { break }
+        }
+        self.dropIncoming(at)
+    }
+
+    // Encrypts application data into the output.
+    public function write(mut self, data: &[]u8): ! {
+        if self.failure.len() > 0 { return error(Error.of(ErrorKind.InvalidData, self.failure.text())) }
+        if self.state != CONNECTED { return error(Error.of(ErrorKind.NotConnected, "the TLS handshake is not done")) }
+        if self.closed { return error(Error.of(ErrorKind.BrokenPipe, "the TLS connection was closed")) }
+        var i: usize = 0
+        while i < data.len() {
+            let end = if data.len() - i > MAX_PLAIN { i + MAX_PLAIN } else { data.len() }
+            self.seal(APPLICATION_DATA, &data[i..end])
+            i = end
+        }
+    }
+
+    // Changes our keys (KeyUpdate) and asks the peer to change its keys too; for long
+    // connections.
+    public function updateKeys(mut self): ! {
+        if self.failure.len() > 0 { return error(Error.of(ErrorKind.InvalidData, self.failure.text())) }
+        if self.state != CONNECTED || self.closed { return error(Error.of(ErrorKind.NotConnected, "the TLS connection is not open")) }
+        if self.tls12 { return error(Error.of(ErrorKind.Unsupported, "TLS 1.2 has no KeyUpdate")) }
+        let update: [5]u8 = [KEY_UPDATE, 0, 0, 1, 1]
+        self.seal(HANDSHAKE, &update)
+        self.writing.secret = self.nextSecret(self.writing.secret.items())?
+        self.setKeys(false)?
+        self.updates += 1
+    }
+
+    // How many times the keys changed (each direction counts; for tests).
+    public function keyUpdates(self): u32 { return self.updates }
+
+    // Says goodbye (close_notify) into the output; nothing more can be written.
+    public function close(mut self) {
+        if self.closed || self.failure.len() > 0 { return }
+        self.closed = true
+        self.sendAlert(1, 0)
+    }
+
+    function dropIncoming(mut self, at: usize) {
+        if at == 0 { return }
+        var rest: List[u8] = List.new()
+        rest.pushAll(&self.incoming.items()[at..])
+        self.incoming = rest
+    }
+
+    function record(mut self, kind: u8, head: &[5]u8, body: List[u8], roots: &Pool): ! {
+        if kind == CHANGE_CIPHER_SPEC && self.tls12 {
+            // TLS 1.2: the server's records are encrypted from here on
+            if self.state != WAIT12_CHANGE_CIPHER || body.len() != 1 || body.items()[0] != 1 || self.handshake.len() > 0 {
+                return error(self.failWith(10, "the server sent an unexpected ChangeCipherSpec"))
+            }
+            self.reading.active = true
+            self.reading.sequence = 0
+            self.state = WAIT12_FINISHED
+            return
+        }
+        if kind == CHANGE_CIPHER_SPEC {
+            // sent by servers for old middleboxes; means nothing in TLS 1.3
+            if self.state == CONNECTED || body.len() != 1 || body.items()[0] != 1 {
+                return error(self.failWith(10, "{who(self.isServer)} sent an unexpected ChangeCipherSpec"))
+            }
+            return
+        }
+        var content = body
+        var contentType = kind
+        if self.reading.active && self.tls12 {
+            content = self.open12(head, content.items())?
+        } else if self.reading.active {
+            if kind != APPLICATION_DATA { return error(self.failWith(10, "{who(self.isServer)} sent a record that is not encrypted")) }
+            content = self.open(head, content.items())?
+            // the inner type is the last byte that is not zero
+            var n = content.len()
+            while n > 0 && content.items()[n - 1] == 0 { n -= 1 }
+            if n == 0 { return error(self.failWith(10, "the server sent a record without a type")) }
+            contentType = content.items()[n - 1]
+            content.truncate(n - 1)
+        } else if kind != HANDSHAKE && kind != ALERT {
+            return error(self.failWith(10, "{who(self.isServer)} sent data before the handshake"))
+        }
+        if contentType == HANDSHAKE {
+            if content.len() == 0 { return error(self.failWith(10, "an empty handshake record")) }
+            self.handshake.pushAll(content.items())
+            self.messages(roots)?
+        } else if contentType == ALERT {
+            self.alert(content.items())?
+        } else if contentType == APPLICATION_DATA {
+            if self.state != CONNECTED { return error(self.failWith(10, "{who(self.isServer)} sent data before the handshake ended")) }
+            if self.handshake.len() > 0 { return error(self.failWith(10, "data in the middle of a handshake message")) }
+            self.plain.pushAll(content.items())
+        } else {
+            return error(self.failWith(10, "{who(self.isServer)} sent a record of type {contentType}"))
+        }
+    }
+
+    function alert(mut self, data: &[]u8): ! {
+        if data.len() != 2 { return error(self.failWith(50, "{who(self.isServer)} sent a broken alert")) }
+        if data[1] == 0 {
+            self.peerClosed = true
+            return
+        }
+        if data[0] == 1 && data[1] != 0 && self.tls12 { return } // a warning (TLS 1.2): go on
+        var message = string.from("{who(self.isServer)} ended the TLS connection: {alertName(data[1])}")
+        if !self.isServer && self.state == WAIT_SERVER_HELLO && (data[1] == 40 || data[1] == 70) {
+            message.push(", at the first message: the server may need what Bnlang does not have (TLS 1.0/1.1, RSA key exchange, CBC ciphers)")
+        }
+        self.failure = string.from(message.text())
+        return error(Error.of(alertKind(data[1]), message.text()))
+    }
+
+    // The whole handshake messages in the buffer.
+    function messages(mut self, roots: &Pool): ! {
+        while self.handshake.len() >= 4 {
+            let h = self.handshake.items()
+            let length = ((h[1] as usize) << 16) | ((h[2] as usize) << 8) | h[3] as usize
+            if length > 65536 { return error(self.failWith(50, "a handshake message that is too long")) }
+            if h.len() < 4 + length { return }
+            let contentType = h[0]
+            var message: List[u8] = List.new()
+            message.pushAll(&h[0..4 + length])
+            var rest: List[u8] = List.new()
+            rest.pushAll(&h[4 + length..])
+            self.handshake = rest
+            let before = self.reading.active
+            self.message(contentType, message, roots)?
+            // keys change after ServerHello and Finished: nothing may be left over
+            if self.reading.active != before && self.handshake.len() > 0 {
+                return error(self.failWith(10, "handshake data across a change of keys"))
+            }
+        }
+    }
+
+    function message(mut self, contentType: u8, message: List[u8], roots: &Pool): ! {
+        let body = &message.items()[4..]
+        if self.state == CONNECTED && self.tls12 {
+            if contentType == HELLO_REQUEST && body.len() == 0 {
+                let a: [2]u8 = [1, 100] // a warning: no_renegotiation
+                self.seal(ALERT, &a)
+                return
+            }
+            return error(self.failWith(10, "the server sent handshake message {contentType} after the handshake"))
+        }
+        if self.tls12 {
+            self.message12(contentType, message, roots)?
+            return
+        }
+        if self.state == CONNECTED {
+            if contentType == NEW_SESSION_TICKET && !self.isServer { return } // no resumption
+            if contentType == KEY_UPDATE {
+                if body.len() != 1 || body[0] > 1 { return error(self.failWith(50, "a broken KeyUpdate")) }
+                self.reading.secret = self.nextSecret(self.reading.secret.items())?
+                self.setKeys(true)?
+                self.updates += 1
+                if body[0] == 1 && !self.closed {
+                    let update: [5]u8 = [KEY_UPDATE, 0, 0, 1, 0]
+                    self.seal(HANDSHAKE, &update)
+                    self.writing.secret = self.nextSecret(self.writing.secret.items())?
+                    self.setKeys(false)?
+                    self.updates += 1
+                }
+                return
+            }
+            return error(self.failWith(10, "{who(self.isServer)} sent handshake message {contentType} after the handshake"))
+        }
+        if self.isServer {
+            if contentType == CLIENT_HELLO && self.state == WAIT_CLIENT_HELLO {
+                self.clientHello(message)?
+            } else if contentType == CERTIFICATE && self.state == WAIT_CLIENT_CERTIFICATE {
+                self.certificate(body, roots)?
+                self.transcript.pushAll(message.items())
+                self.state = if self.chain.len() > 0 { WAIT_CLIENT_CERTIFICATE_VERIFY } else { WAIT_CLIENT_FINISHED }
+            } else if contentType == CERTIFICATE_VERIFY && self.state == WAIT_CLIENT_CERTIFICATE_VERIFY {
+                self.certificateVerify(body)?
+                self.transcript.pushAll(message.items())
+                self.state = WAIT_CLIENT_FINISHED
+            } else if contentType == FINISHED && self.state == WAIT_CLIENT_FINISHED {
+                self.clientFinished(body)?
+            } else {
+                return error(self.failWith(10, "the client sent handshake message {contentType} out of order"))
+            }
+            return
+        }
+        if contentType == SERVER_HELLO && self.state == WAIT_SERVER_HELLO {
+            self.serverHello(message)?
+        } else if contentType == ENCRYPTED_EXTENSIONS && self.state == WAIT_ENCRYPTED_EXTENSIONS {
+            self.encryptedExtensions(body)?
+            self.transcript.pushAll(message.items())
+            self.state = WAIT_CERTIFICATE
+        } else if contentType == CERTIFICATE_REQUEST && self.state == WAIT_CERTIFICATE && !self.certificateRequested {
+            if body.len() < 1 || body.len() < 1 + body[0] as usize { return error(self.failWith(50, "a broken CertificateRequest")) }
+            self.certificateRequested = true
+            self.requestContext.pushAll(&body[1..1 + body[0] as usize])
+            self.transcript.pushAll(message.items())
+        } else if contentType == CERTIFICATE && self.state == WAIT_CERTIFICATE {
+            self.certificate(body, roots)?
+            self.transcript.pushAll(message.items())
+            self.state = WAIT_CERTIFICATE_VERIFY
+        } else if contentType == CERTIFICATE_VERIFY && self.state == WAIT_CERTIFICATE_VERIFY {
+            self.certificateVerify(body)?
+            self.transcript.pushAll(message.items())
+            self.state = WAIT_FINISHED
+        } else if contentType == FINISHED && self.state == WAIT_FINISHED {
+            self.serverFinished(body, message.items())?
+        } else {
+            return error(self.failWith(10, "the server sent handshake message {contentType} out of order"))
+        }
+    }
+}
+
+// The signature schemes offered (in the order preferred).
+const SCHEMES: [9]u16 = [0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+
+// ServerHello.random of a HelloRetryRequest: SHA-256 of "HelloRetryRequest".
+const RETRY_RANDOM: [32]u8 = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+]
+
+// The TLS 1.2 suites a client offers (ECDHE with AEAD only), in its order.
+const SUITES12: [6]u16 = [0xCCA9, 0xCCA8, 0xC02B, 0xC02F, 0xC02C, 0xC030]
+
+// TLS 1.2's PRF (RFC 5246 5): P_hash with HMAC.
+function prf(algorithm: Algorithm, secret: &[]u8, label: &str, seed: &[]u8, length: usize): List[u8] {
+    var labelSeed: List[u8] = List.new()
+    labelSeed.pushAll(label.bytes())
+    labelSeed.pushAll(seed)
+    var out: List[u8] = List.new()
+    var a = hmac.compute(algorithm, secret, labelSeed.items())
+    while out.len() < length {
+        var input: List[u8] = List.new()
+        input.pushAll(a.items())
+        input.pushAll(labelSeed.items())
+        let piece = hmac.compute(algorithm, secret, input.items())
+        out.pushAll(piece.items())
+        a = hmac.compute(algorithm, secret, a.items())
+    }
+    out.truncate(length)
+    return out
+}
+
+// The cipher suites a server chooses, in its order.
+const SERVER_SUITES: [3]u16 = [0x1303, 0x1301, 0x1302]
+
+function blank(state: u8, verify: bool, now: i64): Connection {
+    return Connection {
+        state: state, host: string.new(), offeredAlpn: List.new(), verify: verify, now: now,
+        keySecret: [0; 32], random: [0; 32], sessionId: [0; 32], retried: false, cookie: List.new(),
+        suite: 0, algorithm: Algorithm.Sha256, transcript: List.new(), incoming: List.new(), handshake: List.new(),
+        plain: List.new(), plainStart: 0, output: List.new(), reading: direction(), writing: direction(),
+        handshakeSecret: List.new(), clientHandshake: List.new(), serverHandshake: List.new(), chain: List.new(),
+        certificateRequested: false, requestContext: List.new(), sentChangeCipherSpec: false, alpn: string.new(),
+        peerClosed: false, closed: false, failure: string.new(), isServer: false, identities: List.new(), chosen: 0,
+        clientAuth: ClientAuth.None, salt: List.new(), echoId: List.new(), clientApplication: List.new(),
+        requestedName: string.new(), updates: 0, tls12: false, serverRandom: [0; 32], master: List.new(),
+        extendedMaster: false, peerGroup: 0, peerKey: List.new(),
+    }
+}
+
+// "the server" or "the client": the other side, in messages.
+function who(server: bool): &str {
+    if server { return "the client" }
+    return "the server"
+}
+
+function direction(): Direction {
+    return Direction { secret: List.new(), key: List.new(), iv: [0; 12], sequence: 0, active: false }
+}
+
+// HKDF-Expand-Label (RFC 8446 7.1).
+public function expandLabel(algorithm: Algorithm, secret: &[]u8, label: &str, context: &[]u8, length: usize): List[u8]! {
+    var info: List[u8] = List.new()
+    bytes.pushU16Be(&mut info, length as u16)
+    info.push((6 + label.len()) as u8)
+    info.pushAll("tls13 ".bytes())
+    info.pushAll(label.bytes())
+    info.push(context.len() as u8)
+    info.pushAll(context)
+    return hkdf.expand(algorithm, secret, info.items(), length)?
+}
+
+function makeNonce(iv: &[12]u8, sequence: u64): [12]u8 {
+    var n = *iv
+    for i in 0..8 { n[4 + i] = n[4 + i] ^ (sequence >> (56 - 8 * i) as u64) as u8 }
+    return n
+}
+
+function pushRecord(out: &mut List[u8], contentType: u8, version: u16, content: &[]u8) {
+    out.push(contentType)
+    bytes.pushU16Be(out, version)
+    bytes.pushU16Be(out, content.len() as u16)
+    out.pushAll(content)
+}
+
+function pushU24(out: &mut List[u8], n: usize) {
+    out.push((n >> 16) as u8)
+    out.push((n >> 8) as u8)
+    out.push(n as u8)
+}
+
+function zeroList(n: usize): List[u8] {
+    var z: List[u8] = List.new()
+    for i in 0..n { z.push(0) }
+    return z
+}
+
+function isIpAddress(host: &str): bool {
+    if text.contains(host, ":") { return true }
+    for c in host.bytes() {
+        if (c < '0' as u8 || c > '9' as u8) && c != '.' as u8 { return false }
+    }
+    return true
+}
+
+function alertName(code: u8): string {
+    let name = if code == 10 { "unexpected message" } else if code == 20 { "bad record MAC" }
+        else if code == 40 { "handshake failure" } else if code == 42 { "bad certificate" }
+        else if code == 45 { "certificate expired" } else if code == 46 { "certificate unknown" }
+        else if code == 47 { "illegal parameter" } else if code == 48 { "unknown CA" }
+        else if code == 50 { "decode error" } else if code == 51 { "decrypt error" }
+        else if code == 70 { "protocol version" } else if code == 71 { "insufficient security" }
+        else if code == 80 { "internal error" } else if code == 109 { "missing extension" }
+        else if code == 110 { "unsupported extension" } else if code == 112 { "unrecognized name" }
+        else if code == 116 { "certificate required" } else if code == 120 { "no application protocol" }
+        else { "" }
+    if name.len() == 0 { return "alert {code}" }
+    return "{name} (alert {code})"
+}
+
+function alertKind(code: u8): ErrorKind {
+    if code == 40 || code == 70 || code == 71 || code == 120 { return ErrorKind.Unsupported }
+    if code == 42 || code == 45 || code == 46 || code == 48 || code == 116 { return ErrorKind.PermissionDenied }
+    return ErrorKind.ConnectionAborted
+}

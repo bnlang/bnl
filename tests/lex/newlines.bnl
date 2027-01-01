@@ -1,0 +1,29 @@
+// A line break ends a statement...
+let a = 1
+let b = 2
+
+// ...unless the line ends with an operator, `,`, `.`, `(`, `[`, `{` or `=>`
+let total = a +
+    b
+
+// ...or we are inside ( ) or [ ]
+let list = [
+    1,
+    2
+]
+call(a,
+     b)
+
+// Inside { } inside ( ), lines end statements again (closure bodies)
+run((x) => {
+    let y = x
+    print(y)
+})
+
+// Types ending in ? or ! can end a line
+function find(id: int): User?
+function read(path: &str): string!
+
+// Comments do not hide the line break
+let c = 3 /* block
+comment */ let d = 4

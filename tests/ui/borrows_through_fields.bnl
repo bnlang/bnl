@@ -1,0 +1,34 @@
+// A `&mut` kept in a struct's field: what is borrowed through it stays borrowed.
+
+struct Holder {
+    r: &mut List[i32]
+    s: &mut List[i32]
+
+    function dangle(mut self) {
+        let first = &self.r.items()[0]
+        self.r.clear()            // frees what `first` points to
+        println("{*first}")
+    }
+
+    function otherField(mut self) {
+        let first = &self.r.items()[0]
+        self.s.clear()            // fine: another list
+        println("{*first}")
+    }
+}
+
+function viaReference(h: &mut Holder) {
+    let first = &h.r.items()[0]
+    h.r.push(2)                   // may move the items
+    println("{*first}")
+}
+
+function main() {
+    var a: List[i32] = List.new()
+    var b: List[i32] = List.new()
+    a.push(7)
+    var h = Holder { r: &mut a, s: &mut b }
+    h.dangle()
+    h.otherField()
+    viaReference(&mut h)
+}

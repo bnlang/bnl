@@ -1,0 +1,584 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The running program: its command-line arguments, and ending it with an exit code.
+//
+//     import std.process
+//     let args = process.args()        // args.at(0) is the program itself
+//     if args.len() < 2 { eprintln("usage: tool FILE"); process.exit(2) }
+
+// Command, Child, Stdio, Completed, shell: from std.command (programs with pipes, folder,
+// environment, time limits).
+public import std.command { Command, Child, Pipe, Stdio, Completed, shell, shellCommand }
+
+import core.mem { textOf, sliceOf, forget, sizeOf }
+import alloc.list { List }
+import std.utf16 { pushUtf16, toUtf16 }
+import std.fs
+import std.libc
+import std.env
+import std.linux
+
+// Ends the program now with `code` (0 means success). Returning from `main` is the usual
+// way; this is for stopping from deep inside.
+@alias("প্রস্থান")
+public function exit(code: i32): never {
+    flush() // what print kept
+    systemExit(code as u32)
+}
+
+// The command-line arguments; the first is the program's own name or path. The texts
+// stay valid for the whole run.
+@alias("তথ্যসমূহ")
+public function args(): List[&str] {
+    return systemArgs()
+}
+
+// What a finished program gave back: its exit code and everything it printed.
+public struct Output {
+    public code: i32     // the exit code; a crash on Windows gives its status (0xC0000005 -> -1073741819)
+    public out: string   // standard output
+    public err: string   // standard error
+
+    public function free(mut self) {
+        self.out.free()
+        self.err.free()
+    }
+}
+
+// Runs `program` with `args` and waits for it to finish. Its output is captured (as text;
+// "\r\n" becomes "\n"). On Linux, `program` must be a path (the PATH is not searched).
+//
+//     var r = process.run("bnl", ["check", "main.bnl"])?
+//     if r.code != 0 { eprint(r.err.text()) }
+//     r.free()
+@alias("চালান")
+public function run(program: &str, args: &[]&str): Output! {
+    // The output goes to two temporary files, read after the program ends (reading two
+    // pipes one after the other can wait forever when the other one fills up).
+    flush() // what print kept comes before the program's own output
+    var outPath = temporaryPath("out")
+    var errPath = temporaryPath("err")
+    let code = systemRun(program, args, outPath.text(), errPath.text())
+    if code < 0 {
+        outPath.free()
+        errPath.free()
+        return error("cannot start the program")
+    }
+    var out = fs.readFile(outPath.text()) or err { string.new() }
+    var err = fs.readFile(errPath.text()) or e { string.new() }
+    fs.remove(outPath.text()) or e { }
+    fs.remove(errPath.text()) or e { }
+    outPath.free()
+    errPath.free()
+    return Output { code: code as i32, out: withoutCr(out), err: withoutCr(err) }
+}
+
+// Runs `program` with `args` on this console (its input and output are this program's) and
+// waits for it to finish. Returns its exit code. On Linux, `program` must be a path.
+//
+//     let code = process.call("build/tool.exe", ["--fast"])?
+public function call(program: &str, args: &[]&str): i32! {
+    flush() // what print kept comes before the program's own output
+    let code = systemRun(program, args, "", "")
+    if code < 0 { return error("cannot start the program") }
+    return code as i32
+}
+
+// A file name in the system's folder for temporary files, unique to this process:
+// "<temp>/bnl-run-<process id>.<kind>".
+public function temporaryFile(kind: &str): string {
+    return temporaryPath(kind)
+}
+
+// "\r\n" → "\n" (Windows programs may write either).
+function withoutCr(text: string): string {
+    var t = text
+    var has = false
+    for b in t.bytes() { if b == '\r' as u8 { has = true } }
+    if !has { return t }
+    var out = string.withCapacity(t.len())
+    let b = t.bytes()
+    for i, c in b {
+        if c == '\r' as u8 && i + 1 < b.len() && b[i + 1] == '\n' as u8 { continue }
+        out.pushByte(c)
+    }
+    t.free()
+    return out
+}
+
+// ---- Windows ------------------------------------------------------------------
+
+@os("windows")
+@link("kernel32")
+extern "C" function ExitProcess(code: u32): never
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetCommandLineW(): *const u16
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetCurrentProcessId(): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetTempPathW(size: u32, buffer: *mut u16): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateFileW(name: *const u16, access: u32, share: u32, security: *mut u8,
+                                disposition: u32, flags: u32, template: *mut u8): *mut u8
+
+@os("windows")
+@link("kernel32")
+extern "C" function CreateProcessW(application: *const u16, commandLine: *mut u16,
+                                   processSecurity: *mut u8, threadSecurity: *mut u8,
+                                   inherit: i32, flags: u32, environment: *mut u8,
+                                   directory: *const u16, startup: *mut StartupInfo,
+                                   info: *mut ProcessInformation): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function WaitForSingleObject(handle: *mut u8, milliseconds: u32): u32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetExitCodeProcess(process: *mut u8, code: *mut u32): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function CloseHandle(file: *mut u8): i32
+
+@os("windows")
+@link("kernel32")
+extern "C" function GetStdHandle(which: u32): *mut u8
+
+// SECURITY_ATTRIBUTES, STARTUPINFOW and PROCESS_INFORMATION (their sizes follow the pointers').
+struct SecurityAttributes {
+    length: u32
+    descriptor: *mut u8
+    inherit: i32
+}
+
+struct StartupInfo {
+    size: u32
+    reserved: *mut u8
+    desktop: *mut u8
+    title: *mut u8
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+    columns: u32
+    rows: u32
+    fill: u32
+    flags: u32
+    showWindow: u16
+    reserved2Size: u16
+    reserved2: *mut u8
+    input: *mut u8
+    output: *mut u8
+    error: *mut u8
+}
+
+struct ProcessInformation {
+    process: *mut u8
+    thread: *mut u8
+    processId: u32
+    threadId: u32
+}
+
+@os("windows")
+function temporaryPath(kind: &str): string {
+    var buffer: [261]u16 = [0; 261]
+    var path = string.new()
+    unsafe {
+        let n = GetTempPathW(261, buffer.ptr() as *mut u16)
+        pushUtf16(&mut path, &buffer[0..n as usize])
+    }
+    path.push("bnl-run-{GetCurrentProcessIdSafe()}.{kind}")
+    return path
+}
+
+@os("windows")
+function GetCurrentProcessIdSafe(): u32 {
+    unsafe { return GetCurrentProcessId() }
+}
+
+// A file handle the started program inherits, or -1.
+@os("windows")
+function inheritableFile(path: &str): *mut u8 {
+    var name = toUtf16(path)
+    var security = SecurityAttributes { length: sizeOf[SecurityAttributes]() as u32, descriptor: 0 as *mut u8, inherit: 1 }
+    var h = 0 as *mut u8
+    unsafe {
+        // GENERIC_WRITE, share read+write, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL
+        h = CreateFileW(name.items().ptr(), 0x40000000, 3, &mut security as *mut SecurityAttributes as *mut u8,
+                        2, 0x80, 0 as *mut u8)
+    }
+    name.free()
+    return h
+}
+
+// Quotes each argument so that the program splits the line back into the same arguments.
+@os("windows")
+function quoteArgument(line: &mut string, arg: &str) {
+    // Quotes only when needed, as most programs expect: some (wsl.exe, cmd.exe) read their
+    // options from the command line as written and would not see `"--cd"` as `--cd`.
+    var plain = arg.len() > 0
+    for c in arg.bytes() {
+        if c == ' ' as u8 || c == '\t' as u8 || c == '\n' as u8 || c == '"' as u8 { plain = false }
+    }
+    if plain {
+        line.push(arg)
+        return
+    }
+    line.pushByte('"' as u8)
+    var slashes: usize = 0
+    for c in arg.bytes() {
+        if c == '\\' as u8 {
+            slashes += 1
+        } else {
+            if c == '"' as u8 { for k in 0..slashes + 1 { line.pushByte('\\' as u8) } }
+            slashes = 0
+        }
+        line.pushByte(c)
+    }
+    for k in 0..slashes { line.pushByte('\\' as u8) }
+    line.pushByte('"' as u8)
+}
+
+// The exit code, or -1 if the program could not be started. Empty paths: the program
+// writes to this program's output.
+@os("windows")
+function systemRun(program: &str, args: &[]&str, outPath: &str, errPath: &str): i64 {
+    // The program's path with `\\` (Windows does not search for `build/x.exe`).
+    var path = string.new()
+    for c in program.bytes() { path.pushByte(if c == '/' as u8 { '\\' as u8 } else { c }) }
+    var line = string.new()
+    quoteArgument(&mut line, path.text())
+    path.free()
+    for a in args {
+        line.pushByte(' ' as u8)
+        quoteArgument(&mut line, a)
+    }
+    var wide = toUtf16(line.text())
+    line.free()
+    let console = outPath.len() == 0
+    var out = 0 as *mut u8
+    var err = 0 as *mut u8
+    unsafe {
+        out = if console { GetStdHandle(4294967285) } else { inheritableFile(outPath) } // STD_OUTPUT_HANDLE
+        err = if console { GetStdHandle(4294967284) } else { inheritableFile(errPath) } // STD_ERROR_HANDLE
+    }
+    var result: i64 = -1
+    unsafe {
+        var startup = StartupInfo { size: sizeOf[StartupInfo]() as u32, reserved: 0 as *mut u8, desktop: 0 as *mut u8,
+            title: 0 as *mut u8, x: 0, y: 0, width: 0, height: 0, columns: 0, rows: 0, fill: 0,
+            flags: 0x100, showWindow: 0, reserved2Size: 0, reserved2: 0 as *mut u8,
+            input: GetStdHandle(4294967286), output: out, error: err } // STARTF_USESTDHANDLES
+        var info = ProcessInformation { process: 0 as *mut u8, thread: 0 as *mut u8, processId: 0, threadId: 0 }
+        if out as isize != -1 && err as isize != -1 &&
+           CreateProcessW(0 as *const u16, wide.itemsMut().ptr() as *mut u16, 0 as *mut u8, 0 as *mut u8,
+                          1, 0, 0 as *mut u8, 0 as *const u16, &mut startup as *mut StartupInfo,
+                          &mut info as *mut ProcessInformation) != 0 {
+            WaitForSingleObject(info.process, 4294967295)
+            var code: u32 = 0
+            GetExitCodeProcess(info.process, &mut code as *mut u32)
+            result = code as i64 // not negative: a crash (0xC0000005, ...) is not "cannot start"
+            CloseHandle(info.thread)
+            CloseHandle(info.process)
+        }
+        if !console && out as isize != -1 { CloseHandle(out) }
+        if !console && err as isize != -1 { CloseHandle(err) }
+    }
+    wide.free()
+    return result
+}
+
+@os("windows")
+function systemExit(code: u32): never {
+    unsafe { ExitProcess(code) }
+}
+
+// Windows passes one line; it is split the way C programs on Windows split it: spaces
+// separate arguments, "double quotes" group them, \" is a quote, and backslashes are
+// literal unless they come before a quote.
+@os("windows")
+function systemArgs(): List[&str] {
+    var line = string.new()
+    unsafe {
+        let p = GetCommandLineW()
+        var n: usize = 0
+        while *p.add(n) != 0 { n += 1 }
+        pushUtf16(&mut line, sliceOf16(p, n))
+    }
+    let b = line.bytes()
+    var texts = string.withCapacity(b.len()) // all arguments, one after another
+    var ends: List[usize] = List.new()
+    var i: usize = 0
+    // The program name: up to a space, or in quotes; backslashes are not special.
+    if i < b.len() && b[i] == '"' as u8 {
+        i += 1
+        while i < b.len() && b[i] != '"' as u8 { texts.pushByte(b[i]); i += 1 }
+        i += 1
+    } else {
+        while i < b.len() && b[i] != ' ' as u8 && b[i] != '\t' as u8 { texts.pushByte(b[i]); i += 1 }
+    }
+    ends.push(texts.len())
+    for {
+        while i < b.len() && (b[i] == ' ' as u8 || b[i] == '\t' as u8) { i += 1 }
+        if i >= b.len() { break }
+        var quoted = false
+        while i < b.len() {
+            let c = b[i]
+            if !quoted && (c == ' ' as u8 || c == '\t' as u8) { break }
+            if c == '\\' as u8 {
+                var slashes: usize = 0
+                while i < b.len() && b[i] == '\\' as u8 { slashes += 1; i += 1 }
+                if i < b.len() && b[i] == '"' as u8 {
+                    for k in 0..slashes / 2 { texts.pushByte('\\' as u8) }
+                    if slashes % 2 == 1 { texts.pushByte('"' as u8); i += 1 }
+                } else {
+                    for k in 0..slashes { texts.pushByte('\\' as u8) }
+                }
+            } else if c == '"' as u8 {
+                if quoted && i + 1 < b.len() && b[i + 1] == '"' as u8 { // "" inside quotes
+                    texts.pushByte('"' as u8)
+                    i += 2
+                } else {
+                    quoted = !quoted
+                    i += 1
+                }
+            } else {
+                texts.pushByte(c)
+                i += 1
+            }
+        }
+        ends.push(texts.len())
+    }
+    line.free()
+    // `texts` is kept for the whole run: the arguments are views into it.
+    var out: List[&str] = List.withCapacity(ends.len())
+    let all = texts.text()
+    var start: usize = 0
+    for end in ends {
+        out.push(&all[start..end])
+        start = end
+    }
+    ends.free()
+    forget(texts)
+    return out
+}
+
+@os("windows")
+function sliceOf16(p: *const u16, n: usize): &[]u16 {
+    unsafe { return sliceOf(p, n) }
+}
+
+// ---- Linux --------------------------------------------------------------------
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+
+// The stack as the program started: argc, then argv (defined in the start code).
+@os("linux")
+extern "C" function bnl_start_args(): *const usize
+
+@os("linux")
+function systemExit(code: u32): never {
+    unsafe { bnl_syscall3(linux.EXIT_GROUP, code as isize, 0, 0) }
+    for {}
+}
+
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize,
+                                 e: isize, f: isize): isize
+
+@os("linux")
+function temporaryPath(kind: &str): string {
+    var pid: isize = 0
+    unsafe { pid = bnl_syscall3(linux.GETPID, 0, 0, 0) }
+    return "/tmp/bnl-run-{pid}.{kind}"
+}
+
+// A 0-terminated copy of `text`, kept in `store` (for system calls).
+function cText(store: &mut List[List[u8]], text: &str): isize {
+    var b: List[u8] = List.withCapacity(text.len() + 1)
+    b.pushAll(text.bytes())
+    b.push(0)
+    let p = b.items().ptr() as isize // the bytes stay where they are when the list moves
+    store.push(b)
+    return p
+}
+
+// fork; in the child: open the output files as 1 and 2, then execve. The parent waits.
+@os("linux")
+function systemRun(program: &str, args: &[]&str, outPath: &str, errPath: &str): i64 {
+    var store: List[List[u8]] = List.new()
+    var argv: List[isize] = List.new()
+    argv.push(cText(&mut store, program))
+    for a in args { argv.push(cText(&mut store, a)) }
+    argv.push(0)
+    let outName = cText(&mut store, outPath)
+    let errName = cText(&mut store, errPath)
+    var result: i64 = -1
+    unsafe {
+        let envp = env.current() as isize
+        let pid = linux.fork()
+        if pid == 0 {
+            if outPath.len() != 0 {
+                let flags = 577 | linux.OPEN_LARGE // O_WRONLY|O_CREAT|O_TRUNC, mode 0644
+                let out = linux.open(outName, flags, 420)
+                let err = linux.open(errName, flags, 420)
+                linux.dup2(out, 1)
+                linux.dup2(err, 2)
+            }
+            bnl_syscall3(linux.EXECVE, *argv.items().ptr(), argv.items().ptr() as isize, envp)
+            bnl_syscall3(linux.EXIT_GROUP, 127, 0, 0) // exec failed
+        }
+        if pid > 0 {
+            var status: i32 = 0
+            bnl_syscall6(linux.WAIT4, pid, &mut status as *mut i32 as isize, 0, 0, 0, 0) // wait4
+            if (status & 0x7F) != 0 {
+                result = 128 + (status & 0x7F) as i64 // killed by a signal, as shells report it
+            } else {
+                result = ((status >> 8) & 255) as i64
+            }
+        }
+    }
+    return result
+}
+
+@os("linux")
+function systemArgs(): List[&str] {
+    var out: List[&str] = List.new()
+    unsafe {
+        let stack = bnl_start_args()
+        let count = *stack
+        for i in 0..count {
+            let p = *stack.add(i + 1) as *const u8
+            var n: usize = 0
+            while *p.add(n) != 0 { n += 1 }
+            out.push(textOf(p, n))
+        }
+    }
+    return out
+}
+
+// ---- WebAssembly (WASI) -------------------------------------------------------
+// No other programs: run and call fail. The arguments are the runtime's (`wasmtime run
+// program.wasm a b`).
+
+@os("wasi") @link("wasi_snapshot_preview1")
+extern "C" function args_sizes_get(count: *mut usize, size: *mut usize): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+extern "C" function args_get(entries: *mut usize, buffer: *mut u8): i32
+
+@os("wasi") @link("wasi_snapshot_preview1")
+extern "C" function proc_exit(code: u32): never
+
+@os("wasi")
+function systemExit(code: u32): never {
+    unsafe { proc_exit(code) }
+}
+
+@os("wasi")
+function temporaryPath(kind: &str): string { return "bnl-run.{kind}" }
+
+@os("wasi")
+function systemRun(program: &str, args: &[]&str, outPath: &str, errPath: &str): i64 { return -1 }
+
+@os("wasi")
+function systemArgs(): List[&str] {
+    var out: List[&str] = List.new()
+    var count: usize = 0
+    var size: usize = 0
+    if unsafe { args_sizes_get(&mut count, &mut size) } != 0 || count == 0 { return out }
+    var entries: List[usize] = List.new()
+    for i in 0..count { entries.push(0) }
+    var buffer: List[u8] = List.new() // kept for the whole run (the texts point into it)
+    for i in 0..size { buffer.push(0) }
+    unsafe {
+        if args_get(entries.items().ptr() as *mut usize, buffer.items().ptr() as *mut u8) == 0 {
+            for e in entries.items() {
+                let p = e as *const u8
+                var n: usize = 0
+                while *p.add(n) != 0 { n += 1 }
+                out.push(textOf(p, n))
+            }
+        }
+    }
+    forget(buffer)
+    return out
+}
+
+// ---- macOS --------------------------------------------------------------------
+
+@os("macos")
+function systemExit(code: u32): never {
+    unsafe { libc.exit(code as i32) }
+}
+
+@os("macos")
+function temporaryPath(kind: &str): string {
+    var pid: i32 = 0
+    unsafe { pid = libc.getpid() }
+    return "/tmp/bnl-run-{pid}.{kind}"
+}
+
+// posix_spawnp (searches the PATH), with the output files as 1 and 2; then waits.
+@os("macos")
+function systemRun(program: &str, args: &[]&str, outPath: &str, errPath: &str): i64 {
+    var store: List[List[u8]] = List.new()
+    var argv: List[*mut u8] = List.new()
+    argv.push(cText(&mut store, program) as *mut u8)
+    for a in args { argv.push(cText(&mut store, a) as *mut u8) }
+    argv.push(0 as *mut u8)
+    let outName = cText(&mut store, outPath) as *const u8
+    let errName = cText(&mut store, errPath) as *const u8
+    var result: i64 = -1
+    unsafe {
+        var actions = 0 as *mut u8
+        libc.posix_spawn_file_actions_init(&mut actions as *mut *mut u8)
+        if outPath.len() != 0 {
+            libc.posix_spawn_file_actions_addopen(&mut actions as *mut *mut u8, 1, outName, 0x601, 420) // O_WRONLY|O_CREAT|O_TRUNC
+            libc.posix_spawn_file_actions_addopen(&mut actions as *mut *mut u8, 2, errName, 0x601, 420)
+        }
+        var pid: i32 = 0
+        let env = *libc.environAddress()
+        let r = libc.posix_spawnp(&mut pid as *mut i32, argv.at(0) as *const u8, &actions as *const *mut u8,
+                                  0 as *const *mut u8, argv.items().ptr(), env as *const *mut u8)
+        libc.posix_spawn_file_actions_destroy(&mut actions as *mut *mut u8)
+        if r == 0 {
+            var status: i32 = 0
+            while libc.waitpid(pid, &mut status as *mut i32, 0) < 0 {
+                if *libc.errnoAddress() != 4 { break } // EINTR: wait again
+            }
+            if (status & 0x7F) != 0 {
+                result = 128 + (status & 0x7F) as i64 // killed by a signal, as shells report it
+            } else {
+                result = ((status >> 8) & 255) as i64
+            }
+        }
+    }
+    return result
+}
+
+@os("macos")
+function systemArgs(): List[&str] {
+    var out: List[&str] = List.new()
+    unsafe {
+        let count = *libc.argcAddress()
+        let argv = *libc.argvAddress()
+        for i in 0..count as usize {
+            let p = *argv.add(i) as *const u8
+            var n: usize = 0
+            while *p.add(n) != 0 { n += 1 }
+            out.push(textOf(p, n))
+        }
+    }
+    return out
+}

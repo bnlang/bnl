@@ -1,0 +1,107 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Bits of whole numbers: rotating, counting, and choosing without branching (for code
+// that handles secrets, where taking different paths would show in the time taken).
+//
+//     import core.bits
+//     let x = bits.rotateLeft32(0x80000001, 1)     // 3
+//     let n = bits.countOnes64(0xFF)               // 8
+
+// `x` turned left by `n` bits: the bits going out at the top come back at the bottom.
+public function rotateLeft32(x: u32, n: u32): u32 {
+    return (x << (n & 31)) | (x >> ((32 - (n & 31)) & 31))
+}
+
+public function rotateRight32(x: u32, n: u32): u32 {
+    return (x >> (n & 31)) | (x << ((32 - (n & 31)) & 31))
+}
+
+public function rotateLeft64(x: u64, n: u32): u64 {
+    return (x << (n & 63)) | (x >> ((64 - (n & 63)) & 63))
+}
+
+public function rotateRight64(x: u64, n: u32): u64 {
+    return (x >> (n & 63)) | (x << ((64 - (n & 63)) & 63))
+}
+
+// How many bits are 1.
+public function countOnes32(x: u32): u32 {
+    var v = x - ((x >> 1) & 0x55555555)
+    v = (v & 0x33333333) + ((v >> 2) & 0x33333333)
+    v = (v + (v >> 4)) & 0x0F0F0F0F
+    return v.wrappingMul(0x01010101) >> 24
+}
+
+public function countOnes64(x: u64): u32 {
+    return countOnes32(x as u32) + countOnes32((x >> 32) as u32)
+}
+
+// How many 0 bits come before the first 1, from the top (32 for 0).
+public function leadingZeros32(x: u32): u32 {
+    if x == 0 { return 32 }
+    var n: u32 = 0
+    var v = x
+    while (v & 0x80000000) == 0 {
+        v = v << 1
+        n += 1
+    }
+    return n
+}
+
+public function leadingZeros64(x: u64): u32 {
+    let high = (x >> 32) as u32
+    if high != 0 { return leadingZeros32(high) }
+    return 32 + leadingZeros32(x as u32)
+}
+
+// How many 0 bits come after the last 1, from the bottom (32 for 0).
+public function trailingZeros32(x: u32): u32 {
+    if x == 0 { return 32 }
+    var n: u32 = 0
+    var v = x
+    while (v & 1) == 0 {
+        v = v >> 1
+        n += 1
+    }
+    return n
+}
+
+public function trailingZeros64(x: u64): u32 {
+    let low = x as u32
+    if low != 0 { return trailingZeros32(low) }
+    return 32 + trailingZeros32((x >> 32) as u32)
+}
+
+// The bytes in the other order: 0x11223344 -> 0x44332211.
+public function swapBytes32(x: u32): u32 {
+    return (x >> 24) | ((x >> 8) & 0xFF00) | ((x << 8) & 0xFF0000) | (x << 24)
+}
+
+public function swapBytes64(x: u64): u64 {
+    return (swapBytes32(x as u32) as u64 << 32) | swapBytes32((x >> 32) as u32) as u64
+}
+
+// ---- Without branching (constant time) ------------------------------------------
+
+// All 1 bits if `condition` is 1, all 0 bits if it is 0 (it must be 0 or 1).
+public function mask32(condition: u32): u32 { return 0u32.wrappingSub(condition & 1) }
+
+public function mask64(condition: u64): u64 { return 0u64.wrappingSub(condition & 1) }
+
+// `a` if `condition` is 1, `b` if it is 0, taking the same time either way.
+public function select32(condition: u32, a: u32, b: u32): u32 {
+    let m = mask32(condition)
+    return (a & m) | (b & !m)
+}
+
+public function select64(condition: u64, a: u64, b: u64): u64 {
+    let m = mask64(condition)
+    return (a & m) | (b & !m)
+}
+
+// 1 if `a == b`, else 0, taking the same time either way.
+public function equal32(a: u32, b: u32): u32 {
+    let d = a ^ b
+    return 1 ^ ((d | 0u32.wrappingSub(d)) >> 31)
+}

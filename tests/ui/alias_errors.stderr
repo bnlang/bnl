@@ -1,0 +1,25 @@
+error: `@alias` needs a name (letters, digits and `_`, not a keyword): `@alias("নাম")`
+ --> tests/ui/alias_errors.bnl:3:8
+  |
+3 | @alias("not a name")
+  |        ^^^^^^^^^^^^
+
+error: `@alias` needs a name (letters, digits and `_`, not a keyword): `@alias("নাম")`
+ --> tests/ui/alias_errors.bnl:6:8
+  |
+6 | @alias("যদি")
+  |        ^^^^^
+
+error: a field can only have `@alias("...")` and `@hidden`, a variant `@alias("...")`; other decorators go on a method (`function`)
+  --> tests/ui/alias_errors.bnl:10:5
+   |
+10 |     @inline value: i32
+   |     ^^^^^^^
+
+error: a type alias cannot have type parameters (yet)
+  --> tests/ui/alias_errors.bnl:13:13
+   |
+13 | type Generic[T] = T
+   |             ^
+
+bnl0: 4 errors

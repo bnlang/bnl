@@ -1,0 +1,28 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Atomic operations on integers (and pointers) in memory: other threads see each one happen
+// whole, never half done, and in one order (sequentially consistent). The compiler implements
+// them (@intrinsic). They work on raw pointers, so they are called inside `unsafe { }`.
+// Most programs use std.sync (Mutex, Atomic, channels) instead.
+
+// The value at `at`.
+@intrinsic
+public function atomicLoad[T](at: *const T): T
+
+// Puts `value` at `at`.
+@intrinsic
+public function atomicStore[T](at: *mut T, value: T)
+
+// Adds `value` to the integer at `at`; gives the value it had before.
+@intrinsic
+public function atomicAdd[T](at: *mut T, value: T): T
+
+// Puts `value` at `at`; gives the value it had before.
+@intrinsic
+public function atomicSwap[T](at: *mut T, value: T): T
+
+// If the value at `at` is `expected`, puts `new` there. Gives the value it had before (equal
+// to `expected` if it was changed).
+@intrinsic
+public function atomicCompareSwap[T](at: *mut T, expected: T, new: T): T

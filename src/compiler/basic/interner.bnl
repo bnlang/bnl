@@ -1,0 +1,38 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Interned text: each different text gets a number (a symbol), so names are compared and
+// stored as u32. Symbol 0 is the empty text.
+
+import alloc.list { List }
+import alloc.map { Map }
+
+public const EMPTY: u32 = 0
+
+public struct Interner {
+    map: Map[&str, u32] // the keys point into `texts`
+    texts: List[string]
+
+    public function new(): Interner {
+        var i = Interner { map: Map.new(), texts: List.new() }
+        i.intern("")
+        return i
+    }
+
+    public function intern(mut self, text: &str): u32 {
+        if let id = self.map.get(text) { return id }
+        let id = self.texts.len() as u32
+        self.texts.push(string.from(text))
+        // A string's bytes stay in place when the list grows, so the key stays valid.
+        self.map.set(self.texts.items()[id as usize].text(), id)
+        return id
+    }
+
+    // The symbol of `text` if it was interned, else null.
+    public function find(self, text: &str): u32? { return self.map.get(text) }
+
+    public function str(self, id: u32): &str {
+        return self.texts.items()[id as usize].text()
+    }
+
+}

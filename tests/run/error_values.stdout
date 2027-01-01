@@ -1,0 +1,14 @@
+handled: not a digit: q
+n -1
+m 0
+flag: x is not allowed (invalid input)
+typed: Empty
+k 0 2 -9
+twice 4 -1
+loop 0 3
+loop 2 3
+or 0 8 -1 2
+v 4 calls 0
+failed: reading the settings: cannot open no-such-file.cfg: file not found (not found)
+w 0
+both 7

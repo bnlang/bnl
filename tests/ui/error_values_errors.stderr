@@ -1,0 +1,41 @@
+error: `?` passes the error on to the caller, but `c` cannot fail
+ --> tests/ui/error_values_errors.bnl:8:13
+  |
+8 |     let x = a()?
+  |             ^^^^ this is `i32!`
+  = help: handle the error here with `or err { ... }`, or add `!` to the return type of `c`
+
+error: `error(...)` can only be used in a function that can fail
+ --> tests/ui/error_values_errors.bnl:9:12
+  |
+9 |     return error("no")
+  |            ^^^^^^^^^^^
+  = help: add `!` to the return type of `c`: `: i32!`
+
+error: `context` adds to the message of an `Error`, but this is `i32!Bad`
+  --> tests/ui/error_values_errors.bnl:12:13
+   |
+12 |     let y = b().context("loading")
+   |             ^^^^^^^^^^^^^^^^^^^^^^
+   = help: for errors of your own type, handle them with `or err { ... }`
+
+error: `or { ... }` needs a value that may be null (`T?`) or fail (`T!`), but this is an integer
+  --> tests/ui/error_values_errors.bnl:13:13
+   |
+13 |     let z = 5 or { 0 }
+   |             ^
+   = help: remove the `or { ... }` part
+
+error: mismatched types: expected `i32`, found `&str`
+  --> tests/ui/error_values_errors.bnl:14:20
+   |
+14 |     let w = a().or("text")
+   |                    ^^^^^^ this is `&str`, but `or` must give a value of the same type
+
+error: mismatched types: expected `Error`, found an integer
+  --> tests/ui/error_values_errors.bnl:15:18
+   |
+15 |     return error(42)
+   |                  ^^ this is an integer, but the function's errors are `Error`s (or write the message: `error("...")`)
+
+bnl0: 6 errors

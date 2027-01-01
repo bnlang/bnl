@@ -1,0 +1,181 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Linux: sockets through system calls; each gives minus the errno on failure. A part of
+// std.net (net.bnl and net/: one module).
+
+import alloc.list { List }
+import core.bytes
+import std.linux
+import std.net { IpAddress }
+import std.net.names { resolverLookup }
+
+// ---- Linux -----------------------------------------------------------------------------------
+// System calls; each gives minus the errno on failure.
+
+@os("linux")
+const AF_INET6: i32 = 10
+@os("linux")
+const SOL_SOCKET: i32 = 1
+@os("linux")
+const SO_REUSEADDR: i32 = 2
+@os("linux")
+const SO_BROADCAST: i32 = 6
+@os("linux")
+const SO_ERROR: i32 = 4
+@os("linux")
+const IN_PROGRESS: isize = 115 // EINPROGRESS
+
+@os("linux")
+extern "C" function bnl_syscall3(number: isize, a: isize, b: isize, c: isize): isize
+@os("linux")
+extern "C" function bnl_syscall6(number: isize, a: isize, b: isize, c: isize, d: isize, e: isize, f: isize): isize
+
+@os("linux")
+function systemSocket(family: i32, kind: i32): isize {
+    unsafe { return bnl_syscall3(linux.SOCKET, family as isize, (kind | 0x80000) as isize, 0) } // SOCK_CLOEXEC
+}
+
+@os("linux")
+function systemClose(h: isize) {
+    unsafe { bnl_syscall3(linux.CLOSE, h, 0, 0) }
+}
+
+@os("linux")
+function systemConnect(h: isize, address: &[]u8): isize {
+    unsafe { return bnl_syscall3(linux.CONNECT, h, address.ptr() as isize, address.len() as isize) }
+}
+
+@os("linux")
+function systemBind(h: isize, address: &[]u8): isize {
+    unsafe { return bnl_syscall3(linux.BIND, h, address.ptr() as isize, address.len() as isize) }
+}
+
+@os("linux")
+function systemListen(h: isize, backlog: i32): isize {
+    unsafe { return bnl_syscall3(linux.LISTEN, h, backlog as isize, 0) }
+}
+
+@os("linux")
+function systemAccept(h: isize): isize {
+    unsafe { return bnl_syscall6(linux.ACCEPT4, h, 0, 0, 0x80000, 0, 0) } // SOCK_CLOEXEC
+}
+
+@os("linux")
+function systemReceive(h: isize, buffer: &mut []u8): isize {
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall6(linux.RECVFROM, h, buffer.ptr() as isize, buffer.len() as isize, 0, 0, 0) }
+        if n != -4 { return n }
+    }
+}
+
+@os("linux")
+function systemSend(h: isize, data: &[]u8): isize {
+    for {
+        var n: isize = 0
+        // MSG_NOSIGNAL: a closed connection is an error (EPIPE), not a signal that ends the program
+        unsafe { n = bnl_syscall6(linux.SENDTO, h, data.ptr() as isize, data.len() as isize, 0x4000, 0, 0) }
+        if n != -4 { return n }
+    }
+}
+
+@os("linux")
+function systemSendTo(h: isize, data: &[]u8, address: &[]u8): isize {
+    unsafe { return bnl_syscall6(linux.SENDTO, h, data.ptr() as isize, data.len() as isize, 0x4000, address.ptr() as isize, address.len() as isize) }
+}
+
+@os("linux")
+function systemReceiveFrom(h: isize, buffer: &mut []u8, from: &mut [128]u8): isize {
+    var length: u32 = 128
+    for {
+        var n: isize = 0
+        unsafe { n = bnl_syscall6(linux.RECVFROM, h, buffer.ptr() as isize, buffer.len() as isize, 0, from.ptr() as isize, &mut length as *mut u32 as isize) }
+        if n != -4 { return n }
+    }
+}
+
+@os("linux")
+function systemShutdown(h: isize, how: i32): isize {
+    unsafe { return bnl_syscall3(linux.SHUTDOWN, h, how as isize, 0) }
+}
+
+@os("linux")
+function systemSetOption(h: isize, level: i32, name: i32, value: i32): isize {
+    var v = value
+    unsafe { return bnl_syscall6(linux.SETSOCKOPT, h, level as isize, name as isize, &v as *const i32 as isize, 4, 0) }
+}
+
+@os("linux")
+function connectOutcome(h: isize): isize { return systemGetOption(h, SOL_SOCKET, SO_ERROR) }
+
+@os("linux")
+function systemGetOption(h: isize, level: i32, name: i32): isize {
+    var v: i32 = 0
+    var length: u32 = 4
+    var r: isize = 0
+    unsafe { r = bnl_syscall6(linux.GETSOCKOPT, h, level as isize, name as isize, &mut v as *mut i32 as isize, &mut length as *mut u32 as isize, 0) }
+    if r < 0 { return r }
+    return v as isize
+}
+
+@os("linux")
+function systemAddress(h: isize, peer: bool, out: &mut [128]u8): isize {
+    var length: u32 = 128
+    let call = if peer { linux.GETPEERNAME } else { linux.GETSOCKNAME }
+    unsafe { return bnl_syscall3(call, h, out.ptr() as isize, &mut length as *mut u32 as isize) }
+}
+
+// struct pollfd: fd (i32), events, revents (i16).
+@os("linux")
+function systemPoll(h: isize, forWrite: bool, millis: i32): isize {
+    var fd: [8]u8 = [0; 8]
+    bytes.putU32Le(&mut fd, 0, h as u32)
+    bytes.putU16Le(&mut fd, 4, if forWrite { 4 } else { 1 }) // POLLOUT / POLLIN
+    unsafe { return linux.poll(fd.ptr() as isize, 1, millis as isize) }
+}
+
+@os("linux")
+function systemSetBlocking(h: isize, blocking: bool): isize {
+    var flags: isize = 0
+    unsafe { flags = bnl_syscall3(linux.FCNTL, h, 3, 0) } // F_GETFL
+    if flags < 0 { return flags }
+    let wanted = if blocking { flags & !0x800 } else { flags | 0x800 } // O_NONBLOCK
+    unsafe { return bnl_syscall3(linux.FCNTL, h, 4, wanted) } // F_SETFL
+}
+
+@os("linux")
+function udpQuirks(h: isize) {}
+
+@os("linux")
+function putFamily(out: &mut [128]u8, family: i32, length: usize) { bytes.putU16Le(out, 0, family as u16) }
+
+@os("linux")
+function familyOf(raw: &[128]u8): i32 { return bytes.u16Le(raw, 0) as i32 }
+
+@os("linux")
+function errorKind(code: isize): ErrorKind {
+    return match 0 - code {
+        111 => ErrorKind.ConnectionRefused,
+        104 => ErrorKind.ConnectionReset,
+        103 => ErrorKind.ConnectionAborted,
+        110 => ErrorKind.TimedOut,
+        98 => ErrorKind.AddressInUse,
+        99 => ErrorKind.AddressNotAvailable,
+        101 | 113 => ErrorKind.NetworkUnreachable,
+        107 => ErrorKind.NotConnected,
+        32 => ErrorKind.BrokenPipe,
+        1 | 13 => ErrorKind.PermissionDenied,
+        11 => ErrorKind.WouldBlock,
+        4 => ErrorKind.Interrupted,
+        22 => ErrorKind.InvalidInput,
+        2 => ErrorKind.NotFound,      // a local socket's path
+        95 => ErrorKind.Unsupported,  // EOPNOTSUPP: a file system without local sockets (WSL's Windows drives)
+        _ => ErrorKind.Other,
+    }
+}
+
+@os("linux")
+function systemLookup(host: &str, out: &mut List[IpAddress]): ! {
+    resolverLookup(host, out)?
+}

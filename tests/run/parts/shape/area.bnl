@@ -1,0 +1,17 @@
+// More functions of app.parts.shape's Rect.
+
+import app.parts.shape { Rect }
+
+implement Rect {
+    public function area(self): i32 {
+        return self.w * self.h
+    }
+
+    public function grown(self, by: i32): Rect {
+        return Rect { w: self.w + by, h: self.h + by }.twice()
+    }
+
+    function twice(self): Rect { // private: only the module's files call it
+        return Rect { w: self.w * 2, h: self.h * 2 }
+    }
+}

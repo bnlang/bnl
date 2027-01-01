@@ -1,0 +1,39 @@
+// `@alias("...")` (another name for a function, struct, field, method, enum, variant or
+// constant, in English or Bangla) and `type Name = T`, here and across files.
+// exit: 0
+
+import app.alias.shapes { Point, বিন্দু, রং, সর্বোচ্চ, দ্বিগুণ, Score, Table }
+import app.alias.shapes
+
+type সংখ্যা = i32
+type Name = &str
+type P = Point
+type Bytes = []u8
+type MaybeName = string?
+
+function sum(b: &Bytes): u32 {
+    var t: u32 = 0
+    for c in b { t += c as u32 }
+    return t
+}
+
+function greet(n: Name): string { return "hi {n}" }
+
+function main() {
+    let x: সংখ্যা = দ্বিগুণ(21)
+    let p = বিন্দু { ক: 1, খ: 2 }
+    let q = P { x: 10, y: 20 }
+    let r = p.যোগ(q)
+    println("{x} {r.x} {r.খ} {সর্বোচ্চ} {shapes.দ্বিগুণ(2)}")
+    let c = রং.লাল
+    match c {
+        .লাল => println("red"),
+        .Green => println("green"),
+    }
+    var t: Table = Table.new()
+    t.set(string.from("a"), 7 as Score)
+    let s: shapes.Score = 3
+    println("{t.len()} {s} {greet("Mina")} {sum("ab".bytes())}")
+    let m: MaybeName = null
+    println("{m == null}")
+}

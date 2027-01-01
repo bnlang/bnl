@@ -1,0 +1,47 @@
+// arch: riscv32
+// exit: 0
+// The machine timer: QEMU's CLINT counts mtime at 10 MHz and interrupts when it reaches
+// mtimecmp. The handler sets the next one 10 ms on and counts; main sleeps until 5.
+import core.riscv
+import core.mem { volatileRead, volatileWrite }
+
+const MTIMECMP: usize = 0x02004000
+const MTIME: usize = 0x0200BFF8
+
+static TICKS: u32 = 0
+
+function now(): u64 {
+    unsafe {
+        for {
+            let high = volatileRead((MTIME + 4) as *const u32)
+            let low = volatileRead(MTIME as *const u32)
+            if volatileRead((MTIME + 4) as *const u32) == high { return (high as u64) << 32 | low as u64 }
+        }
+    }
+}
+
+// mtimecmp = when, written so that it is never briefly too early
+function wakeAt(when: u64) {
+    unsafe {
+        volatileWrite((MTIMECMP + 4) as *mut u32, 0xFFFFFFFF)
+        volatileWrite(MTIMECMP as *mut u32, when as u32)
+        volatileWrite((MTIMECMP + 4) as *mut u32, (when >> 32) as u32)
+    }
+}
+
+@interrupt("MachineTimer")
+function tick() {
+    wakeAt(now() + 100_000)
+    unsafe { TICKS += 1 }
+}
+
+function main() {
+    wakeAt(now() + 100_000)
+    riscv.enableMachineInterrupt(riscv.MACHINE_TIMER)
+    while unsafe { volatileRead(&TICKS as *const u32) } < 5 {
+        riscv.waitForInterrupt()
+    }
+    riscv.disableMachineInterrupt(riscv.MACHINE_TIMER)
+    let n = unsafe { TICKS }
+    println("{n} ticks, {riscv.cycles() > 0}")
+}

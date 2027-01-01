@@ -1,0 +1,2 @@
+import core.text
+let n: bool = text.len("abc")

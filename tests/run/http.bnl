@@ -1,0 +1,196 @@
+// arch: !wasm32 (needs a network: not in WebAssembly)
+// exit: 0
+// std.url and std.http on this computer only: URLs, messages read from and written to
+// bytes, a client against a server (routes, POST, redirects, JSON, a big body), and a
+// threaded server spoken to directly (keep-alive, chunked bodies, bad requests, limits).
+
+import alloc.list { List }
+import core.io { BufferedReader, writeText, readText }
+import core.bytes { Buffer }
+import core.bytes
+import core.text
+import core.mem { forget }
+import std.url { Url, Param }
+import std.url
+import std.http { Request, Response, Server, Handler, Limits }
+import std.http
+import std.net { TcpStream }
+import std.thread
+
+function urls(): ! {
+    for t in ["http://example.com", "HTTP://Example.COM:8080/a/b?x=1&y=2#top", "https://user:pw@host/p", "http://[::1]:9000/",
+              "http://192.168.1.1/search?q=bnl%20lang"] {
+        let u = Url.parse(t)?
+        println("{t} -> {u.scheme} | {u.user} | {u.host} | {u.port} | {u.path} | {u.query} | {u.fragment} | {u.hostPort()} | {u.target()} | {u}")
+    }
+    for t in ["example.com", "http://", "http:///path", "http://host:99999/", "http://host:8x/", "://x", "http://a b/"] {
+        Url.parse(t) or err { println("bad [{t}]: {err.kind}") }
+    }
+    // RFC 3986 5.4: references against http://a/b/c/d;p?q
+    let base = Url.parse("http://a/b/c/d;p?q")?
+    for r in ["g", "./g", "g/", "/g", "//g", "?y", "g?y", "#s", "g#s", "..", "../", "../g", "../..", "../../g", "../../../g", "./../g", "g/./h", "g/../h", "https://other.org/x"] {
+        let u = base.join(r)?
+        println("{r} -> {u}")
+    }
+    let e = url.encode("a b&c=d/ä")
+    println("{e} -> {url.decode(e.text())?}")
+    url.decode("%zz") or err { println("decode: {err.message}") }
+    let params = url.queryParams("x=1&name=Mina+Khan&empty=&flag&enc=%E0%A6%AC")?
+    for p in params { println("[{p.name}] = [{p.value}]") }
+    if let v = url.queryValue("a=1&b=two", "b") { println("b = {v}") }
+    println("{url.queryValue("a=1", "z") == null}")
+    var made: List[Param] = List.new()
+    made.push(Param { name: string.from("q"), value: string.from("bnl lang") })
+    made.push(Param { name: string.from("page"), value: string.from("2") })
+    println(url.makeQuery(made.items()).text())
+}
+
+function messages(): ! {
+    var req = Request.new("POST", "http://example.com:8080/notes?x=1")?
+    req.setText("text/plain", "hello")
+    req.headers.set("X-Test", "yes")
+    let wire = http.encodeRequest(&req, true)?
+    if let shown = string.fromBytes(wire) { print(text.replace(shown.text(), "\r", "\\r").text()) }
+    println("|")
+    req.headers.set("Bad", "a\r\nInjected: 1")
+    http.encodeRequest(&req, true) or err { println("encode: {err.message}") }
+
+    // a chunked response, read from bytes
+    let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n7;ext=1\r\n, world\r\n0\r\nTrailer: x\r\n\r\n"
+    var input = BufferedReader.new(Buffer.from(raw.bytes()))
+    let res = http.readResponse(&mut input, "GET", Limits { head: 4096, body: 1000 })?
+    println("{res.status} {res.reason} [{res.text()?}] {res.headers.get("content-type") != null}")
+    var cut = BufferedReader.new(Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".bytes()))
+    http.readResponse(&mut cut, "GET", Limits { head: 4096, body: 1000 }) or err { println("cut: {err.kind}") }
+    var big = BufferedReader.new(Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".bytes()))
+    http.readResponse(&mut big, "GET", Limits { head: 4096, body: 5 }) or err { println("limit: {err.message}") }
+    var head = BufferedReader.new(Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n".bytes()))
+    let h = http.readResponse(&mut head, "HEAD", Limits { head: 4096, body: 5 })?
+    println("HEAD: {h.status} body {h.body.len()}")
+
+    // requests a server would get: the status it answers with
+    let cases = ["GET / HTTP/1.1\r\nHost: a\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET /\r\n\r\n", "GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+                 "G(T / HTTP/1.1\r\nHost: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\nBad Header\r\n\r\n",
+                 "GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+                 "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n",
+                 "GET / HTTP/1.0\r\n\r\n", ""]
+    for c in cases {
+        var r = Request.new("GET", "http://x/")?
+        var reader = BufferedReader.new(Buffer.from(c.bytes()))
+        let status = http.readRequestHead(&mut reader, &mut r, Limits { head: 4096, body: 1000 })?
+        println("{status} {r.method} {r.url}")
+    }
+}
+
+// The test server's answers.
+struct Site {
+    served: i32
+
+    function answer(mut self, req: &Request): Response {
+        self.served += 1
+        let p = req.path()
+        if p == "/" { return Response.plain(200, "hello from bnl\n") }
+        if p == "/echo" {
+            let body = req.text() or err { string.new() }
+            var r = Response.plain(201, "{req.method} {body}")
+            r.headers.set("X-Served", "{self.served}")
+            return r
+        }
+        if p == "/hello" {
+            if let name = req.query("name") { return Response.plain(200, "hello {name}") }
+            return Response.plain(400, "no name")
+        }
+        if p == "/old" { return Response.redirect("/new?from=old") }
+        if p == "/new" {
+            var from = string.from("nowhere")
+            if let f = req.query("from") { from = f }
+            return Response.plain(200, "new page, from {from}")
+        }
+        if p == "/json" { return Response.json(200, "{{\"ok\": true}}") }
+        if p == "/big" {
+            var data: List[u8] = List.new()
+            for i in 0..100000 { data.push('a' as u8 + (i % 26) as u8) }
+            return Response.bytes(200, "application/octet-stream", data.items())
+        }
+        return Response.notFound()
+    }
+}
+
+implement Handler for Site {
+    function readsBody(mut self, request: &Request): bool { return false }
+    function handle(mut self, request: &mut Request): Response { return self.answer(request) }
+}
+
+function clientAndServer(): ! {
+    var server = Server.bind("127.0.0.1:0")?
+    let port = (server.localAddress()?).port
+    let worker = thread.spawn(move () => {
+        var site = Site { served: 0 }
+        for i in 0..9 { server.serveNext(&mut site) or err {} }
+        return site.served
+    })
+    let base = "http://127.0.0.1:{port}"
+    let a = http.get("{base}/")?
+    println("{a.status} {a.reason} {a.headers.get("Content-Type") != null} [{a.text()?}]")
+    let b = http.post("{base}/echo", "text/plain", "posted text".bytes())?
+    println("{b.status} [{b.text()?}]")
+    let c = http.get("{base}/hello?name=Mina%20Khan")?
+    println("{c.status} [{c.text()?}]")
+    let d = http.get("{base}/old")?
+    println("{d.status} [{d.text()?}]")
+    let e = http.get("{base}/json")?
+    println("{e.status} {e.headers.get("content-type") != null} [{e.text()?}]")
+    let f = http.get("{base}/big")?
+    println("{f.status} {f.body.len()} bytes")
+    let g = http.get("{base}/missing")?
+    println("{g.status} {g.isSuccess()}")
+    var client = http.Client.new()
+    client.maxRedirects = 0
+    let h = client.get("{base}/old")?
+    println("{h.status} to {h.headers.get("Location") != null}")
+    println("served {worker.join()}")
+    http.get("https://127.0.0.1:1/") or err { println("https to a closed port: {err.kind}") }
+    http.get("ftp://example.com/") or err { println("ftp: {err.kind}") }
+}
+
+// Talks to a threaded server directly: two requests on one connection, a chunked body.
+function keepAlive(): ! {
+    var server = Server.bind("127.0.0.1:0")?
+    server.maxBodySize = 1000
+    let port = (server.localAddress()?).port
+    let running = thread.spawn(move () => {
+        server.serveThreads(() => Site { served: 0 }) or err {}
+        return 0
+    })
+    forget(running) // it serves until the program ends
+
+    var conn = TcpStream.connect("127.0.0.1:{port}")?
+    writeText(&mut conn, "GET / HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nchun\r\n3\r\nked\r\n0\r\n\r\n")?
+    var input = BufferedReader.new(conn)
+    let limits = Limits { head: 4096, body: 100000 }
+    let one = http.readResponse(&mut input, "GET", limits)?
+    let two = http.readResponse(&mut input, "POST", limits)?
+    println("same connection: {one.status} [{one.text()?}] then {two.status} [{two.text()?}] served {two.headers.get("X-Served") != null}")
+
+    var bad = TcpStream.connect("127.0.0.1:{port}")?
+    writeText(&mut bad, "NOT HTTP\r\n\r\n")?
+    let answer = readText(&mut bad)?
+    println("bad request: {answer.text().bytes().len() > 0} {bytes.startsWith(answer.bytes(), "HTTP/1.1 400".bytes())}")
+
+    var large = TcpStream.connect("127.0.0.1:{port}")?
+    writeText(&mut large, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5000\r\n\r\n")?
+    let tooBig = readText(&mut large)?
+    println("too big: {bytes.startsWith(tooBig.bytes(), "HTTP/1.1 413".bytes())}")
+
+    var old = TcpStream.connect("127.0.0.1:{port}")?
+    writeText(&mut old, "GET / HTTP/1.0\r\n\r\n")?
+    let closed = readText(&mut old)? // the server closes after an HTTP/1.0 answer
+    println("HTTP/1.0: {bytes.startsWith(closed.bytes(), "HTTP/1.1 200".bytes())} {bytes.find(closed.bytes(), "Connection: close".bytes()) != null}")
+}
+
+function main(): ! {
+    urls()?
+    messages()?
+    clientAndServer()?
+    keepAlive()?
+}

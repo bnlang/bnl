@@ -1,0 +1,15 @@
+// `@alias` and `type` aliases written wrongly (found when the file is read).
+
+@alias("not a name")
+function f() {}
+
+@alias("যদি")
+function g() {}
+
+struct Box {
+    @inline value: i32
+}
+
+type Generic[T] = T
+
+function main() {}

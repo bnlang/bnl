@@ -1,0 +1,29 @@
+// Using a value that is not Copy moves it.
+struct User {
+    name: string
+    age: i32
+}
+
+function take(s: string) {}
+
+function main() {
+    let name = string.from("Rahim")
+    let other = name
+    println(name.text())
+
+    let u = User { name: string.from("Karim"), age: 5 }
+    let n = u.name
+    println("{u.age}")
+    let v = u
+
+    let s = string.from("x")
+    for i in 0..3 {
+        take(s)
+    }
+
+    let names: [2]string = [string.from("a"), string.from("b")]
+    let first = names[0]
+    for x in names {
+        println(x.text())
+    }
+}

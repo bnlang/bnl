@@ -1,0 +1,32 @@
+// Errors for interfaces, `implement` blocks and bounds on generic structs.
+
+interface Named {
+    function name(self): &str
+    function count(): i32
+}
+
+struct Cell { v: i32 }
+struct Sorted[T: Ord] { first: T }
+
+implement Named for Cell {
+}
+
+implement Ord for Cell {}
+
+implement Named for &Cell {}
+
+interface Show { function show(self) }
+implement Show for i32 { function show(self) { printInt(*self as i64) } }
+
+function id[T](x: T): T { return x }
+
+function main() {
+    let a: Sorted[Cell] = Sorted { first: Cell { v: 1 } }
+    let b = id[Cell, i32](Cell { v: 1 })
+    let c = id(5).v
+    let d: Sorted[i32] = Sorted { first: 1 }
+    let e = d.first + 1
+    let f = 5.name()
+    let n = 5
+    n.show()
+}

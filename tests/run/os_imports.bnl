@@ -1,0 +1,14 @@
+// exit: 0
+// Importing a name a module has only for other systems is skipped (like the code using it).
+
+import app.modules.systems { name, onlyWindows, notWindows }
+
+@os("windows")
+function number(): i32 { return onlyWindows() }
+
+@os("!windows")
+function number(): i32 { return notWindows() }
+
+function main() {
+    println("{name().len() > 0} {number() > 0}")
+}

@@ -1,0 +1,170 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Tools: programs for this computer named in `[tools]` of a bnl.toml (such as a board's
+// flasher). bnl builds one from a copy of its source when first needed and keeps it in the
+// cache; `bnl install` and `bnl uninstall` put one in, or take it out of, a folder for programs.
+
+import core.text
+import alloc.list { List }
+import std.fs
+import std.env
+import std.process
+import app.basic.path
+import app.codegen.target { hostTarget }
+import app.codegen.link { bnlPath }
+import app.package.packages { ToolInfo }
+import app.package.store { cacheRoot, cacheName, hashFolder, copyFolder, removeAll }
+
+// The program of `tool`, built if the cache does not have it yet: its path, or "" with `error`
+// set.
+public function toolProgram(tool: &ToolInfo, offline: bool, error: &mut string): string {
+    var dir = toolFolder(tool, error)
+    if !error.isEmpty() { return string.new() }
+    let host = hostTarget()
+    var exe = path.join(dir.text(), "{tool.name.text()}{host.exeSuffix}")
+    if fs.isFile(exe.text()) { return exe }
+    let which = if tool.git.isEmpty() { tool.root.text() } else { tool.version.text() }
+    eprint("bnl: building the tool {tool.name.text()} {which} (only this once)\n")
+    buildTool(tool, dir.text(), exe.text(), offline, error)
+    if !error.isEmpty() { return string.new() }
+    return exe
+}
+
+// The tool's folder in the cache, for this computer's system.
+function toolFolder(tool: &ToolInfo, error: &mut string): string {
+    var cache = cacheRoot()
+    if cache.isEmpty() {
+        error.push("cannot find a folder for tools: set BNL_HOME")
+        return string.new()
+    }
+    var place = string.new()
+    var version = string.new()
+    if tool.git.isEmpty() { // a folder: a new build whenever its files change
+        place = cacheName(tool.root.text())
+        var hash = hashFolder(tool.root.text())
+        version.push(&hash.text()[0..12])
+    } else {
+        place = cacheName(tool.git.text())
+        version.push(tool.version.text())
+    }
+    return path.join(cache.text(), "tools/{place.text()}/{version.text()}/{hostTarget().name}")
+}
+
+// Builds the tool (its main.bnl, with --release) into the program `exe`, in a copy of its
+// source in `dir`. bnl's messages go to standard error as it builds. Sets `error`.
+function buildTool(tool: &ToolInfo, dir: &str, exe: &str, offline: bool, error: &mut string) {
+    var main = path.join(tool.root.text(), "main.bnl")
+    if !fs.isFile(main.text()) {
+        error.push("the tool {tool.name.text()} has no main.bnl ({tool.root.text()})")
+        return
+    }
+    var source = path.join(dir, "source")
+    removeAll(source.text())
+    copyFolder(tool.root.text(), source.text(), error)
+    if !error.isEmpty() { return }
+    var copy = path.join(source.text(), "main.bnl")
+    var partial = "{exe}.partial{hostTarget().exeSuffix}"
+    var args: List[&str] = List.new()
+    args.pushAll(&["build", "--release", "-o", partial.text(), copy.text()])
+    if offline { args.push("--offline") }
+    var me = bnlPath()
+    let code = process.call(me.text(), args.items()) or err {
+        error.push("cannot start {me.text()} to build the tool {tool.name.text()}")
+        -1
+    }
+    removeAll(source.text())
+    if !error.isEmpty() { return }
+    if code != 0 {
+        fs.remove(partial.text()) or {}
+        error.push("the tool {tool.name.text()} could not be built (see above)")
+        return
+    }
+    fs.remove(exe) or {}
+    fs.rename(partial.text(), exe) or err { error.push("cannot make {exe}") }
+}
+
+// Where `bnl install` puts programs: $BNL_HOME/bin when BNL_HOME is set; else on Windows
+// %LOCALAPPDATA%\bnl\bin, on Linux and macOS ~/.local/bin. "" if there is none.
+public function binFolder(): string {
+    if let home = env.get("BNL_HOME") {
+        if !home.isEmpty() { return path.join(home.text(), "bin") }
+    }
+    if hostTarget().isWindows() {
+        if let local = env.get("LOCALAPPDATA") { return path.join(local.text(), "bnl/bin") }
+        return string.new()
+    }
+    var home = env.get("HOME") or { string.new() }
+    if home.isEmpty() { return home }
+    return path.join(home.text(), ".local/bin")
+}
+
+// The note bnl keeps for a program it installed (so that `bnl uninstall` removes only those).
+function installedNote(name: &str): string {
+    var cache = cacheRoot()
+    if cache.isEmpty() { return cache }
+    return path.join(cache.text(), "installed/{name}.txt")
+}
+
+// `bnl install`: builds `tool` into binFolder(). Returns the program's path, or "" with
+// `error` set.
+public function installTool(tool: &ToolInfo, offline: bool, error: &mut string): string {
+    var bin = binFolder()
+    var note = installedNote(tool.name.text())
+    if bin.isEmpty() || note.isEmpty() {
+        error.push("cannot find a folder for programs: set BNL_HOME")
+        return string.new()
+    }
+    let host = hostTarget()
+    var exe = path.join(bin.text(), "{tool.name.text()}{host.exeSuffix}")
+    if fs.exists(exe.text()) && !fs.isFile(note.text()) {
+        error.push("{exe.text()} is already there, and bnl did not install it: remove it first")
+        return string.new()
+    }
+    var dir = toolFolder(tool, error)
+    if !error.isEmpty() { return string.new() }
+    fs.createDirAll(bin.text()) or err {
+        error.push("cannot make the folder {bin.text()}")
+        return string.new()
+    }
+    buildTool(tool, dir.text(), exe.text(), offline, error)
+    if !error.isEmpty() { return string.new() }
+    let from = if tool.git.isEmpty() { tool.root.text() } else { tool.git.text() }
+    fs.createDirAll(path.parent(note.text())) or {}
+    fs.writeFile(note.text(), "{from} {tool.version.text()}\n") or err {}
+    return exe
+}
+
+// `bnl uninstall NAME`: removes a program `bnl install` made. Returns its path, or "" with
+// `error` set.
+public function uninstallTool(name: &str, error: &mut string): string {
+    var bin = binFolder()
+    var note = installedNote(name)
+    var exe = path.join(bin.text(), "{name}{hostTarget().exeSuffix}")
+    if bin.isEmpty() || note.isEmpty() || !fs.isFile(note.text()) {
+        error.push("bnl did not install a program called `{name}`")
+        return string.new()
+    }
+    if fs.exists(exe.text()) {
+        fs.remove(exe.text()) or err {
+            error.push("cannot remove {exe.text()} (is it running?)")
+            return string.new()
+        }
+    }
+    fs.remove(note.text()) or {}
+    return exe
+}
+
+// Whether the folder `dir` is on the PATH.
+public function onPath(dir: &str): bool {
+    let windows = hostTarget().isWindows()
+    let paths = env.get("PATH") or { string.new() }
+    var wanted = path.normalize(dir)
+    for d in text.split(paths.text(), if windows { ";" } else { ":" }) {
+        if d.len() == 0 { continue }
+        var one = path.normalize(d)
+        if one.text() == wanted.text() { return true }
+        if windows && text.toLower(one.text()).text() == text.toLower(wanted.text()).text() { return true }
+    }
+    return false
+}

@@ -1,0 +1,34 @@
+// arch: arm
+// exit: 0
+// Atomic operations: on the Cortex-M0 they are done with interrupts held back (core/mcu.bnl);
+// an interrupt in between changes the value too.
+import core.atomic { atomicAdd, atomicCompareSwap, atomicLoad, atomicStore, atomicSwap }
+import core.cortexm
+
+static COUNT: u32 = 0
+static WIDE: u64 = 0
+static SMALL: u8 = 0
+
+@interrupt("IRQ1")
+function bump() {
+    unsafe { let _ = atomicAdd(&mut COUNT as *mut u32, 100) }
+}
+
+function main() {
+    unsafe {
+        atomicStore(&mut COUNT as *mut u32, 5)
+        let before = atomicAdd(&mut COUNT as *mut u32, 3)
+        cortexm.enableIrq(1)
+        cortexm.triggerIrq(1)
+        cortexm.barrier()
+        let swapped = atomicSwap(&mut COUNT as *mut u32, 7)
+        let failed = atomicCompareSwap(&mut COUNT as *mut u32, 1, 9)
+        let worked = atomicCompareSwap(&mut COUNT as *mut u32, 7, 11)
+        println("{before} {swapped} {failed} {worked} {atomicLoad(&COUNT as *const u32)}")
+        atomicStore(&mut WIDE as *mut u64, 0xFFFFFFFF)
+        let _ = atomicAdd(&mut WIDE as *mut u64, 1)
+        let _ = atomicAdd(&mut SMALL as *mut u8, 250)
+        let old = atomicAdd(&mut SMALL as *mut u8, 10)
+        println("{atomicLoad(&WIDE as *const u64)} {old} {atomicLoad(&SMALL as *const u8)}")
+    }
+}

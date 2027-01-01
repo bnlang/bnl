@@ -1,0 +1,58 @@
+// exit: 0
+// `enum` with data, `match`, methods on enums, and the `.Variant` shorthand.
+
+enum Shape {
+    Circle(radius: f64)
+    Rect(w: f64, h: f64)
+    Empty
+
+    function area(self): f64 {
+        return match self {
+            .Circle(r) => 3.0 * r * r
+            .Rect(w, h) => w * h
+            .Empty => 0.0
+        }
+    }
+
+    function square(side: f64): Shape {
+        return .Rect(side, side)
+    }
+}
+
+enum Color { Red, Green, Blue }
+
+function name(c: Color): &str {
+    return match c {
+        .Red => "red"
+        .Green => "green"
+        .Blue => "blue"
+    }
+}
+
+function main(): i32 {
+    let shapes = [Shape.Circle(2.0), Shape.square(3.0), .Empty, Shape.Rect(2.0, 0.5)]
+    var total = 0.0
+    for i in 0..shapes.len() {
+        total += shapes[i].area()
+    }
+    printInt(total as i64)                 // 12 + 9 + 0 + 1 = 22
+    println("")
+
+    let c = Color.Green
+    println(name(c))
+    println(name(.Blue))
+    if c == Color.Green && c != .Red {
+        println("green is green")
+    }
+    printInt(Color.Blue as i64)            // the variant's position: 2
+    println("")
+
+    var s = Shape.Empty
+    s = .Circle(1.0)
+    match s {
+        .Circle(r) if r > 5.0 => println("big circle")
+        .Circle(_) => println("small circle")
+        _ => println("something else")
+    }
+    return 0
+}

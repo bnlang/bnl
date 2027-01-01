@@ -1,0 +1,54 @@
+// exit: 0
+// Arrays `[N]T` and slices `&[]T`.
+
+const SIZE = 5
+
+function sum(values: &[]i64): i64 {
+    var total: i64 = 0
+    for i in 0..values.len() {
+        total += values[i]
+    }
+    return total
+}
+
+function fill(values: &mut []i64, v: i64) {
+    for i in 0..values.len() {
+        values[i] = v
+    }
+}
+
+struct Grid {
+    cells: [3][3]u8
+}
+
+function main(): i32 {
+    var a = [10, 20, 30, 40, 50]
+    let zeros: [SIZE]i64 = [0; SIZE]
+    printInt(sum(&a))                   // an array reference becomes a slice
+    println("")
+    printInt(sum(&a[1..3]))             // 20 + 30
+    println("")
+    printInt(sum(&a[..=1]))             // 10 + 20
+    println("")
+    printInt(sum(&a[3..]) + sum(&zeros))
+    println("")
+
+    fill(&mut a[0..2], 7)
+    a[4] += 1
+    for i in 0..a.len() {
+        printInt(a[i])
+        print(" ")
+    }
+    println("")
+
+    var g = Grid { cells: [[0; 3]; 3] }
+    g.cells[1][2] = 9
+    let row = g.cells[1]                // copies the row
+    printInt(row[2] as i64 + g.cells.len() as i64)
+    println("")
+
+    let empty: [0]i32 = []
+    printInt(empty.len() as i64)
+    println("")
+    return 0
+}

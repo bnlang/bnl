@@ -1,0 +1,44 @@
+// Errors for arrays, slices, strings, pointers, `unsafe` and `extern "C"`.
+
+@link("kernel32")
+extern "C" function GetTickCount(): u32
+
+extern "C" function takesText(s: &str)
+
+@windows
+function decorated() {}
+
+@os("mac")
+function onMac() {}
+
+struct Holder {
+    text: str
+}
+
+function main(): i32 {
+    let a = [1, 2, 3]
+    a[0] = 5
+    let mixed = [1, true]
+    let none = []
+    let s = "hello"
+    let c = s[0]
+    let n = 5
+    let x = n[0]
+    let t = a.size()
+    let p = a.ptr()
+    let v = *p
+    let q = p.add(1)
+    let ticks = GetTickCount()
+    let r = &a
+    let m: &mut []i32 = r
+    let text: str = *s
+    let i = a["0"]
+    return 0
+}
+
+function pointerCoercions() {
+    let x = 5
+    let p: *mut i32 = &x          // `&` is read-only: only *const
+    var y: i64 = 1
+    let q: *mut i32 = &mut y      // a different type
+}

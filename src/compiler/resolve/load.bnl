@@ -1,0 +1,480 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Loading a program: the main file, the prelude and every imported file, parsed into one Ast.
+// `app.x.y` is x/y.bnl of the program, `std.x`/`core.x`/`alloc.x` the library, "./f.bnl" a
+// path, `name.x` a package's file. A file x.bnl and the files in x/ are one module.
+
+import std.fs
+import alloc.list { List }
+import core.text
+import app.ast.ast { Ast, Module, NONE, Range, TypeKind }
+import app.basic.source { SourceMap }
+import app.basic.diagnostics { Diagnostics }
+import app.basic.path { normalize, parent, stem, join }
+import app.lex.token { Keywords }
+import app.lex.lexer { Lexer }
+import app.parse.parser { Parser }
+import app.resolve.library_files { libraryFile }
+import app.package.packages { Packages, NO_PACKAGE }
+
+// Where library files appear in messages.
+public const LIBRARY_PREFIX = "<bnl>/library/"
+
+
+public struct ModuleInfo {
+    public path: string // as shown in messages: "app/geometry.bnl", "<bnl>/library/std/fs.bnl"
+    key: string         // the file, to load it once
+    public name: u32    // the file name without `.bnl`: how an importer names the module
+    public isRoot: bool
+    public isPrelude: bool
+    public items: Module
+    public package: u32 // the package it is a file of (0: the program itself)
+    group: string       // the key of x.bnl for the files in the folder x/, else its own key
+    public leftOut: List[u32] // the names of its items for another system (`@os`, `@arch`, `@chip`)
+}
+
+public struct Program {
+    public modules: List[ModuleInfo] // the main file, the prelude, then the files in import order
+    public importTargets: List[u32]  // per import (Ast.imports): the module it loads, or NONE
+    public ok: bool                  // false: the main file could not be read (reported)
+    // `bnl test`: the program runs its `@test` functions, not `main`
+    public testing: bool
+    // a library (`--emit dll` or `lib`): no `main`; its `@export` functions
+    public library: bool
+    public shared: bool              // a shared library (`--emit dll`)
+    // functions of `implement Type { ... }`: in another file than their struct
+    public methodFiles: List[MethodFile]
+
+    // Was module `m`'s item `name` left out, as it is for another system?
+    public function isLeftOut(self, m: u32, name: u32): bool {
+        for n in self.modules.items()[m as usize].leftOut {
+            if n == name { return true }
+        }
+        return false
+    }
+
+    // Can module `a` use the private items of module `b`? The same file, or x.bnl and the
+    // files of the folder x/.
+    public function sharesPrivate(self, a: u32, b: u32): bool {
+        if a == b { return true }
+        if a == NONE || b == NONE { return false }
+        let ms = self.modules.items()
+        return ms[a as usize].group.text() == ms[b as usize].group.text()
+    }
+}
+
+// A struct's function from `implement Type { ... }` and the module (file) it is written in.
+public struct MethodFile {
+    public method: u32
+    public module: u32
+}
+
+struct Loader {
+    ast: &mut Ast
+    diag: &mut Diagnostics
+    keywords: &Keywords
+    os: &str   // the target's system: items marked `@os("...")` for another are left out
+    arch: &str // the target's processor: the same for `@arch("arm64")` / `@arch("x86_64")`
+    chip: &str // the target's chip ("rp2040"), or "": the same for `@chip("rp2040")`
+    modules: List[ModuleInfo]
+    importTargets: List[u32]
+    packages: &Packages
+    methodFiles: List[MethodFile]
+
+    // A file's text: from disk, or the editor's (Ast.editedPath).
+    function read(self, file: &str): List[u8]! {
+        if !self.ast.editedPath.isEmpty() && normalize(file).text() == self.ast.editedPath.text() {
+            var copy: List[u8] = List.new()
+            copy.pushAll(self.ast.editedText.items())
+            return copy
+        }
+        return fs.readBytes(file)
+    }
+
+    // A library file (its path inside library/): built into bnl, or from Ast.libraryFolder.
+    function libraryText(self, file: &str): List[u8]? {
+        if !self.ast.libraryFolder.isEmpty() {
+            let p = join(self.ast.libraryFolder.text(), file)
+            let bytes = self.read(p.text()) or { return null }
+            return bytes
+        }
+        if let t = libraryFile(file) {
+            var bytes: List[u8] = List.new()
+            bytes.pushAll(t.bytes())
+            return bytes
+        }
+        return null
+    }
+
+    // Lexes and parses one file (`name` as shown in messages).
+    // The Diagnostics keep a copy of the text for messages; the Ast keeps no part of it.
+    function parse(mut self, name: &str, bytes: List[u8]): Module {
+        var copy: List[u8] = List.new()
+        copy.pushAll(bytes.items())
+        let file = self.diag.sources.add(name, copy)
+        if self.ast.editedHiddenLines > 0 && name == self.ast.editedPath.text() {
+            self.diag.sources.hideLines(file, self.ast.editedHiddenLines)
+        }
+        let base = self.diag.sources.files.items()[file].base
+        var lexer = Lexer.new(bytes.items(), base, self.diag, self.keywords)
+        var tokens = lexer.tokenize()
+        var parser = Parser.new(tokens.items(), bytes.items(), base, self.ast, self.diag, self.keywords)
+        let m = parser.parseModule()
+        while self.importTargets.len() < self.ast.imports.len() { self.importTargets.push(NONE) }
+        return m
+    }
+
+    function add(mut self, path: &str, key: &str, items: Module, package: u32): u32 {
+        self.modules.push(ModuleInfo {
+            path: string.from(path), key: string.from(key), name: self.ast.intern(stem(path)),
+            isRoot: false, isPrelude: false, items, package, group: self.groupOf(key), leftOut: List.new(),
+        })
+        return self.modules.len() as u32 - 1
+    }
+
+    // The key of x.bnl if the file `key` is in a folder x/ next to an x.bnl; else `key`.
+    function groupOf(self, key: &str): string {
+        var owner = string.from(parent(key))
+        owner.push(".bnl")
+        if text.startsWith(owner.text(), LIBRARY_PREFIX) {
+            let rel = &owner.text()[LIBRARY_PREFIX.len()..owner.len()]
+            if let _ = self.libraryText(rel) { return owner }
+        } else if fs.isFile(owner.text()) || owner.text() == self.ast.editedPath.text() {
+            return owner
+        }
+        return string.from(key)
+    }
+
+    // A file of a folder x/ comes with x.bnl, the module's first file (the struct a part's
+    // `implement Type` adds to may be there, e.g. when the editor checks the part alone).
+    function loadOwner(mut self, index: usize) {
+        let m = &self.modules.items()[index]
+        if m.group.text() == m.key.text() { return }
+        let owner = string.from(m.group.text())
+        let package = m.package
+        if self.find(owner.text()) != NONE { return }
+        var bytes: List[u8] = List.new()
+        if text.startsWith(owner.text(), LIBRARY_PREFIX) {
+            let t = self.libraryText(&owner.text()[LIBRARY_PREFIX.len()..owner.len()]) or { return }
+            bytes = t
+        } else {
+            bytes = self.read(owner.text()) or { return }
+        }
+        let items = self.parse(owner.text(), bytes)
+        self.add(owner.text(), owner.text(), items, package)
+    }
+
+    function find(self, key: &str): u32 {
+        for i, m in self.modules {
+            if m.key.text() == key { return i as u32 }
+        }
+        return NONE
+    }
+
+    // The imports of module `index`: each loads its file (once).
+    function loadImports(mut self, index: usize) {
+        let from = string.from(self.modules.items()[index].path.text())
+        let fromLibrary = text.startsWith(from.text(), LIBRARY_PREFIX)
+        let imports = self.modules.items()[index].items.imports
+        let package = self.modules.items()[index].package
+        for k in 0..imports.count {
+            let id = self.ast.ids.at((imports.start + k) as usize)
+            self.loadImport(id, from.text(), fromLibrary, package)
+        }
+    }
+
+    function loadImport(mut self, id: u32, from: &str, fromLibrary: bool, fromPackage: u32) {
+        var package = fromPackage  // the package of the file it loads
+        let im = self.ast.imports.at(id as usize)
+        var shown = string.new()   // as written, for messages
+        var library = string.new() // a library file: its path inside library/
+        var path = string.new()    // a file of the program
+        if im.file != 0 {
+            let rel = self.ast.str(im.file)
+            shown.push("\"{rel}\"")
+            if fromLibrary {
+                var j = join(parent(&from[LIBRARY_PREFIX.len()..from.len()]), rel)
+                library.push(normalize(j.text()).text())
+            } else {
+                path = join(parent(from), rel)
+            }
+        } else {
+            let parts = self.ast.idsOf(im.path)
+            let first = self.ast.str(parts[0])
+            for k, p in parts {
+                if k > 0 { shown.push(".") }
+                shown.push(self.ast.str(p))
+            }
+            if first == "std" || first == "core" || first == "alloc" {
+                if parts.len() < 2 {
+                    self.diag.error(im.pathSpan.lo, im.pathSpan.hi, "`{first}` is a part of the library: name one of its modules")
+                    self.diag.help("e.g. `import {first}.list`")
+                    return
+                }
+                library.push(first)
+                for k in 1..parts.len() {
+                    library.push("/")
+                    library.push(self.ast.str(parts[k]))
+                }
+                library.push(".bnl")
+            } else if first == "app" && parts.len() < 2 {
+                self.diag.error(im.pathSpan.lo, im.pathSpan.hi, "`app` is this program: name one of its files")
+                self.diag.help("write `import app.<name>` for the file <name>.bnl next to the main file")
+                return
+            } else if first != "app" || fromLibrary {
+                let dependency = if fromLibrary { NO_PACKAGE } else { self.packages.dependency(fromPackage, first) }
+                if dependency == NO_PACKAGE {
+                    self.diag.error(im.pathSpan.lo, im.pathSpan.hi, "cannot import `{shown.text()}`")
+                    if fromPackage == 0 {
+                        self.diag.help("files of this program are `app.<name>` (the file <name>.bnl next to the main file), or a path: `import \"./{first}.bnl\"`; the library is `std.<name>`")
+                    } else {
+                        self.diag.help("files of this package are `app.<name>`; the library is `std.<name>`")
+                    }
+                    self.diag.note("a package `{first}` must be a dependency in bnl.toml: `bnl add {first} --git URL` or `bnl add {first} --path FOLDER`")
+                    return
+                }
+                if parts.len() < 2 {
+                    self.diag.error(im.pathSpan.lo, im.pathSpan.hi, "`{first}` is a package: name one of its files")
+                    self.diag.help("write `import {first}.<name>` for the file <name>.bnl of the package")
+                    return
+                }
+                package = dependency
+                path.push(self.packages.root(dependency))
+                for k in 1..parts.len() {
+                    var next = join(path.text(), self.ast.str(parts[k]))
+                    if k + 1 == parts.len() { next.push(".bnl") }
+                    path = next
+                }
+            } else {
+                path.push(self.packages.root(fromPackage))
+                for k in 1..parts.len() {
+                    var next = join(path.text(), self.ast.str(parts[k]))
+                    if k + 1 == parts.len() { next.push(".bnl") }
+                    path = next
+                }
+            }
+        }
+        var key = if library.len() == 0 { normalize(path.text()) } else { "{LIBRARY_PREFIX}{library.text()}" }
+        let known = self.find(key.text())
+        if known != NONE {
+            self.importTargets.set(id as usize, known)
+        } else {
+            let shownPath = if library.len() == 0 { normalize(path.text()) } else { string.from(key.text()) }
+            var bytes: List[u8] = List.new()
+            var found = true
+            if library.len() == 0 {
+                bytes = self.read(path.text()) or err {
+                    found = false
+                    List.new()
+                }
+            } else if let t = self.libraryText(library.text()) {
+                bytes = t
+            } else {
+                found = false
+            }
+            if !found {
+                self.diag.error(im.pathSpan.lo, im.pathSpan.hi, "cannot find module `{shown.text()}`")
+                if library.len() == 0 {
+                    self.diag.note("there is no file `{shownPath.text()}`")
+                } else {
+                    self.diag.note("the library has no `{library.text()}`")
+                }
+            } else {
+                let items = self.parse(shownPath.text(), bytes)
+                let m = self.add(shownPath.text(), key.text(), items, if library.len() == 0 { package } else { 0 })
+                self.importTargets.set(id as usize, m)
+            }
+        }
+    }
+
+    // `implement Type { ... }`: its functions become the struct's, the struct of that name in
+    // the same module (x.bnl and the files of the folder x/). Each keeps its own file
+    // (methodFiles), whose imports it uses.
+    function addMethods(mut self) {
+        for mi in 0..self.modules.len() {
+            var ids: List[u32] = List.new()
+            for id in self.ast.idsOf(self.modules.items()[mi].items.impls) { ids.push(id) }
+            var kept: List[u32] = List.new()
+            var changed = false
+            for id in ids {
+                let d = self.ast.impls.at(id as usize)
+                if d.ifaceName != NONE {
+                    kept.push(id)
+                    continue
+                }
+                changed = true
+                let target = d.target
+                let methods = d.methods
+                let typeParams = d.typeParams
+                let attrs = d.attrs
+                let span = d.span
+                let t = self.ast.types.at(target as usize)
+                if t.kind != TypeKind.Named || t.module != 0 || t.args.count > 0 || typeParams.count > 0 {
+                    self.diag.error(t.span.lo, t.span.hi, "`implement Type {{ ... }}` takes the name of a struct")
+                    self.diag.help("for an interface write `implement Interface for Type {{ ... }}`")
+                    continue
+                }
+                if attrs.count > 0 {
+                    self.diag.error(span.lo, span.hi, "attributes go on the functions, not on `implement Type {{ ... }}`")
+                }
+                let name = t.name
+                let s = self.structNamed(mi, name)
+                if s == NONE {
+                    let n = self.ast.str(name)
+                    self.diag.error(t.span.lo, t.span.hi, "no struct `{n}` in this module")
+                    self.diag.help("`implement {n} {{ ... }}` adds functions to a struct of the same module: the file x.bnl or a file of the folder x/")
+                    continue
+                }
+                if self.ast.structs.at(s as usize).typeParams.count > 0 {
+                    self.diag.error(t.span.lo, t.span.hi, "the functions of a generic struct must be inside the struct")
+                    continue
+                }
+                var all: List[u32] = List.new()
+                for f in self.ast.idsOf(self.ast.structs.at(s as usize).methods) { all.push(f) }
+                for f in self.ast.idsOf(methods) {
+                    all.push(f)
+                    self.methodFiles.push(MethodFile { method: f, module: mi as u32 })
+                }
+                let r = self.ast.list(all)
+                self.ast.structs.itemsMut()[s as usize].methods = r
+            }
+            if changed {
+                let r = self.ast.list(kept)
+                self.modules.itemsMut()[mi].items.impls = r
+            }
+        }
+    }
+
+    // The struct (or enum) `name` of module `m` or another file of its module; NONE if none.
+    function structNamed(self, m: usize, name: u32): u32 {
+        let group = self.modules.items()[m].group.text()
+        for other in self.modules.items() {
+            if other.group.text() != group { continue }
+            for s in self.ast.idsOf(other.items.structs) {
+                if self.ast.structs.at(s as usize).name == name { return s }
+            }
+        }
+        return NONE
+    }
+
+    // Leaves out the items marked for another system, processor or chip (`@os`, `@arch`, `@chip`).
+    function selectOs(mut self) {
+        for i in 0..self.modules.len() {
+            var items = self.modules.items()[i].items
+            var leftOut: List[u32] = List.new()
+            items.functions = self.keep(items.functions, 0, &mut leftOut)
+            items.consts = self.keep(items.consts, 1, &mut leftOut)
+            items.structs = self.keep(items.structs, 2, &mut leftOut)
+            items.interfaces = self.keep(items.interfaces, 3, &mut leftOut)
+            items.impls = self.keep(items.impls, 4, &mut leftOut)
+            self.modules.itemsMut()[i].items = items
+            self.modules.itemsMut()[i].leftOut = leftOut
+        }
+    }
+
+    // The ids of `r` whose items are for this system. kind: 0 functions, 1 consts, 2 structs,
+    // 3 interfaces, 4 impls. The names of those left out go into `leftOut`.
+    function keep(mut self, r: Range, kind: u32, leftOut: &mut List[u32]): Range {
+        var kept: List[u32] = List.new()
+        var all = true
+        for id in self.ast.idsOf(r) {
+            let attrs = if kind == 0 { self.ast.functions.at(id as usize).attrs }
+                        else if kind == 1 { self.ast.consts.at(id as usize).attrs }
+                        else if kind == 2 { self.ast.structs.at(id as usize).attrs }
+                        else if kind == 3 { self.ast.interfaces.at(id as usize).attrs }
+                        else { self.ast.impls.at(id as usize).attrs }
+            var ok = true
+            for k in 0..attrs.count {
+                let a = self.ast.attrs.at((attrs.start + k) as usize)
+                let n = self.ast.str(a.name)
+                let v = self.ast.str(a.arg)
+                if n == "os" { // "!name": every other system; other names: reported later
+                    let not = text.startsWith(v, "!")
+                    let o = if not { &v[1..] } else { v }
+                    if (o == "windows" || o == "linux" || o == "macos" || o == "none" || o == "wasi") && (o == self.os) == not { ok = false }
+                }
+                if n == "arch" { // "!name": every other processor
+                    let not = text.startsWith(v, "!")
+                    let p = if not { &v[1..] } else { v }
+                    if (p == "x86_64" || p == "x86" || p == "arm64" || p == "arm" || p == "riscv32" || p == "avr" || p == "wasm32") && (p == self.arch) == not { ok = false }
+                }
+                // any chip name: only the target's is kept; "!name": every other target's
+                if n == "chip" {
+                    if text.startsWith(v, "!") { if &v[1..] == self.chip { ok = false } } else if v != self.chip { ok = false }
+                }
+            }
+            if ok {
+                kept.push(id)
+            } else {
+                all = false
+                if kind == 0 { leftOut.push(self.ast.functions.at(id as usize).name) }
+                if kind == 1 { leftOut.push(self.ast.consts.at(id as usize).name) }
+                if kind == 2 { leftOut.push(self.ast.structs.at(id as usize).name) }
+                if kind == 3 { leftOut.push(self.ast.interfaces.at(id as usize).name) }
+            }
+        }
+        if all {
+            return r
+        }
+        return self.ast.list(kept)
+    }
+}
+
+// Loads the program whose main file is `input`. Reports files that cannot be found; the
+// syntax errors of every file are reported as it is parsed.
+// `packages` are the program's (package 0, in the folder of `input`) and those it uses.
+public function loadProgram(input: &str, os: &str, arch: &str, chip: &str, ast: &mut Ast, diag: &mut Diagnostics,
+                            keywords: &Keywords, packages: &Packages, testing: bool): Program {
+    var l = Loader { ast, diag, keywords, os, arch, chip, modules: List.new(), importTargets: List.new(), packages, methodFiles: List.new() }
+    let bytes = l.read(input) or err {
+        l.diag.errorHere("cannot read file `{input}`")
+        return Program { modules: l.modules, importTargets: l.importTargets, ok: false, library: false, shared: false, testing, methodFiles: l.methodFiles }
+    }
+    // A file of the library's own folder is a library file (its rules apply to it).
+    var shown = normalize(input)
+    let folder = string.from(l.ast.libraryFolder.text())
+    if !folder.isEmpty() && text.startsWith(shown.text(), "{folder.text()}/") {
+        shown = string.from("{LIBRARY_PREFIX}{&shown.text()[folder.len() + 1..]}")
+    }
+    let rootItems = l.parse(shown.text(), bytes)
+    let root = l.add(shown.text(), shown.text(), rootItems, 0)
+    l.modules.itemsMut()[root as usize].isRoot = true
+
+    // The prelude (library/prelude.bnl): print, println, string, ... Its public items (and
+    // what it re-exports) are visible in every module. Its imports load like others.
+    let preludePath = "{LIBRARY_PREFIX}prelude.bnl"
+    var p = l.find(preludePath.text()) // the main file, when that is the prelude
+    if p == NONE {
+        let preludeBytes = l.libraryText("prelude.bnl").or(List.new())
+        let preludeItems = l.parse(preludePath.text(), preludeBytes)
+        p = l.add(preludePath.text(), preludePath.text(), preludeItems, 0)
+    }
+    let preludeName = l.ast.intern("prelude")
+    let pm = &mut l.modules.itemsMut()[p as usize]
+    pm.isPrelude = true
+    pm.name = preludeName
+    // a microcontroller: floating point and atomics in software (library/core/mcu.bnl)
+    if l.os == "none" {
+        let mcuPath = "{LIBRARY_PREFIX}core/mcu.bnl"
+        let mcuBytes = l.libraryText("core/mcu.bnl").or(List.new())
+        let mcuItems = l.parse(mcuPath.text(), mcuBytes)
+        l.add(mcuPath.text(), mcuPath.text(), mcuItems, 0)
+    }
+    if testing { // `bnl test`: what picks the test to run (library/std/test.bnl)
+        let testPath = "{LIBRARY_PREFIX}std/test.bnl"
+        let testBytes = l.libraryText("std/test.bnl").or(List.new())
+        let testItems = l.parse(testPath.text(), testBytes)
+        l.add(testPath.text(), testPath.text(), testItems, 0)
+    }
+
+    var i: usize = 0
+    while i < l.modules.len() {
+        l.loadImports(i)
+        l.loadOwner(i)
+        i += 1
+    }
+    l.selectOs()
+    l.addMethods()
+    return Program { modules: l.modules, importTargets: l.importTargets, ok: true, library: false, shared: false, testing, methodFiles: l.methodFiles }
+}

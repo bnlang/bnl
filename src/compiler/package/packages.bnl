@@ -1,0 +1,81 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The packages of a program, once they are found (see prepare.bnl): the program itself
+// (number 0) and each package it uses, directly or through another package. The loader
+// uses this to find the file of `import name.module`.
+
+import alloc.list { List }
+
+public const NO_PACKAGE: u32 = 0xffffffff
+
+// `name = { ... }` in a package's bnl.toml, once found: `import name.x` in that package
+// loads files of package number `package`.
+public struct Dependency {
+    public name: string
+    public package: u32
+}
+
+public struct PackageInfo {
+    public name: string                   // how it was first named ("" for the program)
+    public root: string                   // its folder: `import name.x` is the file x.bnl there
+    public dependencies: List[Dependency]
+}
+
+// `name = { ... }` in the `[tools]` of the program's or a package's bnl.toml, once found: a
+// program for this computer (see tools.bnl).
+public struct ToolInfo {
+    public name: string
+    public root: string        // its source: a folder with main.bnl
+    public git: string         // its repository, or "" (a folder of this computer)
+    public version: string     // the version chosen ("" for a folder)
+}
+
+public struct Packages {
+    public list: List[PackageInfo]
+    public tools: List[ToolInfo]   // the first one named wins when two have the same name
+
+    // Only the program, whose files are in `root`: no dependencies.
+    public function program(root: &str): Packages {
+        var list: List[PackageInfo] = List.new()
+        list.push(PackageInfo { name: string.new(), root: string.from(root), dependencies: List.new() })
+        return Packages { list, tools: List.new() }
+    }
+
+    // The number of the tool called `name` in `tools`, or NO_PACKAGE.
+    public function tool(self, name: &str): u32 {
+        for i, t in self.tools {
+            if t.name.text() == name { return i as u32 }
+        }
+        return NO_PACKAGE
+    }
+
+    public function root(self, package: u32): &str {
+        return self.list.items()[package as usize].root.text()
+    }
+
+    // The package that `package` calls `name`, or NO_PACKAGE.
+    public function dependency(self, package: u32, name: &str): u32 {
+        for d in self.list.items()[package as usize].dependencies {
+            if d.name.text() == name { return d.package }
+        }
+        return NO_PACKAGE
+    }
+
+    // The package whose folder is `root`, or NO_PACKAGE.
+    public function find(self, root: &str): u32 {
+        for i, p in self.list {
+            if p.root.text() == root { return i as u32 }
+        }
+        return NO_PACKAGE
+    }
+
+    public function add(mut self, name: &str, root: &str): u32 {
+        self.list.push(PackageInfo { name: string.from(name), root: string.from(root), dependencies: List.new() })
+        return self.list.len() as u32 - 1
+    }
+
+    public function addDependency(mut self, package: u32, name: &str, target: u32) {
+        self.list.itemsMut()[package as usize].dependencies.push(Dependency { name: string.from(name), package: target })
+    }
+}

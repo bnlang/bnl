@@ -1,0 +1,154 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The root certificates to trust: the operating system's, or Mozilla's list built into
+// Bnlang for systems that have none.
+//
+//     import std.certs
+//     let roots = certs.roots()        // the system's; Mozilla's if the system has none
+//     let mine = certs.fromFile("ca.pem")?
+//
+// Windows: the ROOT store plus Mozilla's list (the store fills only as roots are needed), less
+// the Disallowed store; macOS: /etc/ssl/cert.pem; Linux: the distribution's bundle or
+// /etc/ssl/certs. SSL_CERT_FILE and SSL_CERT_DIR, if set, are used instead.
+
+import alloc.list { List }
+import core.x509 { Certificate, Pool }
+import core.text
+import core.mem { sizeOf }
+import std.fs
+import std.env
+import std.certs.mozilla
+import std.utf16 { toUtf16 }
+
+// The system's roots, or Mozilla's if the system has none (or they cannot be read).
+public function roots(): Pool {
+    let pool = system() or err { return builtIn() }
+    if pool.isEmpty() { return builtIn() }
+    return pool
+}
+
+// The roots built into Bnlang: Mozilla's list as of the Bnlang release.
+public function builtIn(): Pool {
+    var pool = Pool.new()
+    let _ = pool.addPem(mozilla.PEM) or err { 0 }
+    return pool
+}
+
+// The certificates of a PEM file.
+public function fromFile(path: &str): Pool! {
+    let content = fs.readFile(path)?
+    var pool = Pool.new()
+    let _ = pool.addPem(content.text())?
+    return pool
+}
+
+// The operating system's roots.
+public function system(): Pool! {
+    if let file = env.get("SSL_CERT_FILE") { return fromFile(file.text())? }
+    if let dir = env.get("SSL_CERT_DIR") { return fromDirectory(dir.text())? }
+    return systemRoots()?
+}
+
+// Every PEM file in a directory (*.pem, *.crt, and OpenSSL's hash names like 1a2b3c4d.0).
+public function fromDirectory(path: &str): Pool! {
+    var pool = Pool.new()
+    for name in (fs.listDir(path)?) {
+        let n = name.text()
+        if !text.endsWith(n, ".pem") && !text.endsWith(n, ".crt") && !text.contains(n, ".") { continue }
+        let full = "{path}/{n}"
+        if !fs.isFile(full.text()) { continue }
+        let content = fs.readFile(full.text()) or err { continue }
+        let _ = pool.addPem(content.text()) or err { 0 }
+    }
+    return pool
+}
+
+@os("linux")
+const FILES: [6]&str = [
+    "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Gentoo
+    "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem",                            // openSUSE
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS, RHEL 7
+    "/etc/ssl/cert.pem",                                 // Alpine
+    "/etc/pki/tls/cacert.pem",                           // OpenELEC
+]
+
+@os("linux")
+function systemRoots(): Pool! {
+    for f in FILES {
+        if fs.isFile(f) {
+            let pool = fromFile(f)?
+            if !pool.isEmpty() { return pool }
+        }
+    }
+    if fs.isDir("/etc/ssl/certs") { return fromDirectory("/etc/ssl/certs")? }
+    return Pool.new()
+}
+
+@os("macos")
+function systemRoots(): Pool! {
+    if fs.isFile("/etc/ssl/cert.pem") { return fromFile("/etc/ssl/cert.pem")? }
+    return Pool.new()
+}
+
+@os("none")
+function systemRoots(): Pool! { return Pool.new() }
+
+@os("wasi")
+function systemRoots(): Pool! { return Pool.new() }
+
+@os("windows")
+@link("crypt32")
+extern "C" function CertOpenSystemStoreW(provider: usize, name: *const u16): usize
+
+@os("windows")
+@link("crypt32")
+extern "C" function CertEnumCertificatesInStore(store: usize, previous: *const u8): *const u8
+
+@os("windows")
+@link("crypt32")
+extern "C" function CertCloseStore(store: usize, flags: u32): i32
+
+@os("windows")
+function systemRoots(): Pool! {
+    var found = windowsStore("ROOT")?
+    let _ = found.addPem(mozilla.PEM) or err { 0 }
+    let banned = windowsStore("Disallowed") or err { Pool.new() }
+    if banned.isEmpty() { return found }
+    var pool = Pool.new()
+    for c in found {
+        if !banned.contains(c) {
+            let copy = Certificate.fromDer(c.der())?
+            pool.add(copy)
+        }
+    }
+    return pool
+}
+
+// The certificates of a Windows system store. Each CERT_CONTEXT has the encoding type, then
+// a pointer to the DER and its length.
+@os("windows")
+function windowsStore(storeName: &str): Pool! {
+    var pool = Pool.new()
+    let name = toUtf16(storeName)
+    var store: usize = 0
+    unsafe { store = CertOpenSystemStoreW(0, name.items().ptr()) }
+    if store == 0 { return error(Error.of(ErrorKind.NotFound, "cannot open the Windows {storeName} certificate store")) }
+    let p = sizeOf[usize]()
+    var context: *const u8 = 0 as *const u8
+    while true {
+        unsafe { context = CertEnumCertificatesInStore(store, context) }
+        if context as usize == 0 { break }
+        var der: List[u8] = List.new()
+        unsafe {
+            let data = *((context as usize + p) as *const usize) as *const u8
+            let size = *((context as usize + 2 * p) as *const u32) as usize
+            for i in 0..size { der.push(*data.add(i)) }
+        }
+        let c = Certificate.fromDer(der.items()) or err { continue }
+        pool.add(c)
+    }
+    unsafe { let _ = CertCloseStore(store, 0) }
+    return pool
+}

@@ -1,0 +1,123 @@
+// exit: 0
+// Async functions (LLVM coroutines) and std.task: await, tasks, timers, all,
+// timeout, cancelling (cleanup runs), results that can fail, methods, generics, borrows.
+import std.task
+import std.time { Duration }
+import alloc.list { List }
+
+struct Noisy {
+    name: string
+    function drop(mut self) { println("drop {self.name}") }
+}
+
+async function slow(n: u32, ms: i64): u32 {
+    let guard = Noisy { name: string.from("slow {n}") }
+    await task.sleep(Duration.millis(ms))
+    println("slow {n} done")
+    return n
+}
+
+async function parse(text: &str): i32! {
+    await task.yieldNow()
+    if text == "bad" { return error("not a number: {text}") }
+    return 42
+}
+
+async function useParse(): i32! {
+    let a = await parse("ok")?
+    let b = await parse("bad") or err {
+        println("caught: {err.message}")
+        0
+    }
+    return a + b
+}
+
+struct Counter {
+    n: u32
+    async function bump(mut self, by: u32): u32 {
+        await task.yieldNow()
+        self.n += by
+        return self.n
+    }
+}
+
+async function generic[T](x: T): T {
+    await task.yieldNow()
+    return x
+}
+
+async function borrowText(t: &str): usize {
+    await task.yieldNow()
+    return t.len()
+}
+
+async function main2(): u32 {
+    // all: three at once
+    var fs: List[Future[u32]] = List.new()
+    fs.push(slow(1, 90))
+    fs.push(slow(2, 30))
+    fs.push(slow(3, 60))
+    let rs = await task.all(fs)
+    println("all: {rs.at(0)} {rs.at(1)} {rs.at(2)}")
+    // timeout: too slow is cancelled (its guard dropped)
+    if let r = await task.timeout(Duration.millis(20), slow(4, 500)) { println("timeout gave {r}") } else { println("timed out") }
+    if let r = await task.timeout(Duration.millis(200), slow(5, 5)) { println("in time: {r}") }
+    // dropping a future that never ran
+    let unused = slow(6, 1)
+    // results that can fail
+    let v = useParse() 
+    let got = await v or err { -1 }
+    println("useParse {got}")
+    var c = Counter { n: 1 }
+    let x = await c.bump(5)
+    println("counter {x} {c.n}")
+    let g = await generic(string.from("generic"))
+    println(g.text())
+    let text = string.from("hello")
+    println("len {await borrowText(text.text())}")
+    return 7
+}
+
+function main() {
+    println("sum {task.block(add(2, 3))}")
+    println("run {task.block(run())}")
+    neverRun()
+    println("main2 {task.block(main2())}")
+}
+
+async function owns(s: string, n: Noisy): usize {
+    await task.yieldNow()
+    return s.len()
+}
+
+function neverRun() {
+    let f = owns(string.from("x"), Noisy { name: string.from("never polled") })
+}
+
+
+async function add(a: u32, b: u32): u32 {
+    return a + b
+}
+
+async function twice(x: u32): u32 {
+    let a = await add(x, 1)
+    let b = await add(a, 10)
+    return b * 2
+}
+
+async function worker(name: string, steps: u32) {
+    for i in 0..steps {
+        println("{name} step {i}")
+        await task.sleep(Duration.millis(10))
+    }
+}
+
+async function run(): u32 {
+    let t1 = task.spawn(worker(string.from("a"), 3))
+    let t2 = task.spawn(worker(string.from("b"), 2))
+    await t1.wait()
+    await t2.wait()
+    let r = await twice(5)
+    return r
+}
+

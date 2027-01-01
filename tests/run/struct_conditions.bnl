@@ -1,0 +1,32 @@
+// exit: 6
+// A name before `{` in `if`/`while`/`for` starts the body, not a struct value.
+// Inside parentheses, struct values are allowed again.
+
+struct P {
+    v: i32
+}
+
+function same(a: P, b: P): bool {
+    return a.v == b.v
+}
+
+function main(): i32 {
+    let n = 3
+    var total = 0
+    for i in 0..n {
+        total += 1
+    }
+    var going = true
+    while going {
+        going = false
+        total += 1
+    }
+    let ok = true
+    if ok {
+        total += 1
+    }
+    if same(P { v: 1 }, P { v: 1 }) {
+        total += 1
+    }
+    return total
+}

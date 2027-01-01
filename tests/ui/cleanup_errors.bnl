@@ -1,0 +1,26 @@
+// Copies of values that are not Copy, and changing borrowed parts.
+import alloc.list { List }
+
+enum Slot {
+    Empty
+    Full(name: string)
+}
+
+function rename(s: &Slot) {
+    match s {
+        .Full(name) => name.push("!"), // name: &string, read-only
+        .Empty => {}
+    }
+}
+
+function main() {
+    var names: List[string] = List.new()
+    names.push(string.from("Ada"))
+    let first = names.at(0)      // a copy of a string
+    if let last = names.last() { println(last.text()) }
+    for n in names.items() {
+        n.push("?")              // n: &string, read-only
+    }
+    var more: List[string] = List.new()
+    more.pushAll(names.items())  // copies
+}

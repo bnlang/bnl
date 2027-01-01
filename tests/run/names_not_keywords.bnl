@@ -1,0 +1,17 @@
+// exit: 0
+// `class`, `yield` and `macro` (and শ্রেণী, ফলন, ম্যাক্রো) are not keywords: they are names.
+
+struct Student {
+    name: &str
+    class: i32
+}
+
+function yield(x: i32): i32 { return x * 2 }
+
+function main() {
+    let s = Student { name: "Rahim", class: 5 }
+    let macro = yield(s.class)
+    ধরি শ্রেণী = s.class + 1
+    ধরি ফলন = macro + শ্রেণী
+    লাইনলিখুন("{s.name}: {s.class} {macro} {শ্রেণী} {ফলন}")
+}

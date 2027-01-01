@@ -1,0 +1,23 @@
+take b
+drop b
+inner
+drop c
+drop d1
+take pa
+drop pa
+drop loop
+drop loop
+got opt
+drop early-x
+drop early-y
+drop early-x
+take slot
+drop slot
+end
+drop e0
+drop e1
+drop passed
+drop opt
+drop pb
+drop d2
+drop a

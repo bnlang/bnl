@@ -1,0 +1,48 @@
+error: `@interrupt` needs the name of an interrupt: `@interrupt("SysTick")`
+  --> tests/ui/interrupt.bnl:10:1
+   |
+10 | @interrupt("IRQ240")
+   | ^^^^^^^^^^^^^^^^^^^^
+   = help: Cortex-M names: NMI, HardFault, MemManage, BusFault, UsageFault, SVCall, DebugMonitor, PendSV, SysTick; RISC-V: MachineSoftware, MachineTimer, MachineExternal; and IRQ0 to IRQ239 for the chip's own interrupts
+
+error: `@interrupt` needs the name of an interrupt: `@interrupt("SysTick")`
+  --> tests/ui/interrupt.bnl:13:1
+   |
+13 | @interrupt("Tick")
+   | ^^^^^^^^^^^^^^^^^^
+   = help: Cortex-M names: NMI, HardFault, MemManage, BusFault, UsageFault, SVCall, DebugMonitor, PendSV, SysTick; RISC-V: MachineSoftware, MachineTimer, MachineExternal; and IRQ0 to IRQ239 for the chip's own interrupts
+
+error: `@interrupt` needs the name of an interrupt: `@interrupt("SysTick")`
+  --> tests/ui/interrupt.bnl:16:1
+   |
+16 | @interrupt
+   | ^^^^^^^^^^
+   = help: Cortex-M names: NMI, HardFault, MemManage, BusFault, UsageFault, SVCall, DebugMonitor, PendSV, SysTick; RISC-V: MachineSoftware, MachineTimer, MachineExternal; and IRQ0 to IRQ239 for the chip's own interrupts
+
+error: an `@interrupt` function is a plain function with no parameters that returns nothing
+  --> tests/ui/interrupt.bnl:19:1
+   |
+19 | @interrupt("PendSV")
+   | ^^^^^^^^^^^^^^^^^^^^
+   = help: the hardware calls it: `@interrupt("SysTick") function tick() { ... }`
+
+error: an `@interrupt` function is a plain function with no parameters that returns nothing
+  --> tests/ui/interrupt.bnl:22:1
+   |
+22 | @interrupt("SVCall")
+   | ^^^^^^^^^^^^^^^^^^^^
+   = help: the hardware calls it: `@interrupt("SysTick") function tick() { ... }`
+
+error: `@interrupt` goes on a Bnlang function, not an `extern` one
+  --> tests/ui/interrupt.bnl:25:1
+   |
+25 | @interrupt("NMI")
+   | ^^^^^^^^^^^^^^^^^
+
+error: `@os` needs a system name: `@os("windows")`, `@os("linux")`, `@os("macos")`, `@os("none")` (a microcontroller) or `@os("wasi")` (WebAssembly); `@os("!macos")`: every other system
+  --> tests/ui/interrupt.bnl:31:1
+   |
+31 | @os("rtos")
+   | ^^^^^^^^^^^
+
+bnl0: 7 errors

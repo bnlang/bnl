@@ -1,0 +1,380 @@
+// Copyright 2026 Mamun and the Bnlang contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The package and tool commands: `bnl fetch`, `bnl add`, `bnl update`, `bnl tool`, `bnl install`
+// and `bnl uninstall`.
+
+import std.fs
+import app.basic.diagnostics { Diagnostics }
+import app.basic.package { readPackage }
+import app.codegen.target { hostTarget }
+import app.basic.path
+import core.text
+import app.package.packages { Packages, ToolInfo, NO_PACKAGE }
+import app.package.prepare { preparePackages, Settings, newestOf, fetchTool }
+import app.package.native { nativeFiles }
+import app.package.tools { installTool, uninstallTool, binFolder, onPath }
+import app.package.manifest { isPackageName, withoutComment }
+import app.cli.options { Options, failed, shownPath }
+import app.cli.run { startTool }
+
+// `bnl tool NAME ARGS`: runs a tool that the bnl.toml in this folder (or that of a package it
+// uses) names in [tools].
+public function runToolCommand(o: &Options, color: bool): i32 {
+    var diag = Diagnostics.new(color)
+    if !fs.isFile("bnl.toml") {
+        return failed(&mut diag, "there is no bnl.toml in this folder: `bnl tool` runs a tool its [tools] names (`bnl install` makes one a program of its own)")
+    }
+    let settings = Settings { offline: o.offline, locked: o.locked, updateAll: false, updateName: "", quiet: false }
+    var p = preparePackages(".", &settings)
+    if !p.error.isEmpty() { return failed(&mut diag, p.error.text()) }
+    let t = p.packages.tool(o.name)
+    if t == NO_PACKAGE {
+        return failed(&mut diag, "no tool is called `{o.name}` in bnl.toml (or the bnl.toml of a package it uses)")
+    }
+    let code = startTool(o, &p.packages.tools.items()[t as usize], o.programArgs.items(), &mut diag)
+    diag.finish()
+    return code
+}
+
+// `bnl install URL[@version]` or `bnl install FOLDER`: builds the program there into
+// binFolder(), named as its bnl.toml names it.
+public function install(o: &Options, color: bool): i32 {
+    var diag = Diagnostics.new(color)
+    var spec = string.from(o.name)
+    var version = string.new()
+    var lastAt = spec.len()
+    for i in 0..spec.len() {
+        if spec.bytes()[i] == '@' as u8 { lastAt = i }
+    }
+    if lastAt < spec.len() && isVersionText(&spec.text()[lastAt + 1..]) {
+        version.push(&spec.text()[lastAt + 1..])
+        let rest = string.from(&spec.text()[0..lastAt])
+        spec = rest
+    }
+    var problem = string.new()
+    var name = string.new() // as the program's bnl.toml names it
+    var tool = ToolInfo { name: string.new(), root: string.new(), git: string.new(), version: string.new() }
+    if isGitUrl(spec.text()) {
+        let newest = newestOf(spec.text(), o.offline, &mut problem, &mut name)
+        if !problem.isEmpty() { return failed(&mut diag, problem.text()) }
+        if name.isEmpty() { name = nameFromPlace(spec.text()) }
+        let wanted = if version.isEmpty() { "={newest.text()}" } else { string.from(version.text()) }
+        // newestOf brought it up to date
+        tool = fetchTool(name.text(), spec.text(), wanted.text(), true, &mut problem)
+    } else {
+        if version.len() > 0 { return failed(&mut diag, "a program in a folder has no version") }
+        if !fs.isDir(spec.text()) { return failed(&mut diag, "no folder {spec.text()}: give a folder, or a git URL (https://...)") }
+        var main = path.join(spec.text(), "main.bnl")
+        let p = readPackage(main.text())
+        name = if p.name.len() > 0 { string.from(p.name.text()) } else { nameFromPlace(spec.text()) }
+        tool.name = string.from(name.text())
+        tool.root = path.normalize(spec.text())
+    }
+    if problem.isEmpty() && !isPackageName(name.text()) {
+        problem.push("`{name.text()}` cannot be a program's name: use letters, digits and `_`, starting with a letter")
+    }
+    if !problem.isEmpty() { return failed(&mut diag, problem.text()) }
+    var exe = installTool(&tool, o.offline, &mut problem)
+    if !problem.isEmpty() { return failed(&mut diag, problem.text()) }
+    var which = if tool.version.isEmpty() { string.new() } else { " {tool.version.text()}" }
+    eprintln("bnl: installed {name.text()}{which.text()}: {shownPath(exe.text()).text()}")
+    var bin = binFolder()
+    if !onPath(bin.text()) {
+        eprintln("bnl: {shownPath(bin.text()).text()} is not on the PATH yet; to run `{name.text()}` from anywhere, add it once:")
+        if hostTarget().isWindows() {
+            var folder = shownPath(bin.text())
+            eprintln("     [Environment]::SetEnvironmentVariable(\"Path\", [Environment]::GetEnvironmentVariable(\"Path\", \"User\") + \";{folder.text()}\", \"User\")")
+            eprintln("     (in PowerShell), then open a new terminal")
+        } else {
+            eprintln("     echo 'export PATH=\"{bin.text()}:$PATH\"' >> ~/.profile")
+            eprintln("     then open a new terminal")
+        }
+    }
+    diag.finish()
+    return 0
+}
+
+// `bnl uninstall NAME`: removes a program `bnl install` made.
+public function uninstall(o: &Options, color: bool): i32 {
+    var diag = Diagnostics.new(color)
+    var problem = string.new()
+    var exe = uninstallTool(o.name, &mut problem)
+    if !problem.isEmpty() { return failed(&mut diag, problem.text()) }
+    eprintln("bnl: removed {shownPath(exe.text()).text()}")
+    diag.finish()
+    return 0
+}
+
+// The packages of the program (see app.package): those in its bnl.toml, and theirs. Reports
+// what goes wrong; false then.
+public function programPackages(o: &Options, packages: &mut Packages, diag: &mut Diagnostics): bool {
+    let settings = Settings { offline: o.offline, locked: o.locked, updateAll: false, updateName: "", quiet: false }
+    var p = preparePackages(path.parent(o.input), &settings)
+    if !p.error.isEmpty() {
+        diag.errorHere(p.error.text())
+        diag.flush()
+        diag.finish()
+        return false
+    }
+    *packages = p.packages
+    return true
+}
+
+// `bnl update [NAME]` and `bnl fetch`, for the bnl.toml in the current folder.
+public function fetchPackages(o: &Options, color: bool): i32 {
+    var diag = Diagnostics.new(color)
+    if !fs.isFile("bnl.toml") {
+        diag.errorHere("there is no bnl.toml in this folder")
+        diag.flush()
+        diag.finish()
+        return 1
+    }
+    let update = o.command == "update"
+    let settings = Settings { offline: o.offline, locked: o.locked, updateAll: update && o.name.len() == 0,
+                              updateName: if update { o.name } else { "" }, quiet: false }
+    let before = fs.readFile("bnl.lock") or err { string.new() }
+    var p = preparePackages(".", &settings)
+    if !p.error.isEmpty() {
+        diag.errorHere(p.error.text())
+        diag.flush()
+        diag.finish()
+        return 1
+    }
+    if update && o.name.len() > 0 {
+        var known = false
+        for pk in p.packages.list {
+            for d in pk.dependencies {
+                if d.name.text() == o.name { known = true }
+            }
+        }
+        if p.packages.tool(o.name) != NO_PACKAGE { known = true }
+        if !known {
+            diag.errorHere("no package or tool is called `{o.name}` in bnl.toml (or the bnl.toml of a package it uses)")
+            diag.flush()
+            diag.finish()
+            return 1
+        }
+    }
+    // the native files for this computer, so later builds need no network
+    var nativeError = string.new()
+    nativeFiles(&p.packages, hostTarget().name, o.offline, false, &mut nativeError)
+    if !nativeError.isEmpty() {
+        diag.errorHere(nativeError.text())
+        diag.flush()
+        diag.finish()
+        return 1
+    }
+    let after = fs.readFile("bnl.lock") or err { string.new() }
+    let count = p.packages.list.len() - 1
+    if update {
+        eprint("bnl: {if before.text() == after.text() { "already the newest versions" } else { "bnl.lock updated" }}
+")
+    } else {
+        eprint("bnl: {count} package{if count == 1 { "" } else { "s" }} ready
+")
+    }
+    return 0
+}
+
+// `bnl add URL[@version]`, `bnl add FOLDER`, or with the name given:
+// `bnl add NAME[@version] --git URL`, `bnl add NAME --path FOLDER`. Without a name, the
+// package's own bnl.toml names it (else the end of the URL or folder). Adds the dependency
+// (with --tool: the tool) to bnl.toml in the current folder (made if it is not there), then
+// gets it.
+public function addPackage(o: &Options, color: bool): i32 {
+    var diag = Diagnostics.new(color)
+    var spec = string.from(o.name)
+    var version = string.new()
+    var lastAt = spec.len()
+    for i in 0..spec.len() {
+        if spec.bytes()[i] == '@' as u8 { lastAt = i }
+    }
+    if lastAt < spec.len() && isVersionText(&spec.text()[lastAt + 1..]) {
+        version.push(&spec.text()[lastAt + 1..])
+        let rest = string.from(&spec.text()[0..lastAt])
+        spec = rest
+    }
+    var git = string.from(o.git)
+    var folder = string.from(o.folder)
+    var given = string.new() // the name, when given
+    if git.isEmpty() && folder.isEmpty() {
+        if isGitUrl(spec.text()) {
+            git.push(spec.text())
+        } else {
+            folder.push(spec.text())
+        }
+    } else {
+        given.push(spec.text())
+    }
+    let kind = if o.tool { "tool" } else { "package" }
+    var problem = string.new()
+    var ownName = string.new() // the name in the package's bnl.toml
+    if folder.len() > 0 {
+        if !fs.isDir(folder.text()) {
+            problem.push("no folder {folder.text()}: give a folder, or a git URL (https://...)")
+        } else {
+            var main = path.join(folder.text(), "main.bnl")
+            let p = readPackage(main.text())
+            ownName.push(p.name.text())
+        }
+    }
+    if problem.isEmpty() && git.len() > 0 && version.len() == 0 {
+        version = newestOf(git.text(), o.offline, &mut problem, &mut ownName)
+    } else if problem.isEmpty() && git.len() > 0 && given.isEmpty() {
+        let newest = newestOf(git.text(), o.offline, &mut problem, &mut ownName)
+    }
+    var nameText = if given.len() > 0 { string.from(given.text()) } else if ownName.len() > 0 { string.from(ownName.text()) } else { nameFromPlace(if git.len() > 0 { git.text() } else { folder.text() }) }
+    let name = nameText.text()
+    if problem.isEmpty() && !isPackageName(name) {
+        problem.push("`{name}` cannot be a {kind} name: use letters, digits and `_`, starting with a letter")
+        if given.isEmpty() { problem.push(" (give one: bnl add NAME --git URL)") }
+    } else if !o.tool && (name == "std" || name == "core" || name == "alloc" || name == "app") {
+        problem.push("`{name}` cannot be a package name: `import {name}.x` already means something else")
+    } else if folder.len() > 0 && version.len() > 0 {
+        problem.push("a {kind} in a folder has no version")
+    }
+    var line = string.new()
+    if git.len() > 0 {
+        line.push("{name} = {{ git = \"{git.text()}\", version = \"{version.text()}\" }}")
+    } else {
+        var slashes = string.new()
+        for b in folder.bytes() { slashes.pushByte(if b == '\\' as u8 { '/' as u8 } else { b }) }
+        line.push("{name} = {{ path = \"{slashes.text()}\" }}")
+    }
+    let found = fs.isFile("bnl.toml")
+    var original = string.new()
+    if problem.isEmpty() && found {
+        original = fs.readFile("bnl.toml") or err {
+            problem.push("cannot read bnl.toml")
+            string.new()
+        }
+    }
+    if problem.isEmpty() {
+        var changed = withDependency(original.text(), if o.tool { "[tools]" } else { "[dependencies]" }, name, line.text())
+        fs.writeFile("bnl.toml", changed.text()) or err { problem.push("cannot write bnl.toml") }
+    }
+    if problem.isEmpty() {
+        let settings = Settings { offline: o.offline, locked: o.locked, updateAll: false, updateName: name, quiet: false }
+        var p = preparePackages(".", &settings)
+        if !p.error.isEmpty() {
+            problem.push(p.error.text())
+            // As it was before.
+            if found { fs.writeFile("bnl.toml", original.text()) or err {} } else { fs.remove("bnl.toml") or err {} }
+        }
+    }
+    if !problem.isEmpty() {
+        diag.errorHere(problem.text())
+        diag.flush()
+        diag.finish()
+        return 1
+    }
+    eprint("bnl: added {line.text()}{if o.tool { " (in [tools])" } else { "" }}
+")
+    return 0
+}
+
+// Whether `t` is a git address, not a folder: https://..., ssh://..., git@host:..., or a
+// name ending in .git.
+function isGitUrl(t: &str): bool {
+    return text.contains(t, "://") || text.startsWith(t, "git@") || text.endsWith(t, ".git")
+}
+
+// Whether `t` is a version after `@`: 1, 1.2, 1.2.3, =1.2.3.
+function isVersionText(t: &str): bool {
+    var digits = false
+    for i in 0..t.len() {
+        let b = t.bytes()[i]
+        let digit = b >= '0' as u8 && b <= '9' as u8
+        if digit { digits = true }
+        if !digit && b != '.' as u8 && !(b == '=' as u8 && i == 0) { return false }
+    }
+    return digits
+}
+
+// A package name from the end of a URL or folder: ".../bnl-shapes.git" -> "shapes".
+function nameFromPlace(place: &str): string {
+    var end = place.len()
+    while end > 0 && (place.bytes()[end - 1] == '/' as u8 || place.bytes()[end - 1] == '\\' as u8) { end -= 1 }
+    var start = end
+    while start > 0 && place.bytes()[start - 1] != '/' as u8 && place.bytes()[start - 1] != '\\' as u8 && place.bytes()[start - 1] != ':' as u8 { start -= 1 }
+    var last = &place[start..end]
+    if text.endsWith(last, ".git") { last = &last[0..last.len() - 4] }
+    if text.startsWith(last, "bnl-") || text.startsWith(last, "bnl_") { last = &last[4..] }
+    var out = string.new()
+    for b in last.bytes() {
+        if b == '-' as u8 || b == '.' as u8 {
+            out.pushByte('_' as u8)
+        } else if b >= 'A' as u8 && b <= 'Z' as u8 {
+            out.pushByte(b + 32)
+        } else {
+            out.pushByte(b)
+        }
+    }
+    return out
+}
+
+// The text of bnl.toml with the line `line` for the dependency or tool `name`: in place of the
+// line it had, or at the end of `table` ([dependencies] or [tools]; made if there is none).
+function withDependency(source: &str, table: &str, name: &str, line: &str): string {
+    var out = string.new()
+    var lines = text.lines(source)
+    var inTable = false
+    var tableFound = false
+    var done = false
+    var lastInTable: usize = 0 // the line after which the new one goes (+1; 0: none)
+    for i, raw in lines {
+        let t = withoutComment(raw)
+        if text.startsWith(t, "[") {
+            inTable = t == table
+            if inTable {
+                tableFound = true
+                lastInTable = i + 1
+            }
+            continue
+        }
+        if inTable && t.len() > 0 {
+            lastInTable = i + 1
+            if let eq = text.find(t, "=") {
+                if text.trim(&t[0..eq]) == name { done = true }
+            }
+        }
+    }
+    inTable = false
+    for i, raw in lines {
+        let t = withoutComment(raw)
+        if text.startsWith(t, "[") { inTable = t == table }
+        var replaced = false
+        if done && inTable && !text.startsWith(t, "[") {
+            if let eq = text.find(t, "=") {
+                if text.trim(&t[0..eq]) == name {
+                    out.push(line)
+                    out.push("
+")
+                    replaced = true
+                }
+            }
+        }
+        if !replaced {
+            out.push(raw)
+            out.push("
+")
+        }
+        if !done && tableFound && i + 1 == lastInTable {
+            out.push(line)
+            out.push("
+")
+        }
+    }
+    if !tableFound {
+        if out.len() > 0 { out.push("
+") }
+        out.push(table)
+        out.push("
+")
+        out.push(line)
+        out.push("
+")
+    }
+    return out
+}

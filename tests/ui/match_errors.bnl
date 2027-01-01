@@ -1,0 +1,83 @@
+// Errors and warnings for enums and `match`.
+
+enum Shape {
+    Circle(radius: f64)
+    Rect(w: f64, h: f64)
+    Empty
+}
+
+enum Color { Red, Green, Red }
+
+enum Maybe {
+    Some(i32)
+    None
+}
+
+enum List {
+    Node(i32, List)
+    End
+}
+
+function missing(s: Shape): i32 {
+    return match s {
+        .Circle(_) => 1
+    }
+}
+
+function partly(m: Maybe): i32 {
+    return match m {
+        .Some(0) => 0
+        .None => 1
+    }
+}
+
+function numbers(n: u8, b: bool): i32 {
+    let x = match n {
+        0..=100 => 1
+        200..=255 => 2
+    }
+    let y = match b {
+        true => 1
+    }
+    return x + y
+}
+
+function mistakes(s: Shape, c: Color): i32 {
+    let a = Shape.Triangle(1.0)
+    let b = Shape.Circle
+    let d = Shape.Empty()
+    let e = Shape.Rect(1.0)
+    let f = .Circle(1.0)
+    let g = match s {
+        Empty => 1
+    }
+    let h = match s {
+        .Circle(r, extra) => 1
+        .Rect => 2
+        .Empty(x) => 3
+        .Hexagon => 4
+    }
+    let i = match 1.5 {
+        _ => 0
+    }
+    let j = match c {
+        _ => 1
+        .Green => 2
+    }
+    let k = match s {
+        .Circle(r) => 1
+        .Rect(_, _) => "two"
+        .Empty => 3
+    }
+    let l = s == Shape.Empty
+    let m = s.radius
+    let n = match 5 {
+        10..1 => 0
+        _ => 1
+    }
+    return 0
+}
+
+function main(): i32 {
+    return 0
+}

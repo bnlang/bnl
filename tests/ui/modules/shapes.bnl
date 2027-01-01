@@ -1,0 +1,19 @@
+// A module used by ../module_errors.bnl.
+
+public struct Square {
+    public side: i32
+    secret: i32
+
+    public function new(side: i32): Square { return Square { side, secret: 0 } }
+    function hidden(self): i32 { return self.secret }
+}
+
+struct Internal { v: i32 }
+
+public interface Area { function area(self): i32 }
+
+const LIMIT = 5
+public const MAX = 300
+
+function helper(): i32 { return 1 }
+public function twice(x: i32): i32 { return x * 2 }

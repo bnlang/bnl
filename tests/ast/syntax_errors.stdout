@@ -1,0 +1,48 @@
+Struct Broken
+  Field field: ?
+  public Function f(self)
+    Block
+Enum E
+  Variant A
+  Variant B
+Interface I
+Implement Area for X
+Function main()
+  Block
+    Let x
+      Error
+    If
+      Name x
+      Block
+    Let y
+      Binary <
+        Binary <
+          Name a
+          Name b
+        Name c
+    Let z
+      Binary +
+        OrElse
+          Name v
+          Block
+            Int 0
+        Int 1
+    Let w
+      OrElse
+        Name v
+        Block
+          Int 0
+    Error
+    Match
+      Name x
+    Let s
+      Interp
+        Error
+    Error
+Extern Function f()
+Function last()
+  Block
+    Call
+      Name foo
+      Int 1
+      Int 2
