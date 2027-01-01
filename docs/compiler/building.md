@@ -20,6 +20,12 @@ If they differ, the compiler does not compile itself the same way twice: a bug.
 
 The release is stage2 (or stage3: the same file).
 
+### Where it started
+
+The first bnl (0.1.0) was compiled by **bnl0**, a compiler written in C++. Since then every
+bnl has been built by the bnl release before it, so bnl0 is no longer needed: building bnl
+takes only a previous release and this repository.
+
 ## Building from a release (the normal way)
 
 Needs only the previous release and this repository: no other compiler, no Visual Studio, no CMake.
@@ -102,39 +108,12 @@ SHA-256. `stage0.*` is the previous release; `backend.*` is the bnl-backend rele
 stage1 and later, whose files every bnl release ships. The file changes only on purpose, in
 its own commit ("stage0: 4.0.0"), after a new release.
 
-## Building from nothing (bnl0)
-
-`bnl0` is the first compiler, in the **bnl-bootstrap** repository. It is
-**frozen**: it only builds the source of `v0.1.0`. Use it only if no release can be used
-(all copies lost), or to check the releases (below).
-
-```
-bnl0 ──builds──> v0.1.0 ──builds──> v0.2.0 ──builds──> … ──> today's bnl
-```
-
-1. Check out both repositories at tag `v0.1.0` with LF line endings (see "Line endings") and
-   build bnl-bootstrap (see its README), or take `bnl0.exe` from bnl-bootstrap's `v0.1.0`
-   release: it makes `bnl.exe` 0.1.0.
-2. With it as stage0, build each later release in order (check out its tag, build, use the
-   result as the next stage0), up to the source you want.
-
-The rules below make sure every step of this chain works.
-
 ## Line endings
 
 The sources must have LF line endings. A multi-line string in a `.bnl` file is compiled as
 written, so with CRLF endings (what Git for Windows makes by default, `core.autocrlf=true`)
 the compiled bnl differs from the release. `.gitattributes` (`eol=lf`) makes every checkout
 LF, and the build (`tools/build.bnl`) stops if it finds CRLF.
-
-Tag `v0.1.0` has no `.gitattributes` yet: check it out with
-
-```
-git clone -c core.autocrlf=false --branch v0.1.0 https://github.com/bnlang/bnl
-```
-
-(and the same for bnl-bootstrap). Checked: bnl0 from its release zip, with an LF checkout of
-`v0.1.0`, gives stage2 == stage3 == the released `bnl.exe`, byte for byte.
 
 ## The rules
 
@@ -174,13 +153,6 @@ Updating LLVM (about once a year, from a bug-fix release such as 24.1.x):
 
 bnl is only Bnlang: the LLVM files are bnl-backend's builds of LLVM's own source.
 
-### 3. bnl0 does not change
-
-bnl0 only has to build `v0.1.0`. New features, keywords and library changes go into
-bnl only. bnl0 may be changed only to keep it building `v0.1.0`, for example when a new
-Visual Studio rejects some of bnl0's code or a new LLVM changes its interface. Such a fix must not
-change what bnl0 does.
-
 ## When something breaks
 
 | Problem | Way out |
@@ -189,18 +161,14 @@ change what bnl0 does.
 | A bug in stage0 stops stage1 from building | Avoid the construct in `src/compiler/` (rule 1), or use an older or newer release as stage0. |
 | A release is broken | Make a fixed release and point `stage0.*` to it; keep the broken one ([releasing.md](releasing.md)). |
 | stage2 ≠ stage3 | Something depends on more than the source (time, memory addresses, map order): find and remove it. |
-| The release download is gone | Use the second copy; else build from nothing (bnl0). |
+| The release download is gone | Use the second copy of it ([releasing.md](releasing.md)). |
 | A new LLVM breaks bnl | Stay on the old LLVM (the release keeps its files) until bnl is fixed. |
 | LLVM's C functions lack something bnl needs | Add it to bnl-backend (a patch in its `patches/`, a new build). |
 
 ## Checking the releases
 
-Is a release really built from its source? Two checks, both possible at any time:
-
-- **stage2 == stage3**, every build: the compiler reproduces itself.
-- **Two paths**: build today's source once from the latest release, and once along the
-  chain from bnl0. Both must give identical stage2 files. A wrong (or tampered) release
-  would have to change itself the same way on both paths, which is practically impossible
-  ("diverse double-compiling").
+Is a release really built from its source? **stage2 == stage3**, in every build: the
+compiler reproduces itself. And anyone can build a release's tag with the release before it
+as stage0, and compare the result with the released files.
 
 Releases, and pointing `stage0.*` to a new one: [releasing.md](releasing.md). Tests: [testing.md](testing.md).

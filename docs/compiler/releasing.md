@@ -31,25 +31,24 @@ Mac), publish, and point `stage0.*` to it.
 
 1. Check the published files against `SHA256SUMS.txt`.
 2. Put the printed `stage0.*` lines into `toolchain.conf`, in a commit of its own
-   (`stage0: 0.15.0`).
+   (`stage0: 4.0.0`).
 3. `bootstrap` and `build` again: the new release now builds the source. From here on
    `src/compiler/` may use what that release added.
 
 ## Rules
 
 - A release file holds `bnl`, the bnl-backend library and `bnl-ld` (from the pinned
-  bnl-backend release), `LICENSE-MIT`, `LICENSE-APACHE` and a README. (Up to 0.6.0: LLVM's own
-  `LLVM-C.dll` and `lld.exe`.)
+  bnl-backend release), `LICENSE-MIT`, `LICENSE-APACHE` and a README.
 - Its SHA-256 goes into `toolchain.conf` (and the release notes). A download that does not match is
   refused.
 - Every release stays available: on GitHub Releases, and a second copy elsewhere. A release
   that is part of the chain is never deleted or replaced. A bad release gets a fixed new
   version; the old one stays.
-- Each release is a git tag (`v0.1.0`) of the exact source it was built from.
+- Each release is a git tag (`v4.0.0`) of the exact source it was built from.
 
 ## A new platform
 
 A new platform (another OS or processor) gets its first `bnl` by cross-compiling: bnl on a
 system that has a release builds `--target <platform>` from the source, and the result, with
 that platform's bnl-backend files, goes into the next release. From then on that platform can
-build itself. `linux-arm64` started this way in 0.14.0.
+build itself.
